@@ -2,6 +2,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+use crate::snmp;
 use crate::workflow::CaptureEngine;
 use serde_json::{json, Value};
 
@@ -19,6 +20,31 @@ pub fn route(engine: &mut CaptureEngine, method: &str, path: &str) -> (u16, Valu
             (200, json!({"channels": list}))
         }
         ("POST", ["api", "channels"]) => (405, json!({"error": "use config file; channel creation via /api/channels/add"})),
+        ("GET", ["api", "snmp"]) => {
+            let source_oids: Vec<Value> = engine.channels.iter().map(|c| json!({
+                "index": c.id,
+                snmp::LIVE_SOURCE_NAME: c.source,
+                snmp::LIVE_LOSS_OF_SIGNAL_STATE: snmp::los_value(false),
+                snmp::LIVE_ENCODER_NAME: c.name,
+                snmp::LIVE_ENCODER_FAILED_STATE: "false",
+                snmp::LIVE_DISK_SPACE_STATE: snmp::DiskSpaceState::Low.as_str(),
+                "channel_state": c.state.as_str(),
+            })).collect();
+            (200, json!({
+                "kind": "snmp view",
+                "enterprise": snmp::ENTERPRISE_BASE,
+                "mib_root": snmp::MIB_ROOT,
+                "scalars": {
+                    snmp::LIVE_ST_CFG_MANUFACTURER: snmp::ENTERPRISE_BASE,
+                    snmp::LIVE_ST_CFG_SERVER_NAME: "opencapture",
+                },
+                "sources": source_oids,
+                "notifications": [
+                    snmp::NOTIF_LOSS_OF_SIGNAL, snmp::NOTIF_ENCODER_FAILED, snmp::NOTIF_DISK_SPACE
+                ],
+                "status_group": snmp::STATUS_GROUP.iter().map(|(n, o)| json!({"name": n, "oid": o})).collect::<Vec<_>>(),
+            }))
+        }
         ("GET", ["api", "jobs"]) => {
             let list: Vec<Value> = engine.jobs.iter().map(|j| json!({
                 "id": j.id, "channel_id": j.channel_id, "base_name": j.base_name, "state": j.state.as_str()
@@ -70,4 +96,42 @@ pub fn serve(engine: &mut CaptureEngine, listener: TcpListener) -> std::io::Resu
         if let Ok(mut s) = incoming { handle_client(&mut s, engine); }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workflow::{CaptureEngine, TriggerKind};
+
+    #[test]
+    fn snmp_route_exposes_mib_oids() {
+        let mut e = CaptureEngine::new();
+        let _ = e.add_channel("SDI 1 - Capture", "SDI 1", TriggerKind::Manual, 0);
+        let (status, body) = route(&mut e, "GET", "/api/snmp");
+        assert_eq!(status, 200);
+        assert_eq!(body["enterprise"], "1.3.6.1.4.1.47445");
+        assert_eq!(body["scalars"]["1.3.6.1.4.1.47445.1.1.1.1.1.1.1"], "1.3.6.1.4.1.47445");
+        assert_eq!(body["scalars"]["1.3.6.1.4.1.47445.1.1.1.1.1.1.2"], "opencapture");
+        let src = &body["sources"][0];
+        assert_eq!(src["1.3.6.1.4.1.47445.1.1.1.1.3.1.1"], "SDI 1");
+        assert_eq!(src["1.3.6.1.4.1.47445.1.1.1.1.3.1.2"], "false");
+        assert_eq!(src["1.3.6.1.4.1.47445.1.1.1.1.3.1.5"], "Low");
+        let notifs = body["notifications"].as_array().unwrap();
+        assert_eq!(notifs.len(), 3);
+        assert_eq!(notifs[0], "1.3.6.1.4.1.47445.1.1.1.1.10.0.1");
+        assert_eq!(body["status_group"].as_array().unwrap().len(), 5);
+        // health & unknown route unchanged
+        assert_eq!(route(&mut e, "GET", "/health").0, 200);
+        assert_eq!(route(&mut e, "GET", "/api/none").0, 404);
+    }
+
+    #[test]
+    fn channel_routes_direct() {
+        let mut e = CaptureEngine::new();
+        let cid = e.add_channel("ch1", "SDI 1", TriggerKind::Manual, 0).unwrap();
+        assert_eq!(route(&mut e, "POST", &format!("/api/channels/{cid}/record")).0, 200);
+        assert_eq!(route(&mut e, "POST", &format!("/api/channels/{cid}/record")).0, 409);
+        assert_eq!(route(&mut e, "POST", "/api/channels/999/stop").0, 404);
+        assert_eq!(route(&mut e, "GET", "/api/jobs").0, 200);
+    }
 }
