@@ -4,3 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "OpenCapture: clean-room live/tape capture suite (Lightspeed Live Capture-class)"
+
+[[bin]]
+name = "opencapture"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"

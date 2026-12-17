@@ -1,30 +1,17 @@
-//! OpenCapture core (scaffold): capture channel trigger state machine.
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TriggerKind { Manual, Dai, RecurringSegment, CalDav, WebService }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChannelState { Waiting, Queued, Recording, Pending, Complete, Failed }
-
-/// Documented legal transitions (see cleanroom-spec/30 §6–7).
-pub fn next_state(from: ChannelState, event: &str) -> Option<ChannelState> {
-    use ChannelState::*;
-    Some(match (from, event) {
-        (Waiting, "queue") | (Waiting, "start") => Queued,
-        (Queued, "record") | (Waiting, "record_now") => Recording,
-        (Recording, "stop") | (Recording, "timecode_out") => Pending,
-        (Pending, "finalize") => Complete,
-        (_, "error") | (_, "fail") => Failed,
-        (Failed, "reset") | (Complete, "reset") => Waiting,
-        _ => return None,
-    })
-}
-
-pub fn valid_recurring_duration_minutes(min: u32) -> bool { (5..=480).contains(&min) }
+//! OpenCapture core: clean-room reimplementation of the Lightspeed Live Capture-class suite.
+pub mod http;
+pub mod mimir;
+pub mod snmp;
+pub mod workflow;
+pub use workflow::{
+    next_state, valid_recurring_duration_minutes, CaptureEngine, Channel, ChannelState, Job,
+    TriggerKind,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn transitions_and_recurring_bounds() {
         assert_eq!(next_state(ChannelState::Waiting, "queue"), Some(ChannelState::Queued));
@@ -35,5 +22,56 @@ mod tests {
         assert!(valid_recurring_duration_minutes(5));
         assert!(valid_recurring_duration_minutes(480));
         assert!(!valid_recurring_duration_minutes(481));
+    }
+
+    #[test]
+    fn mimir_names_and_snmp_oids() {
+        assert_eq!(mimir::highres(0), "highres.000000.ts");
+        assert_eq!(mimir::highres(42), "highres.000042.ts");
+        assert_eq!(mimir::webproxy(7), "webproxy.000007.ts");
+        assert_eq!(mimir::thumbnail(0), "live.00000.jpg");
+        assert_eq!(mimir::THUMB_WIDTH, 320);
+        assert_eq!(snmp::ENTERPRISE_BASE, "1.3.6.1.4.1.47445");
+        assert_eq!(snmp::MIB_ROOT, "1.3.6.1.4.1.47445.1.1.1");
+        assert_eq!(snmp::LIVE_LOSS_OF_SIGNAL_STATE, "1.3.6.1.4.1.47445.1.1.1.1.3.1.2");
+        assert_eq!(snmp::NOTIF_LOSS_OF_SIGNAL, "1.3.6.1.4.1.47445.1.1.1.1.10.0.1");
+        assert_eq!(snmp::NOTIF_ENCODER_FAILED, "1.3.6.1.4.1.47445.1.1.1.1.10.0.2");
+        assert_eq!(snmp::NOTIF_DISK_SPACE, "1.3.6.1.4.1.47445.1.1.1.1.10.0.3");
+        assert_eq!(snmp::los_value(true), "true");
+        assert_eq!(snmp::DiskSpaceState::Critical.as_str(), "Critical");
+    }
+
+    #[test]
+    fn web_service_queue_limit_16() {
+        let mut e = CaptureEngine::new();
+        let cid = e.add_channel("ch1", "SDI 1", TriggerKind::WebService, 0).unwrap();
+        let mut last = 0;
+        for i in 0..16 {
+            last = e.queue_job(cid, &format!("job{i}")).unwrap();
+        }
+        assert!(e.queue_job(cid, "job16").is_err());
+        assert_eq!(e.channel(cid).unwrap().state, ChannelState::Queued);
+        e.start_job(last).unwrap();
+        assert_eq!(e.channel(cid).unwrap().state, ChannelState::Recording);
+        // starting one job leaves 15 queued, so one more job on another channel fits (16), the next fails
+        let cid2 = e.add_channel("ch2", "SRT 1", TriggerKind::WebService, 0).unwrap();
+        assert!(e.queue_job(cid2, "a").is_ok());
+        assert!(e.queue_job(cid2, "b").is_err());
+    }
+
+    #[test]
+    fn channel_lifecycle_via_engine() {
+        let mut e = CaptureEngine::new();
+        assert!(e.add_channel("bad", "SDI 1", TriggerKind::RecurringSegment, 4).is_err());
+        let cid = e.add_channel("ch1", "SDI 1", TriggerKind::Manual, 0).unwrap();
+        assert_eq!(e.channel(cid).unwrap().state, ChannelState::Waiting);
+        e.start_channel_now(cid).unwrap();
+        assert_eq!(e.channel(cid).unwrap().state, ChannelState::Recording);
+        e.stop_channel(cid).unwrap();
+        assert_eq!(e.channel(cid).unwrap().state, ChannelState::Pending);
+        e.complete_channel(cid).unwrap();
+        assert_eq!(e.channel(cid).unwrap().state, ChannelState::Complete);
+        e.reset_channel(cid).unwrap();
+        assert_eq!(e.channel(cid).unwrap().state, ChannelState::Waiting);
     }
 }
