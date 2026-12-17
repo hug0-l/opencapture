@@ -1,6 +1,7 @@
 //! OpenCapture core: clean-room reimplementation of the Lightspeed Live Capture-class suite.
 pub mod http;
 pub mod mimir;
+pub mod rules;
 pub mod snmp;
 pub mod workflow;
 pub use workflow::{
