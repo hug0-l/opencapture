@@ -11,6 +11,14 @@ pub fn route(engine: &mut CaptureEngine, method: &str, path: &str) -> (u16, Valu
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, parts.as_slice()) {
         ("GET", ["health"]) => (200, json!({"status": "ok", "service": "opencapture"})),
+        ("GET", ["api", "version"]) => (200, json!({"name": "opencapture", "version": env!("CARGO_PKG_VERSION")})),
+        ("GET", ["api", "sources"]) => {
+            let list: Vec<Value> = engine.channels.iter().map(|c| json!({
+                "channel_id": c.id, "name": c.source, "workflow": c.name,
+                "trigger": c.trigger.as_str(), "state": c.state.as_str()
+            })).collect();
+            (200, json!({"sources": list}))
+        }
         ("GET", ["api", "channels"]) => {
             let list: Vec<Value> = engine.channels.iter().map(|c| json!({
                 "id": c.id, "name": c.name, "source": c.source,
