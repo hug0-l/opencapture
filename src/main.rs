@@ -22,14 +22,35 @@ fn cmd_serve(port: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_suite() -> ExitCode {
+    use opencapture_core::suite::*;
+    let products: Vec<serde_json::Value> = PRODUCTS.iter().map(|p| serde_json::json!({
+        "id": p.id, "display_name": p.display_name, "spec_ref": p.spec_ref,
+        "service_name": p.service_name, "exe_name": p.exe_name,
+        "install_dir": p.install_dir, "requirement_prefix": p.requirement_prefix,
+        "bundled": p.bundled,
+    })).collect();
+    let out = serde_json::json!({
+        "bundle": BUNDLE_NAME,
+        "version": BUNDLE_VERSION,
+        "persistence_service": PERSISTENCE_SERVICE,
+        "service_account_default": SERVICE_ACCOUNT_DEFAULT,
+        "products": products,
+        "services": installed_services(),
+    });
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("serve") => match args.get(1) {
             Some(p) => cmd_serve(p),
-            None => { eprintln!("usage: opencapture serve <port> | opencapture version"); ExitCode::from(64) }
+            None => { eprintln!("usage: opencapture serve <port> | opencapture suite | opencapture version"); ExitCode::from(64) }
         },
+        Some("suite") => cmd_suite(),
         Some("version") | Some("--version") => { println!("opencapture {}", env!("CARGO_PKG_VERSION")); ExitCode::SUCCESS }
-        _ => { eprintln!("usage: opencapture serve <port> | opencapture version"); ExitCode::from(64) }
+        _ => { eprintln!("usage: opencapture serve <port> | opencapture suite | opencapture version"); ExitCode::from(64) }
     }
 }

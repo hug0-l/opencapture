@@ -3,7 +3,7 @@ name = "opencapture-core"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "OpenCapture: clean-room live/tape capture suite (Lightspeed Live Capture-class)"
+description = "OpenCapture: bundled clean-room live capture/source/stream suite (Capture + Source + Stream-class)"
 
 [[bin]]
 name = "opencapture"
