@@ -25,5 +25,7 @@ services, install dirs, binaries).
 ## Status
 - [x] bundle manifest (`suite.rs`) for Capture + Source + Stream
 - [x] workflow JSON document schema (LC-08) + `/api/workflows` REST (GET/POST/GET id/DELETE/run)
+- [x] OpenAPI 3.1 document (`/api/openapi.json`, `openapi.rs`) and source-type model
+  (`/api/source-types`, `sources.rs`: SDI/TS/RTMP/SRT/NDI/ST2110 + SRT defaults per LC-04)
 - [x] capture engine, triggers, Mimir naming, DAI rules, SNMP OID view, HTTP API, rules
 - [ ] source/stream service models, channel workers, source adapters, web apps, bundle installer

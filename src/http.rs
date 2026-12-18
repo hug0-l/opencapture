@@ -2,7 +2,9 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+use crate::openapi;
 use crate::snmp;
+use crate::sources::{self, SourceKind};
 use crate::workflow::CaptureEngine;
 use serde_json::{json, Value};
 
@@ -18,6 +20,17 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
     match (method, parts.as_slice()) {
         ("GET", ["health"]) => (200, json!({"status": "ok", "service": "opencapture"})),
         ("GET", ["api", "version"]) => (200, json!({"name": "opencapture", "version": env!("CARGO_PKG_VERSION")})),
+        ("GET", ["api", "openapi.json"]) => (200, openapi::document()),
+        ("GET", ["api", "source-types"]) => {
+            let kinds: Vec<Value> = SourceKind::ALL.iter().map(|k| json!({
+                "kind": k.as_str(),
+                "defaults": sources::default_config(*k),
+            })).collect();
+            (200, json!({
+                "source_types": kinds,
+                "srt_defaults": sources::default_config(SourceKind::Srt),
+            }))
+        }
         ("GET", ["api", "sources"]) => {
             let list: Vec<Value> = engine.channels.iter().map(|c| json!({
                 "channel_id": c.id, "name": c.source, "workflow": c.name,
@@ -247,5 +260,46 @@ mod tests {
         assert_eq!(route(&mut e, "POST", &format!("/api/channels/{cid}/record")).0, 409);
         assert_eq!(route(&mut e, "POST", "/api/channels/999/stop").0, 404);
         assert_eq!(route(&mut e, "GET", "/api/jobs").0, 200);
+    }
+
+    #[test]
+    fn openapi_route_returns_openapi31_document() {
+        let mut e = CaptureEngine::new();
+        let (status, body) = route(&mut e, "GET", "/api/openapi.json");
+        assert_eq!(status, 200);
+        assert_eq!(body["openapi"], "3.1.0");
+        assert_eq!(body["info"]["title"], "OpenCapture API");
+        assert_eq!(body["info"]["version"], env!("CARGO_PKG_VERSION"));
+        for path in [
+            "/health", "/api/version", "/api/sources", "/api/channels",
+            "/api/channels/{id}/{action}", "/api/jobs", "/api/snmp",
+            "/api/workflows", "/api/workflows/{id}", "/api/workflows/{id}/run",
+            "/api/source-types", "/api/openapi.json",
+        ] {
+            assert!(body["paths"].get(path).is_some(), "openapi missing {path}");
+        }
+    }
+
+    #[test]
+    fn source_types_route_lists_all_kinds_and_srt_defaults() {
+        let mut e = CaptureEngine::new();
+        let (status, body) = route(&mut e, "GET", "/api/source-types");
+        assert_eq!(status, 200);
+        let kinds: Vec<&str> = body["source_types"].as_array().unwrap().iter()
+            .map(|v| v["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["SDI", "TS", "RTMP", "SRT", "NDI", "ST2110"]);
+        let srt = body["source_types"].as_array().unwrap().iter()
+            .find(|v| v["kind"] == "SRT").unwrap();
+        assert_eq!(srt["defaults"]["latency_ms"], 120);
+        assert_eq!(srt["defaults"]["buffer_bytes"], 131072);
+        assert_eq!(srt["defaults"]["flow_control_packets"], 8192);
+        assert_eq!(body["srt_defaults"]["latency_ms"], 120);
+        assert_eq!(body["srt_defaults"]["buffer_bytes"], 131072);
+        assert_eq!(body["srt_defaults"]["flow_control_packets"], 8192);
+        let ts = body["source_types"].as_array().unwrap().iter()
+            .find(|v| v["kind"] == "TS").unwrap();
+        assert!(ts["defaults"]["multicast_ip"].is_string());
+        assert!(ts["defaults"]["port"].is_number());
+        assert_eq!(route(&mut e, "POST", "/api/source-types").0, 404);
     }
 }
