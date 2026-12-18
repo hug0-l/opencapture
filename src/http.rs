@@ -6,7 +6,13 @@ use crate::snmp;
 use crate::workflow::CaptureEngine;
 use serde_json::{json, Value};
 
+/// Route a request without a body (GET/DELETE convenience).
 pub fn route(engine: &mut CaptureEngine, method: &str, path: &str) -> (u16, Value) {
+    route_with_body(engine, method, path, "")
+}
+
+/// Route a request with an optional JSON body (used by POST /api/workflows).
+pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, body: &str) -> (u16, Value) {
     let path = path.split('?').next().unwrap_or(path);
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, parts.as_slice()) {
@@ -59,6 +65,50 @@ pub fn route(engine: &mut CaptureEngine, method: &str, path: &str) -> (u16, Valu
             })).collect();
             (200, json!({"jobs": list}))
         }
+        ("GET", ["api", "workflows"]) => {
+            let list: Vec<Value> = engine.workflows.iter().map(|w| w.to_json()).collect();
+            (200, json!({"workflows": list}))
+        }
+        ("POST", ["api", "workflows"]) => {
+            if body.trim().is_empty() { return (400, json!({"error": "request body is empty"})); }
+            let v: Value = match serde_json::from_str(body) {
+                Ok(v) => v,
+                Err(e) => return (400, json!({"error": format!("invalid JSON: {e}")})),
+            };
+            match engine.add_workflow_json(&v) {
+                Ok(wf) => (201, json!({"ok": true, "id": wf.id, "workflow": wf.to_json()})),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("GET", ["api", "workflows", id]) => {
+            let Ok(wid) = id.parse::<u32>() else { return (400, json!({"error": "bad workflow id"})); };
+            match engine.workflow(wid) {
+                Some(wf) => (200, wf.to_json()),
+                None => (404, json!({"error": "workflow not found"})),
+            }
+        }
+        ("DELETE", ["api", "workflows", id]) => {
+            let Ok(wid) = id.parse::<u32>() else { return (400, json!({"error": "bad workflow id"})); };
+            if engine.remove_workflow(wid) {
+                (200, json!({"ok": true, "deleted": wid}))
+            } else {
+                (404, json!({"error": "workflow not found"}))
+            }
+        }
+        ("POST", ["api", "workflows", id, "run"]) => {
+            let Ok(wid) = id.parse::<u32>() else { return (400, json!({"error": "bad workflow id"})); };
+            if engine.workflow(wid).is_none() { return (404, json!({"error": "workflow not found"})); }
+            let base_name = serde_json::from_str::<Value>(body).ok()
+                .and_then(|v| v.get("base_name").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default();
+            match engine.run_workflow(wid, &base_name) {
+                Ok((cid, jid)) => (200, json!({
+                    "ok": true, "workflow_id": wid, "channel_id": cid, "job_id": jid,
+                    "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+                })),
+                Err(e) => (409, json!({"error": e})),
+            }
+        }
         ("POST", ["api", "channels", id, action]) => {
             let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad channel id"})) };
             if engine.channel(cid).is_none() { return (404, json!({"error": "channel not found"})); }
@@ -75,25 +125,57 @@ pub fn route(engine: &mut CaptureEngine, method: &str, path: &str) -> (u16, Valu
     }
 }
 
-fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine) {
+/// Read one HTTP/1.1 request (headers + `Content-Length` body) from the stream.
+fn read_http_request(stream: &mut TcpStream) -> (String, String) {
     let mut buf = Vec::new();
-    let mut tmp = [0u8; 1024];
+    let mut tmp = [0u8; 4096];
+    let mut header_end = None;
     loop {
         match stream.read(&mut tmp) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 buf.extend_from_slice(&tmp[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 32 * 1024 { break; }
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    break;
+                }
+                if buf.len() > 64 * 1024 { break; }
             }
         }
     }
-    let req = String::from_utf8_lossy(&buf);
-    let mut first = req.lines().next().unwrap_or("").split_whitespace();
+    let Some(he) = header_end else {
+        return (String::from_utf8_lossy(&buf).to_string(), String::new());
+    };
+    let head = String::from_utf8_lossy(&buf[..he]).to_string();
+    let content_length = head.lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") { v.trim().parse::<usize>().ok() } else { None }
+        })
+        .unwrap_or(0)
+        .min(1024 * 1024);
+    while buf.len() < he + content_length {
+        match stream.read(&mut tmp) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+    let end = (he + content_length).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[he..end]).to_string();
+    (head, body)
+}
+
+fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine) {
+    let (head, body) = read_http_request(stream);
+    let mut first = head.lines().next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("");
     let path = first.next().unwrap_or("/");
-    let (status, body) = route(engine, method, path);
-    let reason = match status { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict", _ => "Error" };
-    let text = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
+    let (status, out) = route_with_body(engine, method, path, &body);
+    let reason = match status {
+        200 => "OK", 201 => "Created", 400 => "Bad Request", 404 => "Not Found",
+        405 => "Method Not Allowed", 409 => "Conflict", _ => "Error",
+    };
+    let text = serde_json::to_string(&out).unwrap_or_else(|_| "{}".into());
     let resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", text.len(), text);
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
@@ -131,6 +213,30 @@ mod tests {
         // health & unknown route unchanged
         assert_eq!(route(&mut e, "GET", "/health").0, 200);
         assert_eq!(route(&mut e, "GET", "/api/none").0, 404);
+    }
+
+    #[test]
+    fn workflow_routes_crud_and_run() {
+        let mut e = CaptureEngine::new();
+        let body = r#"{"name":"SDI 1 - Capture","source":"SDI 1","trigger":{"kind":"Manual"},"actions":["Capture"],"outputs":[{"name":"Primary","kind":"Mimir","template":"{base}.{index}"}]}"#;
+        let (st, out) = route_with_body(&mut e, "POST", "/api/workflows", body);
+        assert_eq!(st, 201);
+        assert_eq!(out["id"], 1);
+        assert_eq!(route(&mut e, "GET", "/api/workflows").1["workflows"].as_array().unwrap().len(), 1);
+        assert_eq!(route(&mut e, "GET", "/api/workflows/1").0, 200);
+        assert_eq!(route(&mut e, "GET", "/api/workflows/9").0, 404);
+        // duplicate name rejected
+        assert_eq!(route_with_body(&mut e, "POST", "/api/workflows", body).0, 400);
+        // malformed JSON -> 400
+        assert_eq!(route_with_body(&mut e, "POST", "/api/workflows", "{").0, 400);
+        // run creates channel + records
+        let (st, out) = route_with_body(&mut e, "POST", "/api/workflows/1/run", "{}");
+        assert_eq!(st, 200);
+        assert_eq!(out["state"], "Recording");
+        // second run conflicts (channel already Recording)
+        assert_eq!(route_with_body(&mut e, "POST", "/api/workflows/1/run", "{}").0, 409);
+        assert_eq!(route(&mut e, "DELETE", "/api/workflows/1").0, 200);
+        assert_eq!(route(&mut e, "GET", "/api/workflows/1").0, 404);
     }
 
     #[test]

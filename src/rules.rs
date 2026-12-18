@@ -37,6 +37,15 @@ pub fn stop_exclusive_frame_count(start_frame: u64, stop_frame: u64) -> u64 {
     stop_frame.saturating_sub(start_frame)
 }
 
+/// Recurring Segment duration validation (documented range 5 min .. 8 h).
+pub fn validate_recurring_segment(minutes: u32) -> Result<(), String> {
+    if (RECURRING_MIN_MINUTES..=RECURRING_MAX_MINUTES).contains(&minutes) {
+        Ok(())
+    } else {
+        Err("Recurring Segment duration must be 5..=480 minutes".into())
+    }
+}
+
 /// Web Service trigger queue limit per host (documented 16).
 pub const WEB_SERVICE_QUEUE_LIMIT: usize = 16;
 /// Recurring Segment duration range in minutes (documented 5 min .. 8 h).

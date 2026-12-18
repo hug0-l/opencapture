@@ -64,12 +64,21 @@ pub struct Job {
 pub struct CaptureEngine {
     pub channels: Vec<Channel>,
     pub jobs: Vec<Job>,
+    /// Workflow documents (see `crate::spec`).
+    pub workflows: Vec<crate::spec::Workflow>,
     next_id: u32,
     next_job: u64,
+    next_workflow: u32,
 }
 
 impl CaptureEngine {
     pub fn new() -> Self { Self::default() }
+
+    /// Allocate the next workflow id (used by `crate::spec`).
+    pub(crate) fn alloc_workflow_id(&mut self) -> u32 {
+        self.next_workflow += 1;
+        self.next_workflow
+    }
 
     pub fn add_channel(&mut self, name: &str, source: &str, trigger: TriggerKind, segment_minutes: u32) -> Result<u32, String> {
         if trigger == TriggerKind::RecurringSegment && !valid_recurring_duration_minutes(segment_minutes) {

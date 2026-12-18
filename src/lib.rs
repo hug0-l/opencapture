@@ -4,6 +4,7 @@ pub mod http;
 pub mod mimir;
 pub mod rules;
 pub mod snmp;
+pub mod spec;
 pub mod workflow;
 pub use workflow::{
     next_state, valid_recurring_duration_minutes, CaptureEngine, Channel, ChannelState, Job,
