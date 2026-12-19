@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 
 use crate::storage;
 
-/// Default Live Stream web-app URL (documented port 8089).
+/// Default streaming service web-app URL (documented port 8089).
 pub const DEFAULT_LIVE_STREAM_URL: &str = "http://localhost:8089/";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +29,7 @@ impl Default for Settings {
     }
 }
 
-/// Validate the configured Live Stream URL: trimmed HTTP(S) URL with a host and no
+/// Validate the configured streaming service URL: trimmed HTTP(S) URL with a host and no
 /// whitespace/control characters.  Only `http://` and `https://` are accepted.
 pub fn validate_live_stream_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();

@@ -1,4 +1,4 @@
-//! OpenCapture core: clean-room reimplementation of the Lightspeed Live Capture-class suite.
+//! OpenCapture core: clean-room reimplementation of the the original capture platform-class suite.
 #![recursion_limit = "512"]
 pub mod capture_mode;
 pub mod dai;

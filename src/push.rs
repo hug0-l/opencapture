@@ -1,7 +1,7 @@
 //! CapturePush package-deploy model: S3 key composition, HLS/MPD manifest
 //! parsing, incremental playlist prefix publishing and queue/retry state.
 //!
-//! Key differences from the Live Stream push path:
+//! Key differences from the streaming service push path:
 //! * Capture key = target path (one leading `/` stripped) + relative path joined
 //!   with `\` then converted to `/`; a non-blank Mimir asset name is prefixed onto
 //!   the target first.
@@ -53,7 +53,7 @@ pub fn compose_capture_key(target_path: &str, rel_path: &str, mimir_asset_name: 
     joined.replace('\\', "/")
 }
 
-/// Compose a MediaFramework (Live Stream) S3 key: `s3Path + "/" + fileName`.
+/// Compose a MediaFramework (streaming service) S3 key: `s3Path + "/" + fileName`.
 pub fn compose_live_s3_key(s3_path: &str, file_name: &str) -> String {
     format!("{}/{}", s3_path.trim_end_matches('/'), file_name.trim_start_matches('/'))
 }

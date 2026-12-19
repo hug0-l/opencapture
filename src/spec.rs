@@ -1,7 +1,7 @@
 //! OpenCapture workflow document (own JSON schema; cleanroom-spec decision LC-08).
 //!
 //! A workflow names a source, a trigger, the actions it performs (Capture / Tape / Push /
-//! Deploy) and its outputs.  The schema is OpenCapture-owned: no Vantage DB or XML
+//! Deploy) and its outputs.  The schema is OpenCapture-owned: no the original workflow platform DB or XML
 //! dependency is implied.  Example:
 //!
 //! ```json

@@ -1,7 +1,7 @@
 //! Bundled OpenCapture suite descriptor.
 //!
-//! Decision (cleanroom-spec README, 2026-12-18): Lightspeed Live Capture (`30-*`),
-//! Live Source (`40-*`) and Live Stream (`50-*`) are reimplemented as **one bundled
+//! Decision (cleanroom-spec README, 2026-12-18): the original capture platform (`30-*`),
+//! source service (`40-*`) and streaming service (`50-*`) are reimplemented as **one bundled
 //! suite** in this repository — one installer/bundle, one shared persistence service,
 //! one shared codec/media policy.  This module is the machine-readable bundle manifest
 //! used by the installer, the CLI (`opencapture suite`) and tests.
@@ -9,7 +9,7 @@
 pub const BUNDLE_NAME: &str = "OpenCapture Suite";
 pub const BUNDLE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Shared persistence role used by every product in the bundle (the originals install a
-/// single "Telestream Live Persistence Service" shared by Live Source and Live Stream).
+/// single "the original vendor Live Persistence Service" shared by source service and streaming service).
 pub const PERSISTENCE_SERVICE: &str = "OpenCapture Persistence Service";
 /// Own service-account convention; no vendor accounts.
 pub const SERVICE_ACCOUNT_DEFAULT: &str = "NT AUTHORITY\\LocalSystem";

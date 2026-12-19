@@ -1,14 +1,14 @@
 # OpenCapture
 
-Rust clean-room reimplementation of a Telestream Lightspeed-class live/tape capture suite.
+Rust clean-room reimplementation of a reference-class live/tape capture suite.
 **Bundled suite**: one repository / one bundle installs three products that share the persistence
 service and codec/media policy:
 
 | Bundle id | Own product | Spec | Original specimen | Requirement prefix |
 |---|---|---|---|---|
-| `capture` | OpenCapture Capture | `cleanroom-spec/30-capture-4.0.1-spec.md`, `31-*` | Lightspeed Live Capture 4.0.1 | `LC-*` |
-| `source` | OpenCapture Source | `cleanroom-spec/40-livesource-3.3.0-spec.md` | Live Source 3.3.0.813 | `LS-*` |
-| `stream` | OpenCapture Stream | `cleanroom-spec/50-livestream-3.1.7-spec.md` | Live Stream 3.1.7.17 | `LV-*` |
+| `capture` | OpenCapture Capture | `cleanroom-spec/local design notes`, `31-*` | the original capture platform 4.0.1 | `LC-*` |
+| `source` | OpenCapture Source | `cleanroom-spec/local design notes` | the source service | `LS-*` |
+| `stream` | OpenCapture Stream | `cleanroom-spec/local design notes` | the streaming service | `LV-*` |
 
 Decisions: `cleanroom-spec/96-unknowns-register.md`. The bundle manifest is machine-readable in
 `src/suite.rs`; `opencapture suite` prints it as JSON (bundle name, shared persistence service,
@@ -132,7 +132,7 @@ OpenCapture branding, handwritten CSS/JS, and make no external network requests:
 | `GET /api/channels/{id}/slate.svg` | Generated preview slate artwork (`image/svg+xml; charset=utf-8`) |
 
 Top app bar: **Live Capture** (default), **Tape Capture**, **Source Manager**, **Group Portal**,
-**Live Stream**, **System Settings**, **Live Stores**, **Triggers**, **SNMP**; plus API health dot,
+**streaming service**, **System Settings**, **Live Stores**, **Triggers**, **SNMP**; plus API health dot,
 version and an **OpenAPI** link to `/api/openapi.json`. Every panel is functional — there are no
 "not available in this build" banners or disabled placeholder buttons.
 
@@ -164,7 +164,7 @@ version and an **OpenAPI** link to `/api/openapi.json`. Every panel is functiona
   and validation errors from the server are shown inline. **System Settings** saves
   `live_stream_url`, warning/critical thresholds and job expiry via `POST /api/settings`, and lists
   documented reference ports (REST 15000, Source Manager 8090, Group Portal 8084, preview
-  1024–65534, RTMP 1935, NMOS 1.3 / 4212 / 3215, Live Stream 8089, Web Service trigger 17000,
+  1024–65534, RTMP 1935, NMOS 1.3 / 4212 / 3215, streaming service 8089, Web Service trigger 17000,
   Recurring Segment 19000). **Live Stores** shows the storage rules (default `D:\`, 90%/98%
   thresholds, 24 h job expiry, UNC alias rule), an Add Live Store form (Name, Location, Alias,
   reported Disk used %) with inline validation errors, and the stores table with Used % and the
@@ -176,8 +176,8 @@ version and an **OpenAPI** link to `/api/openapi.json`. Every panel is functiona
 - **Group Portal** — functional CRUD over `/api/groups`: create/edit/delete groups with name,
   address, port (default 8084) and users (`name: role` per line; roles Administrator, Operator,
   Scheduler, Monitor) and a groups table with per-user tags.
-- **Live Stream** — shows the stored `live_stream_url` (default `http://localhost:8089/`), a
-  managed-by **OpenCapture Stream** note, an **Open Live Stream** link that opens the configured URL
+- **streaming service** — shows the stored `live_stream_url` (default `http://localhost:8089/`), a
+  managed-by **OpenCapture Stream** note, an **Open streaming service** link that opens the configured URL
   in a new tab, and a form that saves the URL through `POST /api/settings`.
 - **SNMP** — scalars, live source OID table, notifications and status group, plus a **Trap preview**
   form that posts to `POST /api/snmp/traps/preview` and shows the varbind JSON in MIB order.
@@ -199,7 +199,7 @@ node --check ui/app.js # console script syntax check
 ```
 
 Covered: source-definition CRUD and SRT/flow-control validation; Live Store CRUD, UNC alias rule and
-disk states; Group Portal CRUD and roles; settings/Live Stream URL validation; derived channel
+disk states; Group Portal CRUD and roles; settings/streaming service URL validation; derived channel
 groups; Tape workflows, workflow PUT, `?action=` filters; record options (base name, timed,
 timecodes, duration, ignore discontinuity) persisted on jobs; SVG slate route and content type;
 OpenAPI paths and methods; embedded-GUI labels and absence of placeholder banners; DAI rules
@@ -221,7 +221,7 @@ duration/queue-window intake (`tests/scheduler_intake_test.rs`).
   state), Group Portal groups, console settings (`live_stream_url`, thresholds)
 - [x] embedded Web GUI with all panels functional (Live Capture workbench + Record dialog options +
   Jobs timing, Tape Capture, Source Manager with editable Configure Source forms, System Settings,
-  Live Stores, Triggers, Group Portal, Live Stream link, SNMP), derived Channel Groups, generated
+  Live Stores, Triggers, Group Portal, streaming service link, SNMP), derived Channel Groups, generated
   SVG preview slate, OpenAPI link; 2 s auto-refresh; inline API errors; unit + HTTP + UI tests
 - [x] minimal SNMPv2c UDP agent (BER Get/GetNext/Response/Inform/Trapv2, 26-object MIB catalog,
   engine-mapped scalars, HTTP config/status + trap send, `snmp-agent` CLI)

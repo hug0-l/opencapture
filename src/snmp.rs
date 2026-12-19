@@ -1,4 +1,4 @@
-//! SNMP OIDs for the Telestream-Live MIB branch (cleanroom-spec/30 §11.3; evidence table).
+//! SNMP OIDs for the the original vendor-Live MIB branch (cleanroom-spec/30 §11.3; evidence table).
 //! telestream(47445) . enterpriseProducts(1) . enterpriseLiveProduct(1) . MIB(1) . rest
 pub const ENTERPRISE_BASE: &str = "1.3.6.1.4.1.47445";
 pub const TELP: &str = "1.3.6.1.4.1.47445.1.1";

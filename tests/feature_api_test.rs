@@ -1,5 +1,5 @@
 //! End-to-end HTTP tests for the console feature APIs: source definitions, Live Stores,
-//! Group Portal groups, settings/Live Stream, tape workflows + action filters, derived
+//! Group Portal groups, settings/streaming service, tape workflows + action filters, derived
 //! channel groups, record options with base name/timing, and generated SVG slates.
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -60,7 +60,7 @@ fn spawn_server() -> (Child, u16) {
 fn feature_apis_work_over_http() {
     let (mut child, port) = spawn_server();
 
-    // ---- settings: default Live Stream URL, then update ----
+    // ---- settings: default streaming service URL, then update ----
     let (st, s) = json(port, "GET", "/api/settings", None);
     assert_eq!(st, 200);
     assert_eq!(s["live_stream_url"], "http://localhost:8089/");

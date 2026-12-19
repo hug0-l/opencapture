@@ -265,7 +265,7 @@ mod tests {
             assert!(INDEX_HTML.contains(value), "System Settings missing reference value {value}");
         }
 
-        // 4) Tape Capture, Group Portal and Live Stream are functional panels — no placeholder banners/buttons.
+        // 4) Tape Capture, Group Portal and streaming service are functional panels — no placeholder banners/buttons.
         assert_eq!(INDEX_HTML.matches("Not available in this build").count(), 0);
         assert!(!INDEX_HTML.contains("Planned ·"));
         assert!(!INDEX_HTML.contains("not available in this build"));
@@ -289,7 +289,7 @@ mod tests {
         for token in ["'/api/groups'", "/api/groups/", "PUT"] {
             assert!(APP_JS.contains(token), "Group Portal JS missing {token}");
         }
-        // Live Stream: settings entry + open link + managed-by note.
+        // streaming service: settings entry + open link + managed-by note.
         for id in ["panel-live-stream", "live-stream-open", "live-stream-url", "stream-form", "live-stream-info"] {
             assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "Live Stream missing {id}");
         }
@@ -346,7 +346,7 @@ mod tests {
             assert!(APP_JS.contains(token) || INDEX_HTML.contains(&token.trim_matches('\'')), "console missing wiring {token}");
         }
 
-        // Default Live Stream URL is served from settings, not hard-coded into the assets.
+        // Default streaming service URL is served from settings, not hard-coded into the assets.
         assert!(INDEX_HTML.contains("localhost:8089"));
         assert!(!INDEX_HTML.contains(crate::settings::DEFAULT_LIVE_STREAM_URL));
         assert!(!APP_JS.contains(crate::settings::DEFAULT_LIVE_STREAM_URL));
