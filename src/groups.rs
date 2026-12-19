@@ -23,6 +23,35 @@ pub struct Group {
     pub address: String,
     pub port: u16,
     pub users: Vec<GroupUser>,
+    /// Extra servers assigned to the group (Group Details > Extra Servers).
+    pub extra_servers: Vec<String>,
+    /// Inactive specifications recorded on the group (Group Details > Inactive Specifications).
+    pub inactive_specifications: Vec<String>,
+}
+
+/// Parse an optional string array (`extra_servers`, `inactive_specifications`): trimmed,
+/// non-empty, at most 64 unique entries without control characters.
+pub fn parse_string_list(v: &Value, label: &str) -> Result<Vec<String>, String> {
+    let arr = v.as_array().ok_or_else(|| invalid(format!("{label} must be an array of strings")))?;
+    if arr.len() > 64 {
+        return Err(invalid(format!("{label} accepts at most 64 entries")));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for entry in arr {
+        let s = entry.as_str().ok_or_else(|| invalid(format!("{label} entries must be strings")))?;
+        let t = s.trim();
+        if t.is_empty() {
+            return Err(invalid(format!("{label} entries must not be empty")));
+        }
+        if t.chars().count() > 200 || t.chars().any(|c| c.is_control()) {
+            return Err(invalid(format!("{label} entries must be at most 200 characters without control characters")));
+        }
+        if out.iter().any(|x| x == t) {
+            return Err(invalid(format!("duplicate {label} entry '{t}'")));
+        }
+        out.push(t.to_string());
+    }
+    Ok(out)
 }
 
 fn invalid(msg: impl Into<String>) -> String {
@@ -115,7 +144,101 @@ impl Group {
             "address": self.address,
             "port": self.port,
             "users": self.users.iter().map(|u| json!({"name": u.name, "role": u.role})).collect::<Vec<_>>(),
+            "extra_servers": self.extra_servers,
+            "inactive_specifications": self.inactive_specifications,
         })
+    }
+
+    fn parse_user_body(v: &Value, require_role: bool) -> Result<(String, Option<String>), String> {
+        let o = v.as_object().ok_or_else(|| invalid("user body must be a JSON object"))?;
+        let name = match o.get("name") {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(_) => return Err(invalid("user name must be a string")),
+            None => return Err(invalid("user name is required")),
+        };
+        if name.is_empty() {
+            return Err(invalid("user name is required"));
+        }
+        if name.chars().any(|c| c.is_control()) {
+            return Err(invalid("user name must not contain control characters"));
+        }
+        let role = match o.get("role") {
+            None | Some(Value::Null) => {
+                if require_role { None } else { Some(DEFAULT_GROUP_ROLE.to_string()) }
+            }
+            Some(Value::String(s)) => Some(s.trim().to_string()),
+            Some(_) => return Err(invalid("user role must be a string")),
+        };
+        if let Some(r) = &role {
+            if !GROUP_ROLES.contains(&r.as_str()) {
+                return Err(invalid(format!(
+                    "unknown role '{r}' for user '{name}' (expected one of {GROUP_ROLES:?})"
+                )));
+            }
+        }
+        Ok((name, role))
+    }
+
+    /// Add a user (`{"name": "...", "role": "..."}`; role defaults to Operator).
+    pub fn add_user(&mut self, v: &Value) -> Result<GroupUser, String> {
+        let (name, role) = Self::parse_user_body(v, false)?;
+        let role = role.unwrap_or_else(|| DEFAULT_GROUP_ROLE.to_string());
+        if self.users.iter().any(|u| u.name == name) {
+            return Err(format!("user '{name}' already exists in group '{}'", self.name));
+        }
+        self.users.push(GroupUser { name, role });
+        validate_group(self)?;
+        Ok(self.users.last().cloned().unwrap())
+    }
+
+    /// Update a user selected by current `name`; body may contain a new `name` and/or `role`.
+    pub fn update_user(&mut self, current: &str, v: &Value) -> Result<GroupUser, String> {
+        let current = current.trim();
+        let Some(pos) = self.users.iter().position(|u| u.name == current) else {
+            return Err(format!("user '{current}' not found"));
+        };
+        let o = v.as_object().ok_or_else(|| invalid("user body must be a JSON object"))?;
+        if let Some(extra) = o.keys().find(|k| !matches!(k.as_str(), "name" | "role")) {
+            return Err(invalid(format!("unknown user field '{extra}'")));
+        }
+        let mut next = self.users[pos].clone();
+        if let Some(v) = o.get("name") {
+            let new_name = v.as_str().map(str::trim).ok_or_else(|| invalid("user name must be a string"))?;
+            if new_name.is_empty() {
+                return Err(invalid("user name is required"));
+            }
+            if new_name.chars().any(|c| c.is_control()) {
+                return Err(invalid("user name must not contain control characters"));
+            }
+            if self.users.iter().enumerate().any(|(i, u)| i != pos && u.name == new_name) {
+                return Err(format!("user '{new_name}' already exists in group '{}'", self.name));
+            }
+            next.name = new_name.to_string();
+        }
+        if let Some(v) = o.get("role") {
+            let role = v.as_str().map(str::trim).ok_or_else(|| invalid("user role must be a string"))?;
+            if !GROUP_ROLES.contains(&role) {
+                return Err(invalid(format!(
+                    "unknown role '{role}' for user '{}' (expected one of {GROUP_ROLES:?})", next.name
+                )));
+            }
+            next.role = role.to_string();
+        }
+        if o.is_empty() {
+            return Err(invalid("user update must set name or role"));
+        }
+        self.users[pos] = next.clone();
+        validate_group(self)?;
+        Ok(next)
+    }
+
+    /// Remove a user by name.
+    pub fn remove_user(&mut self, name: &str) -> Result<GroupUser, String> {
+        let name = name.trim();
+        let Some(pos) = self.users.iter().position(|u| u.name == name) else {
+            return Err(format!("user '{name}' not found"));
+        };
+        Ok(self.users.remove(pos))
     }
 }
 
@@ -143,7 +266,15 @@ pub fn parse_group(v: &Value, id: u32) -> Result<Group, String> {
         None | Some(Value::Null) => Vec::new(),
         Some(u) => parse_users(u)?,
     };
-    let group = Group { id, name, address, port, users };
+    let extra_servers = match o.get("extra_servers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => parse_string_list(v, "extra_servers")?,
+    };
+    let inactive_specifications = match o.get("inactive_specifications") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => parse_string_list(v, "inactive_specifications")?,
+    };
+    let group = Group { id, name, address, port, users, extra_servers, inactive_specifications };
     validate_group(&group)?;
     Ok(group)
 }
@@ -199,8 +330,52 @@ mod tests {
             json!({"name": "g", "address": "a", "users": [{"name": "a"}, {"name": "a"}]}),
             json!({"name": "g", "address": "a", "users": [5]}),
             json!({"name": "g", "address": "a", "users": [{"role": "Operator"}]}),
+            json!({"name": "g", "address": "a", "extra_servers": "srv1"}),
+            json!({"name": "g", "address": "a", "extra_servers": [""]}),
+            json!({"name": "g", "address": "a", "extra_servers": ["s1", "s1"]}),
+            json!({"name": "g", "address": "a", "inactive_specifications": [5]}),
         ] {
             assert!(parse_group(&bad, 1).is_err(), "{bad} must be rejected");
         }
+    }
+
+    #[test]
+    fn group_user_crud_and_extra_lists() {
+        let mut g = parse_group(&json!({
+            "name": "Studio B", "address": "10.0.0.30",
+            "extra_servers": [" srv-extra-1 ", "srv-extra-2"],
+            "inactive_specifications": ["legacy-encoder"]
+        }), 7).unwrap();
+        assert_eq!(g.extra_servers, vec!["srv-extra-1", "srv-extra-2"]);
+        assert_eq!(g.inactive_specifications, vec!["legacy-encoder"]);
+        let j = g.to_json();
+        assert_eq!(j["extra_servers"][0], "srv-extra-1");
+        assert_eq!(j["inactive_specifications"][0], "legacy-encoder");
+
+        let u = g.add_user(&json!({"name": "alice", "role": "Administrator"})).unwrap();
+        assert_eq!((u.name.as_str(), u.role.as_str()), ("alice", "Administrator"));
+        let u = g.add_user(&json!({"name": "bob"})).unwrap();
+        assert_eq!(u.role, "Operator");
+        assert!(g.add_user(&json!({"name": "alice"})).is_err(), "duplicate user");
+        assert!(g.add_user(&json!({"name": "eve", "role": "Root"})).is_err());
+        assert!(g.add_user(&json!({"name": ""})).is_err());
+        assert!(g.add_user(&json!([])).is_err());
+
+        let u = g.update_user("bob", &json!({"role": "Scheduler"})).unwrap();
+        assert_eq!(u.role, "Scheduler");
+        let u = g.update_user("bob", &json!({"name": "robert"})).unwrap();
+        assert_eq!(u.name, "robert");
+        assert_eq!(u.role, "Scheduler");
+        assert!(g.update_user("robert", &json!({"role": "Nope"})).is_err());
+        assert!(g.update_user("robert", &json!({"name": "alice"})).is_err());
+        assert!(g.update_user("robert", &json!({})).is_err());
+        assert!(g.update_user("robert", &json!({"other": 1})).is_err());
+        assert!(g.update_user("missing", &json!({"role": "Monitor"})).is_err());
+        assert_eq!(g.users.len(), 2);
+        let removed = g.remove_user("alice").unwrap();
+        assert_eq!(removed.name, "alice");
+        assert!(g.remove_user("alice").is_err());
+        assert_eq!(g.users.len(), 1);
+        assert_eq!(g.users[0].name, "robert");
     }
 }

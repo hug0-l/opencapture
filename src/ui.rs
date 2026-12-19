@@ -197,10 +197,108 @@ mod tests {
         for token in ["base_name", "timed", "start_timecode", "stop_timecode", "duration_secs", "ignore_discontinuity"] {
             assert!(APP_JS.contains(token), "Record dialog JS must send {token}");
         }
-        // No disabled placeholder fields remain in the Record dialog markup.
+        // Record dialog carries real Primary/Secondary Output Location fields, Disable Cue and
+        // base name; no disabled placeholder fields remain in the dialog markup.
         let dialog_html = &INDEX_HTML[INDEX_HTML.find("id=\"record-dialog\"").unwrap()..];
-        assert!(!dialog_html.contains("Output Location"));
+        for id in ["record-primary-output", "record-secondary-output", "record-disable-cue"] {
+            assert!(dialog_html.contains(&format!("id=\"{id}\"")), "Record dialog missing control {id}");
+        }
+        for label in ["Primary Output Location", "Secondary Output Location", "Disable Cue"] {
+            assert!(dialog_html.contains(label), "Record dialog missing label {label}");
+        }
+        for token in ["primary_output", "secondary_output", "disable_cue"] {
+            assert!(APP_JS.contains(token), "Record dialog JS must send {token}");
+        }
         assert!(!dialog_html.contains("documented placeholders"));
+
+        // Live Capture depth: previews, gang menu, audio meters, timecode source, job counts.
+        for label in [
+            "Gang", "Gang All", "Ungang All", "Record Ganged", "Stop Ganged", "Record Ganged Custom",
+            "Preferences",
+        ] {
+            assert!(INDEX_HTML.contains(label), "Live Capture missing feature label {label}");
+        }
+        for id in ["gang-menu", "btn-preferences", "channel-options-dialog", "confirm-dialog", "resource-alert"] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "Live Capture missing dialog/control {id}");
+        }
+        for token in [
+            "Timecode Source", "Analog LTC", "RS422", "Computer Clock", "Gang Recording",
+            "Audio Meters and Controls", "Source File Selections", "Video Details", "Audio Details",
+            "Record Options", "Channel Options",
+        ] {
+            assert!(APP_JS.contains(token), "Live Capture JS missing {token}");
+        }
+        for token in [
+            "'/preview'", "'/options'", "'/api/channels/gang'", "queued_jobs", "failed_jobs",
+            "audio_pair", "audio_muted", "renderAudioMeters", "slate.svg?v=", "record-options",
+        ] {
+            assert!(APP_JS.contains(token) || INDEX_HTML.contains(&token.trim_matches('\'')), "Live Capture wiring missing {token}");
+        }
+
+        // Preferences / Notification Settings / typed System Settings.
+        for id in [
+            "settings-rtmp-port", "settings-preview-min", "settings-preview-max", "settings-advanced-mode",
+            "advanced-mode-toggle", "preferences-form", "pref-confirm-start", "pref-confirm-stop",
+            "pref-immediate-start", "pref-immediate-stop", "notifications-form", "notif-enabled",
+            "notif-drive", "notif-disk-high", "notif-disk-crit", "notif-cpu-high", "notif-cpu-crit",
+            "notif-gpu-util-high", "notif-gpu-util-crit", "notif-gpu-mem-high", "notif-gpu-mem-crit",
+            "notif-mem-high", "notif-mem-crit", "notif-nic-high", "notif-nic-crit", "notif-status",
+        ] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "Settings missing control {id}");
+        }
+        for label in [
+            "Prompt for Confirmation Before Starting Recordings", "Prompt for Confirmation Before Stopping Recordings",
+            "Enable Immediate Ganged Start", "Enable Immediate Ganged Stop",
+            "Enable System Resource Notifications", "File Drive", "High Disk Usage Threshold",
+            "Critical Disk Usage Threshold", "High CPU Usage Threshold", "Critical CPU Usage Threshold",
+            "High GPU Utilization Threshold", "High GPU Memory Threshold", "High Memory Usage Threshold",
+            "High NIC Utilization Threshold", "Advanced Mode", "RTMP listener port",
+        ] {
+            assert!(INDEX_HTML.contains(label), "Settings missing feature label {label}");
+        }
+        for token in ["'/api/notifications/status'", "confirm_before_start", "immediate_ganged_start", "applyAdvancedMode"] {
+            assert!(APP_JS.contains(token), "Settings JS missing {token}");
+        }
+
+        // Tape Capture depth: Clip panel, Tapes/Clips lists, Clip Log toolbar, Preview Player.
+        for id in [
+            "clip-log", "clip-form", "clip-name", "clip-mark-in", "clip-mark-out", "clip-duration",
+            "clip-duration-lock", "clip-metadata", "clip-log-text", "tapes-body", "clips-body",
+            "tape-new-form", "btn-clip-order", "btn-capture-clips", "btn-whole-tape",
+            "btn-edl-export", "btn-edl-import", "tape-capture-dialog", "order-dialog", "edl-dialog",
+            "tape-preview", "tape-timecode", "tape-audio-meters", "vtr-shortcuts",
+        ] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "Tape Capture missing control {id}");
+        }
+        for label in [
+            "Clip panel", "Clip Name", "Mark In", "Mark Out", "Duration", "Duration Lock",
+            "Tapes", "Clips On Tape", "Set Clip Order", "Whole Tape Capture", "Capture Clips",
+            "Import EDL", "Export EDL", "Preview Player", "Timecode Override", "VTR controls",
+        ] {
+            assert!(INDEX_HTML.contains(label), "Tape Capture missing label {label}");
+        }
+        for token in [
+            "'/api/tape/tapes'", "'/api/tape/clips'", "'/api/tape/order'", "'/api/tape/edl'",
+            "'/api/tape/edl/import'", "'/api/tape/capture/whole'", "'/api/tape/capture/clips'",
+            "duration_locked", "Whole Tape Capture", "Capture Clips", "fmtTc",
+        ] {
+            assert!(APP_JS.contains(token), "Tape Capture JS missing {token}");
+        }
+
+        // Group Portal details, users CRUD, export/import.
+        for id in [
+            "group-detail", "groups-export-btn", "groups-import-btn", "group-import-dialog",
+            "group-import-text",
+        ] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "Group Portal missing control {id}");
+        }
+        for token in [
+            "'/api/groups/export'", "'/api/groups/import'", "/users/", "Group Details",
+            "Extra Servers", "Inactive Specifications", "Manage Users", "Open Source", "guserAction",
+            "group-user-name", "group-user-role", "group-users-body",
+        ] {
+            assert!(APP_JS.contains(token) || INDEX_HTML.contains(&token.trim_matches('\'')), "Group Portal JS missing {token}");
+        }
 
         // Channel Groups are derived from channels and filter Channel Previews; previews use the SVG slate.
         assert!(INDEX_HTML.contains("id=\"selection-groups\""));

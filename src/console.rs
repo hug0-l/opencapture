@@ -1,0 +1,1443 @@
+//! Console UI domain state and logic for OpenCapture Capture:
+//! - per-channel options (Gang toggle, Timecode Source, Labels, Variables, output defaults,
+//!   audio pair/mute, Disable Cue) with validation;
+//! - generated channel preview payloads (timecode, 8 audio pairs, video/audio details, state);
+//! - Tape Capture tapes, clips (Mark In/Out, Duration/Duration Lock, Metadata/Log), clip
+//!   stitch order, CSV EDL import/export;
+//! - persisted resource report state used by Notification Settings warnings.
+use std::collections::BTreeMap;
+
+use serde_json::{json, Value};
+
+use crate::settings::{
+    evaluate_resources, merged_metrics, ResourceMetrics, ResourceReport, Settings,
+};
+use crate::workflow::{
+    add_seconds_to_timecode, format_timecode, parse_timecode, parse_timecode_loose,
+    timecode_span_secs, CaptureEngine, Channel, ChannelState, TriggerKind, TIMECODE_FPS,
+};
+
+/// Up to 8 stereo audio pairs are exposed per channel (one audible pair at a time).
+pub const AUDIO_PAIRS: u8 = 8;
+/// Timecode Source choices documented on the channel card menu.
+pub const TIMECODE_SOURCES: [&str; 5] = ["Source", "Computer Clock", "None", "Analog LTC", "RS422"];
+/// Default stitched output timecode when no override is configured.
+pub const DEFAULT_STITCH_TIMECODE: &str = "01:00:00;00";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimecodeSource {
+    Source,
+    ComputerClock,
+    None,
+    AnalogLtc,
+    Rs422,
+}
+
+impl TimecodeSource {
+    pub fn parse(s: &str) -> Option<Self> {
+        let key: String = s.chars().filter(|c| !c.is_whitespace() && *c != '_' && *c != '-').collect::<String>().to_ascii_lowercase();
+        match key.as_str() {
+            "source" => Some(Self::Source),
+            "computerclock" | "clock" | "computer" => Some(Self::ComputerClock),
+            "none" | "off" | "disabled" => Some(Self::None),
+            "analogltc" | "ltc" | "analog" => Some(Self::AnalogLtc),
+            "rs422" | "serial" => Some(Self::Rs422),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "Source",
+            Self::ComputerClock => "Computer Clock",
+            Self::None => "None",
+            Self::AnalogLtc => "Analog LTC",
+            Self::Rs422 => "RS422",
+        }
+    }
+}
+
+impl Default for TimecodeSource {
+    fn default() -> Self {
+        Self::Source
+    }
+}
+
+/// Gang Recording is available on Manual, Recurring Segment and Web Service channels.
+pub fn gang_eligible(trigger: TriggerKind) -> bool {
+    !matches!(trigger, TriggerKind::Dai | TriggerKind::CalDav)
+}
+
+fn parse_string_map(v: &Value, label: &str) -> Result<BTreeMap<String, String>, String> {
+    let o = v.as_object().ok_or_else(|| format!("{label} must be a JSON object of string values"))?;
+    if o.len() > 64 {
+        return Err(format!("{label} accepts at most 64 entries"));
+    }
+    let mut out = BTreeMap::new();
+    for (k, val) in o {
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!("{label} keys must not be empty"));
+        }
+        if key.chars().count() > 64 {
+            return Err(format!("{label} key '{key}' must be at most 64 characters"));
+        }
+        if key.chars().any(|c| c.is_control()) {
+            return Err(format!("{label} key '{key}' must not contain control characters"));
+        }
+        let s = val.as_str().ok_or_else(|| format!("{label}.{key} must be a string"))?;
+        if s.chars().count() > 1024 {
+            return Err(format!("{label}.{key} must be at most 1024 characters"));
+        }
+        if s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+            return Err(format!("{label}.{key} must not contain control characters"));
+        }
+        out.insert(key.to_string(), s.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_location_text(v: &Value, label: &str) -> Result<String, String> {
+    let raw = v.as_str().ok_or_else(|| format!("{label} must be a string"))?;
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > 1024 {
+        return Err(format!("{label} must be at most 1024 characters"));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(format!("{label} must not contain control characters"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Per-channel options persisted in engine state (Gang, Timecode Source, Labels, Variables...).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelOptions {
+    pub gang: bool,
+    pub timecode_source: TimecodeSource,
+    pub labels: BTreeMap<String, String>,
+    pub variables: BTreeMap<String, String>,
+    pub primary_output: String,
+    pub secondary_output: String,
+    pub audio_muted: bool,
+    pub audio_pair: u8,
+    pub disable_cue: bool,
+}
+
+impl Default for ChannelOptions {
+    fn default() -> Self {
+        Self {
+            gang: false,
+            timecode_source: TimecodeSource::Source,
+            labels: BTreeMap::new(),
+            variables: BTreeMap::new(),
+            primary_output: String::new(),
+            secondary_output: String::new(),
+            audio_muted: false,
+            audio_pair: 1,
+            disable_cue: false,
+        }
+    }
+}
+
+impl ChannelOptions {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "gang": self.gang,
+            "timecode_source": self.timecode_source.as_str(),
+            "labels": self.labels,
+            "variables": self.variables,
+            "primary_output": self.primary_output,
+            "secondary_output": self.secondary_output,
+            "audio_muted": self.audio_muted,
+            "audio_pair": self.audio_pair,
+            "disable_cue": self.disable_cue,
+        })
+    }
+
+    /// Apply a partial patch atomically. Unknown keys and wrong types are rejected.
+    pub fn apply_patch(&mut self, v: &Value) -> Result<(), String> {
+        let o = v.as_object().ok_or_else(|| "options body must be a JSON object".to_string())?;
+        let mut next = self.clone();
+        for (key, value) in o {
+            match key.as_str() {
+                "gang" => next.gang = value.as_bool().ok_or_else(|| "gang must be a boolean".to_string())?,
+                "timecode_source" => {
+                    let raw = value.as_str().ok_or_else(|| "timecode_source must be a string".to_string())?;
+                    next.timecode_source = TimecodeSource::parse(raw)
+                        .ok_or_else(|| format!("unknown timecode_source '{raw}' (expected one of {TIMECODE_SOURCES:?})"))?;
+                }
+                "labels" => next.labels = parse_string_map(value, "labels")?,
+                "variables" => next.variables = parse_string_map(value, "variables")?,
+                "primary_output" => next.primary_output = parse_location_text(value, "primary_output")?,
+                "secondary_output" => next.secondary_output = parse_location_text(value, "secondary_output")?,
+                "audio_muted" => next.audio_muted = value.as_bool().ok_or_else(|| "audio_muted must be a boolean".to_string())?,
+                "audio_pair" => {
+                    let n = value.as_u64().ok_or_else(|| format!("audio_pair must be an integer 1..={AUDIO_PAIRS}"))?;
+                    if !(1..=AUDIO_PAIRS as u64).contains(&n) {
+                        return Err(format!("audio_pair must be an integer 1..={AUDIO_PAIRS}"));
+                    }
+                    next.audio_pair = n as u8;
+                }
+                "disable_cue" => next.disable_cue = value.as_bool().ok_or_else(|| "disable_cue must be a boolean".to_string())?,
+                other => return Err(format!("unknown channel option '{other}'")),
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
+/// Documented Current State wording derived from channel state + trigger.
+pub fn state_word(c: &Channel) -> &'static str {
+    match c.state {
+        ChannelState::Waiting => match c.trigger {
+            TriggerKind::WebService => "Listening...",
+            TriggerKind::CalDav => "Awaiting...",
+            _ => "Ready",
+        },
+        other => other.as_str(),
+    }
+}
+
+/// Generate the channel timecode for a Timecode Source at `now_epoch` (Unix seconds).
+/// `None` yields a zero/invalid placeholder; Computer Clock follows the wall clock;
+/// Source / Analog LTC / RS422 advance on the nominal 30 fps clock.
+pub fn timecode_for(source: TimecodeSource, channel_id: u32, now_epoch: f64) -> String {
+    let t = if now_epoch.is_finite() && now_epoch >= 0.0 { now_epoch } else { 0.0 };
+    match source {
+        TimecodeSource::None => "00:00:00:00".to_string(),
+        TimecodeSource::ComputerClock => {
+            let frames = (t.rem_euclid(86_400.0) * TIMECODE_FPS as f64) as u64;
+            format_timecode(frames)
+        }
+        TimecodeSource::Source => {
+            let base = 3600 * TIMECODE_FPS;
+            let frames = base + (t.rem_euclid(3600.0) * TIMECODE_FPS as f64) as u64 + u64::from(channel_id % 60) * TIMECODE_FPS;
+            format_timecode(frames)
+        }
+        TimecodeSource::AnalogLtc => {
+            let frames = (t.rem_euclid(3600.0) * TIMECODE_FPS as f64) as u64 + u64::from(channel_id % 30) * TIMECODE_FPS;
+            format_timecode(frames)
+        }
+        TimecodeSource::Rs422 => {
+            let base = 10 * 3600 * TIMECODE_FPS;
+            let frames = base + (t.rem_euclid(3600.0) * TIMECODE_FPS as f64) as u64 + u64::from(channel_id % 60) * TIMECODE_FPS;
+            format_timecode(frames)
+        }
+    }
+}
+
+/// Deterministic visual audio levels (0..=100) for the 8 stereo pairs. Recording channels
+/// show moving levels; Pending decays; other states are silent. A muted channel is all zero.
+pub fn audio_levels(state: ChannelState, muted: bool, active_pair: u8, seed: u32, now_ms: u64) -> Vec<Value> {
+    let mut out = Vec::with_capacity(AUDIO_PAIRS as usize);
+    for pair in 1..=AUDIO_PAIRS {
+        let (mut left, mut right) = if muted {
+            (0u64, 0u64)
+        } else {
+            let t = now_ms / 150;
+            match state {
+                ChannelState::Recording => {
+                    let l = 35 + (t.wrapping_mul(13).wrapping_add(u64::from(pair) * 37).wrapping_add(u64::from(seed) * 53) % 61);
+                    let r = 35 + (t.wrapping_mul(17).wrapping_add(u64::from(pair) * 29).wrapping_add(u64::from(seed) * 41) % 61);
+                    (l, r)
+                }
+                ChannelState::Pending => {
+                    let l = 8 + (t.wrapping_add(u64::from(pair) * 11) % 19);
+                    let r = 8 + (t.wrapping_add(u64::from(pair) * 7 + 3) % 19);
+                    (l, r)
+                }
+                _ => (0, 0),
+            }
+        };
+        if !muted && state == ChannelState::Recording && pair == active_pair {
+            left = (left + 10).min(100);
+            right = (right + 10).min(100);
+        }
+        let peak = left.max(right);
+        out.push(json!({
+            "pair": pair,
+            "label": format!("Pair {pair}"),
+            "left": left,
+            "right": right,
+            "peak": peak,
+            "active": pair == active_pair,
+        }));
+    }
+    out
+}
+
+fn parse_capture_format(input: Option<&str>) -> (u32, u32, u32) {
+    let mut width = 1920u32;
+    let mut height = 1080u32;
+    let mut fps = 25u32;
+    if let Some(text) = input {
+        if let Some(pos) = text.find("size=") {
+            let rest = &text[pos + 5..];
+            let nums: Vec<u32> = rest
+                .split(|c: char| !c.is_ascii_digit())
+                .take_while(|s| !s.is_empty() || true)
+                .filter_map(|s| s.parse::<u32>().ok())
+                .collect();
+            if nums.len() >= 2 && nums[0] >= 16 && nums[1] >= 16 && nums[0] <= 16384 && nums[1] <= 16384 {
+                width = nums[0];
+                height = nums[1];
+            }
+        }
+        if let Some(pos) = text.find("rate=") {
+            let rest = &text[pos + 5..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(v) = digits.parse::<u32>() {
+                if (1..=240).contains(&v) {
+                    fps = v;
+                }
+            }
+        }
+    }
+    (width, height, fps)
+}
+
+fn job_count(engine: &CaptureEngine, cid: u32, state: ChannelState) -> usize {
+    engine.jobs.iter().filter(|j| j.channel_id == cid && j.state == state).count()
+}
+
+fn output_info(engine: &CaptureEngine, c: &Channel, index: usize, override_location: &str) -> Value {
+    let label = if index == 0 { "Primary Output" } else { "Secondary Output" };
+    let wf_out = engine
+        .workflows
+        .iter()
+        .find(|w| w.name == c.name)
+        .and_then(|w| w.outputs.get(index))
+        .cloned();
+    match (wf_out, override_location.is_empty()) {
+        (Some(o), _) => {
+            let location = if override_location.is_empty() { String::new() } else { override_location.to_string() };
+            let text = if location.is_empty() {
+                format!("{} {} {}", o.kind, o.name, o.template)
+            } else {
+                format!("{} · {} {}", location, o.kind, o.name)
+            };
+            json!({
+                "name": o.name, "kind": o.kind, "template": o.template,
+                "location": location, "text": text.trim().to_string(), "configured": true,
+            })
+        }
+        (None, false) => json!({
+            "name": if index == 0 { "Primary" } else { "Secondary" },
+            "kind": "File", "template": "", "location": override_location,
+            "text": format!("{label}: {override_location}"), "configured": true,
+        }),
+        (None, true) => json!({
+            "name": if index == 0 { "Primary" } else { "Secondary" },
+            "kind": "", "template": "", "location": "", "text": "Not configured", "configured": false,
+        }),
+    }
+}
+
+/// Build the `GET /api/channels/{id}/preview` payload from real engine state + worker snapshot.
+pub fn preview_json(engine: &CaptureEngine, c: &Channel, now_epoch: f64, worker: Option<Value>) -> Value {
+    let opts = engine.console.options(c.id);
+    let active_job = engine
+        .jobs
+        .iter()
+        .rev()
+        .find(|j| j.channel_id == c.id && matches!(j.state, ChannelState::Recording | ChannelState::Pending));
+    let primary_override = active_job
+        .and_then(|j| j.primary_output.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| opts.primary_output.clone());
+    let secondary_override = active_job
+        .and_then(|j| j.secondary_output.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| opts.secondary_output.clone());
+    let (width, height, fps) = parse_capture_format(c.capture_input.as_deref());
+    let source_upper = c.source.to_uppercase();
+    let st2110 = source_upper.contains("2110");
+    let bit_depth = if st2110 || source_upper.contains("SDI") { 10 } else { 8 };
+    let encoder = worker
+        .as_ref()
+        .and_then(|w| w.get("encoder"))
+        .and_then(Value::as_str)
+        .unwrap_or("mpeg2video")
+        .to_string();
+    let worker_running = worker
+        .as_ref()
+        .and_then(|w| w.get("running"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let now_ms = (now_epoch.max(0.0) * 1000.0) as u64;
+    let levels = audio_levels(c.state, opts.audio_muted, opts.audio_pair, c.id, now_ms);
+    let tc = timecode_for(opts.timecode_source, c.id, now_epoch);
+    let source_files: Vec<Value> = opts
+        .variables
+        .iter()
+        .filter(|(k, v)| k.to_ascii_lowercase().contains("source") && !v.trim().is_empty())
+        .map(|(k, v)| json!({"name": k, "value": v}))
+        .collect();
+    let st_state = if c.state == ChannelState::Failed { "failure" } else { "live" };
+    let slate = format!(
+        "/api/channels/{}/slate.svg?v={}-{}",
+        c.id,
+        c.state.as_str(),
+        c.source.replace(' ', "%20")
+    );
+    json!({
+        "channel_id": c.id,
+        "workflow_name": c.name,
+        "name": c.name,
+        "source": c.source,
+        "trigger": c.trigger.as_str(),
+        "state": c.state.as_str(),
+        "state_word": state_word(c),
+        "timecode": tc,
+        "timecode_source": opts.timecode_source.as_str(),
+        "timecode_valid": opts.timecode_source != TimecodeSource::None,
+        "gang": opts.gang,
+        "gang_eligible": gang_eligible(c.trigger),
+        "queued_jobs": job_count(engine, c.id, ChannelState::Queued),
+        "failed_jobs": job_count(engine, c.id, ChannelState::Failed),
+        "disable_cue": opts.disable_cue,
+        "labels": opts.labels,
+        "variables": opts.variables,
+        "source_files": source_files,
+        "outputs": {
+            "primary": output_info(engine, c, 0, &primary_override),
+            "secondary": output_info(engine, c, 1, &secondary_override),
+        },
+        "audio": {
+            "pairs": AUDIO_PAIRS,
+            "active_pair": opts.audio_pair,
+            "muted": opts.audio_muted,
+            "levels": levels,
+            "sample_rate": 48000,
+            "channels": 16,
+            "codec": "mp2",
+        },
+        "video": {
+            "width": width,
+            "height": height,
+            "resolution": format!("{width}x{height}"),
+            "frame_rate": fps,
+            "bit_depth": bit_depth,
+            "format": format!("{fps}p"),
+            "codec": encoder,
+            "captions": if source_upper.contains("SDI") { "CEA-608/708" } else { "None" },
+            "color_space": "Rec.709",
+        },
+        "preview": {
+            "thumbnail_url": slate,
+            "slate_url": slate,
+            "live": c.state == ChannelState::Recording && worker_running,
+            "degraded": false,
+            "worker": worker.unwrap_or(Value::Null),
+        },
+        "st2110": {
+            "applicable": st2110,
+            "primary": if st2110 { st_state } else { "n/a" },
+            "secondary": if st2110 { st_state } else { "n/a" },
+        },
+    })
+}
+
+/* ------------------------------------------------------------------ *
+ * Tape Capture: tapes, clips, stitch order, CSV EDL                     *
+ * ------------------------------------------------------------------ */
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tape {
+    pub id: u32,
+    pub name: String,
+    pub trashed: bool,
+}
+
+impl Tape {
+    pub fn to_json(&self) -> Value {
+        json!({ "id": self.id, "name": self.name, "trashed": self.trashed })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clip {
+    pub id: u32,
+    pub tape_id: Option<u32>,
+    pub name: String,
+    pub mark_in: Option<String>,
+    pub mark_out: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub duration_locked: bool,
+    pub metadata: BTreeMap<String, String>,
+    pub log: BTreeMap<String, String>,
+    pub order: u32,
+    pub trashed: bool,
+    pub captured: bool,
+    pub thumbnail: bool,
+    pub output_location: Option<String>,
+}
+
+impl Clip {
+    pub fn to_json(&self, tape_name: Option<&str>) -> Value {
+        json!({
+            "id": self.id,
+            "tape_id": self.tape_id,
+            "tape_name": tape_name,
+            "name": self.name,
+            "mark_in": self.mark_in,
+            "mark_out": self.mark_out,
+            "duration_secs": self.duration_secs,
+            "duration_locked": self.duration_locked,
+            "metadata": self.metadata,
+            "log": self.log,
+            "order": self.order,
+            "trashed": self.trashed,
+            "captured": self.captured,
+            "thumbnail": self.thumbnail,
+            "output_location": self.output_location,
+        })
+    }
+}
+
+pub fn validate_tape_name(name: &str) -> Result<String, String> {
+    let t = name.trim();
+    if t.is_empty() {
+        return Err("tape name is required".into());
+    }
+    if t.chars().count() > 120 {
+        return Err("tape name must be at most 120 characters".into());
+    }
+    if t.chars().any(|c| c.is_control()) {
+        return Err("tape name must not contain control characters".into());
+    }
+    Ok(t.to_string())
+}
+
+pub fn validate_clip_name(name: &str) -> Result<String, String> {
+    let t = name.trim();
+    if t.is_empty() {
+        return Err("clip name is required".into());
+    }
+    if t.chars().count() > 200 {
+        return Err("clip name must be at most 200 characters".into());
+    }
+    if t.chars().any(|c| c.is_control()) {
+        return Err("clip name must not contain control characters".into());
+    }
+    Ok(t.to_string())
+}
+
+fn parse_tc_field(v: &Value, key: &str) -> Result<Option<String>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                parse_timecode_loose(s).map(Some)
+            }
+        }
+        _ => Err(format!("{key} must be a timecode string HH:MM:SS:FF or null")),
+    }
+}
+
+fn parse_optional_tape_ref(v: &Value) -> Result<Option<u32>, String> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
+            .map(Some)
+            .ok_or_else(|| "tape_id must be a positive integer or null".to_string()),
+        _ => Err("tape_id must be a positive integer or null".into()),
+    }
+}
+
+/// Result of applying a clip timing request.
+struct ClipTiming {
+    mark_in: Option<String>,
+    mark_out: Option<String>,
+    duration_secs: Option<u64>,
+    duration_locked: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_clip_timing(
+    existing: Option<&Clip>,
+    mark_in_patch: Option<Option<String>>,
+    mark_out_patch: Option<Option<String>>,
+    duration_patch: Option<Option<u64>>,
+    locked_patch: Option<bool>,
+) -> Result<ClipTiming, String> {
+    let cur_in = existing.and_then(|c| c.mark_in.clone());
+    let cur_out = existing.and_then(|c| c.mark_out.clone());
+    let cur_dur = existing.and_then(|c| c.duration_secs);
+    let cur_locked = existing.map(|c| c.duration_locked).unwrap_or(false);
+    let mut mark_in = match &mark_in_patch {
+        Some(v) => v.clone(),
+        None => cur_in.clone(),
+    };
+    let mut mark_out = match &mark_out_patch {
+        Some(v) => v.clone(),
+        None => cur_out.clone(),
+    };
+    let mut duration = cur_dur;
+    let locked = locked_patch.unwrap_or(cur_locked);
+    let in_changed = mark_in_patch.is_some();
+    let out_changed = mark_out_patch.is_some();
+    match duration_patch {
+        Some(Some(d)) => {
+            if d == 0 {
+                return Err("duration_secs must be a positive integer".into());
+            }
+            if let Some(in_tc) = &mark_in {
+                mark_out = Some(add_seconds_to_timecode(in_tc, d)?);
+            } else if mark_out.is_none() {
+                return Err("mark_in is required when duration_secs is set without mark_out".into());
+            }
+            duration = Some(d);
+        }
+        Some(None) => {
+            duration = match (&mark_in, &mark_out) {
+                (Some(i), Some(o)) => Some(timecode_span_secs(i, o)?),
+                _ => None,
+            };
+        }
+        None => {
+            if in_changed && !out_changed && locked {
+                let keep = cur_dur.or_else(|| match (&cur_in, &cur_out) {
+                    (Some(i), Some(o)) => timecode_span_secs(i, o).ok(),
+                    _ => None,
+                });
+                if let (Some(i), Some(d)) = (mark_in.as_ref(), keep) {
+                    mark_out = Some(add_seconds_to_timecode(i, d)?);
+                    duration = Some(d);
+                } else if let (Some(i), Some(o)) = (&mark_in, &mark_out) {
+                    duration = Some(timecode_span_secs(i, o)?);
+                }
+            } else if in_changed || out_changed {
+                duration = match (&mark_in, &mark_out) {
+                    (Some(i), Some(o)) => Some(timecode_span_secs(i, o)?),
+                    _ => None,
+                };
+            }
+        }
+    }
+    if let (Some(i), Some(o)) = (&mark_in, &mark_out) {
+        if parse_timecode(i)? == parse_timecode(o)? {
+            return Err("mark_out must differ from mark_in".into());
+        }
+    }
+    if mark_in.is_none() && mark_out.is_none() && duration.is_none() {
+        // A clip with no timing is allowed only when both mark fields are absent.
+        if duration_patch.is_some() {
+            return Err("duration_secs requires mark_in".into());
+        }
+    }
+    let _ = &mut mark_in;
+    Ok(ClipTiming { mark_in, mark_out, duration_secs: duration, duration_locked: locked })
+}
+
+/// Console domain state kept in `CaptureEngine::console`.
+#[derive(Clone, Debug, Default)]
+pub struct ConsoleState {
+    pub channel_options: BTreeMap<u32, ChannelOptions>,
+    pub resource_report: Option<ResourceReport>,
+    pub tapes: Vec<Tape>,
+    pub clips: Vec<Clip>,
+    pub tape_timecode_override: Option<String>,
+    next_tape_id: u32,
+    next_clip_id: u32,
+}
+
+impl ConsoleState {
+    pub fn options(&self, channel_id: u32) -> ChannelOptions {
+        self.channel_options.get(&channel_id).cloned().unwrap_or_default()
+    }
+
+    pub fn options_mut(&mut self, channel_id: u32) -> &mut ChannelOptions {
+        self.channel_options.entry(channel_id).or_default()
+    }
+
+    /// Record an operator/host-agent resource report (merges over the previous report).
+    pub fn record_resource_report(&mut self, v: &Value, now_epoch: f64) -> Result<(), String> {
+        let mut metrics = self.resource_report.as_ref().map(|r| r.metrics.clone()).unwrap_or_default();
+        metrics.apply_report(v)?;
+        self.resource_report = Some(ResourceReport { metrics, at_epoch: now_epoch });
+        Ok(())
+    }
+
+    /// Resource warning status for `GET /api/notifications/status`.
+    pub fn resource_status(&self, settings: &Settings) -> Value {
+        let report = self.resource_report.as_ref();
+        let now = crate::workflow::unix_now_secs();
+        let metrics: ResourceMetrics = merged_metrics(settings, report, now);
+        let warnings = evaluate_resources(&settings.notifications, &metrics);
+        json!({
+            "enabled": settings.notifications.enabled,
+            "file_drive": settings.notifications.file_drive,
+            "thresholds": settings.notifications.to_json(),
+            "metrics": metrics.to_json(),
+            "warnings": warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(),
+            "detected": {
+                "disk": metrics.disk_pct.is_some(),
+                "cpu": metrics.cpu_pct.is_some(),
+                "memory": metrics.memory_pct.is_some(),
+                "gpu": metrics.gpu_util_pct.is_some() || metrics.gpu_mem_pct.is_some(),
+                "nic": metrics.nic_pct.is_some(),
+            },
+            "generated_at_epoch": now,
+        })
+    }
+
+    /* ------------------------------ Tapes ----------------------------- */
+
+    pub fn tape(&self, id: u32) -> Option<&Tape> {
+        self.tapes.iter().find(|t| t.id == id)
+    }
+
+    pub fn tape_name(&self, id: Option<u32>) -> Option<&str> {
+        id.and_then(|id| self.tape(id)).map(|t| t.name.as_str())
+    }
+
+    pub fn add_tape(&mut self, name: &str) -> Result<Tape, String> {
+        let name = validate_tape_name(name)?;
+        if self.tapes.iter().any(|t| t.name == name) {
+            return Err(format!("tape '{name}' already exists"));
+        }
+        self.next_tape_id += 1;
+        let tape = Tape { id: self.next_tape_id, name, trashed: false };
+        self.tapes.push(tape.clone());
+        Ok(tape)
+    }
+
+    pub fn find_or_create_tape(&mut self, name: &str) -> Result<(u32, bool), String> {
+        let name = validate_tape_name(name)?;
+        if let Some(t) = self.tapes.iter_mut().find(|t| t.name == name) {
+            t.trashed = false;
+            return Ok((t.id, false));
+        }
+        let tape = self.add_tape(&name)?;
+        Ok((tape.id, true))
+    }
+
+    pub fn update_tape(&mut self, id: u32, v: &Value) -> Result<Tape, String> {
+        let o = v.as_object().ok_or_else(|| "tape update must be a JSON object".to_string())?;
+        let mut new_name: Option<String> = None;
+        let mut new_trashed: Option<bool> = None;
+        for (key, value) in o {
+            match key.as_str() {
+                "name" => {
+                    let raw = value.as_str().ok_or_else(|| "tape name must be a string".to_string())?;
+                    new_name = Some(validate_tape_name(raw)?);
+                }
+                "trashed" => {
+                    new_trashed = Some(value.as_bool().ok_or_else(|| "trashed must be a boolean".to_string())?);
+                }
+                other => return Err(format!("unknown tape field '{other}'")),
+            }
+        }
+        if let Some(name) = &new_name {
+            if self.tapes.iter().any(|t| t.id != id && t.name == *name) {
+                return Err(format!("tape '{name}' already exists"));
+            }
+        }
+        let tape = self.tapes.iter_mut().find(|t| t.id == id).ok_or_else(|| "tape not found".to_string())?;
+        if let Some(name) = new_name {
+            tape.name = name;
+        }
+        if let Some(trashed) = new_trashed {
+            tape.trashed = trashed;
+        }
+        Ok(tape.clone())
+    }
+
+    /// Deleting a tape deletes its clips (documented Tapes panel behaviour).
+    pub fn delete_tape(&mut self, id: u32) -> Option<Tape> {
+        let pos = self.tapes.iter().position(|t| t.id == id)?;
+        let tape = self.tapes.remove(pos);
+        self.clips.retain(|c| c.tape_id != Some(id));
+        Some(tape)
+    }
+
+    /* ------------------------------ Clips ----------------------------- */
+
+    pub fn clip(&self, id: u32) -> Option<&Clip> {
+        self.clips.iter().find(|c| c.id == id)
+    }
+
+    fn next_order(&self, tape_id: Option<u32>) -> u32 {
+        self.clips
+            .iter()
+            .filter(|c| c.tape_id == tape_id)
+            .map(|c| c.order + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn sorted_clips(&self, tape_id: Option<u32>) -> Vec<&Clip> {
+        let mut list: Vec<&Clip> = self.clips.iter().filter(|c| tape_id.map_or(true, |t| c.tape_id == Some(t))).collect();
+        list.sort_by(|a, b| {
+            let ta = a.tape_id.unwrap_or(u32::MAX);
+            let tb = b.tape_id.unwrap_or(u32::MAX);
+            ta.cmp(&tb).then(a.order.cmp(&b.order)).then(a.id.cmp(&b.id))
+        });
+        list
+    }
+
+    pub fn clips_json(&self, tape_id: Option<u32>) -> Vec<Value> {
+        self.sorted_clips(tape_id)
+            .into_iter()
+            .map(|c| c.to_json(self.tape_name(c.tape_id)))
+            .collect()
+    }
+
+    /// Create a clip from a JSON body (`name`, optional `tape_id`, `mark_in`, `mark_out`,
+    /// `duration_secs`, `duration_locked`, `metadata`, `log`).
+    pub fn add_clip_json(&mut self, v: &Value) -> Result<Clip, String> {
+        let o = v.as_object().ok_or_else(|| "clip body must be a JSON object".to_string())?;
+        let name_raw = o.get("name").and_then(Value::as_str).ok_or_else(|| "clip name is required".to_string())?;
+        let name = validate_clip_name(name_raw)?;
+        let tape_id = match o.get("tape_id") {
+            None => None,
+            Some(v) => parse_optional_tape_ref(v)?,
+        };
+        if let Some(tid) = tape_id {
+            if self.tape(tid).is_none() {
+                return Err("tape not found".into());
+            }
+        }
+        let mark_in = match o.get("mark_in") {
+            None => None,
+            Some(v) => parse_tc_field(v, "mark_in")?,
+        };
+        let mark_out = match o.get("mark_out") {
+            None => None,
+            Some(v) => parse_tc_field(v, "mark_out")?,
+        };
+        let duration_patch = match o.get("duration_secs") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(v) => match v.as_u64() {
+                Some(n) if n > 0 => Some(Some(n)),
+                _ => return Err("duration_secs must be a positive integer".into()),
+            },
+        };
+        let duration_locked = match o.get("duration_locked") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("duration_locked must be a boolean".into()),
+        };
+        for key in o.keys() {
+            if !["name", "tape_id", "mark_in", "mark_out", "duration_secs", "duration_locked", "metadata", "log"].contains(&key.as_str()) {
+                return Err(format!("unknown clip field '{key}'"));
+            }
+        }
+        let timing = resolve_clip_timing(None, mark_in.map(Some), mark_out.map(Some), duration_patch, Some(duration_locked))?;
+        let metadata = match o.get("metadata") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(v) => parse_string_map(v, "metadata")?,
+        };
+        let log = match o.get("log") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(v) => parse_string_map(v, "log")?,
+        };
+        self.insert_clip(tape_id, name, timing, metadata, log)
+    }
+
+    fn insert_clip(
+        &mut self,
+        tape_id: Option<u32>,
+        name: String,
+        timing: ClipTiming,
+        metadata: BTreeMap<String, String>,
+        log: BTreeMap<String, String>,
+    ) -> Result<Clip, String> {
+        self.next_clip_id += 1;
+        let order = self.next_order(tape_id);
+        let clip = Clip {
+            id: self.next_clip_id,
+            tape_id,
+            name,
+            mark_in: timing.mark_in,
+            mark_out: timing.mark_out,
+            duration_secs: timing.duration_secs,
+            duration_locked: timing.duration_locked,
+            metadata,
+            log,
+            order,
+            trashed: false,
+            captured: false,
+            thumbnail: false,
+            output_location: None,
+        };
+        self.clips.push(clip.clone());
+        Ok(clip)
+    }
+
+    /// Apply a partial clip update. Supported fields: `name`, `tape_id`, `mark_in`, `mark_out`,
+    /// `duration_secs`, `duration_locked`, `metadata`, `log`, `trashed`, `thumbnail`,
+    /// `output_location`.
+    pub fn update_clip_json(&mut self, id: u32, v: &Value) -> Result<Clip, String> {
+        let o = v.as_object().ok_or_else(|| "clip update must be a JSON object".to_string())?;
+        let existing = self.clip(id).cloned().ok_or_else(|| "clip not found".to_string())?;
+        for key in o.keys() {
+            if ![
+                "name", "tape_id", "mark_in", "mark_out", "duration_secs", "duration_locked",
+                "metadata", "log", "trashed", "thumbnail", "output_location",
+            ]
+            .contains(&key.as_str())
+            {
+                return Err(format!("unknown clip field '{key}'"));
+            }
+        }
+        let name = match o.get("name") {
+            None => existing.name.clone(),
+            Some(Value::String(s)) => validate_clip_name(s)?,
+            Some(_) => return Err("clip name must be a string".into()),
+        };
+        let tape_id = match o.get("tape_id") {
+            None => existing.tape_id,
+            Some(v) => parse_optional_tape_ref(v)?,
+        };
+        if let Some(tid) = tape_id {
+            if self.tape(tid).is_none() {
+                return Err("tape not found".into());
+            }
+        }
+        let mark_in = match o.get("mark_in") {
+            None => None,
+            Some(v) => Some(parse_tc_field(v, "mark_in")?),
+        };
+        let mark_out = match o.get("mark_out") {
+            None => None,
+            Some(v) => Some(parse_tc_field(v, "mark_out")?),
+        };
+        let duration_patch = match o.get("duration_secs") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(v) => match v.as_u64() {
+                Some(n) if n > 0 => Some(Some(n)),
+                _ => return Err("duration_secs must be a positive integer".into()),
+            },
+        };
+        let locked = match o.get("duration_locked") {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err("duration_locked must be a boolean".into()),
+        };
+        let timing = resolve_clip_timing(Some(&existing), mark_in, mark_out, duration_patch, locked)?;
+        let metadata = match o.get("metadata") {
+            None => existing.metadata.clone(),
+            Some(Value::Null) => BTreeMap::new(),
+            Some(v) => parse_string_map(v, "metadata")?,
+        };
+        let log = match o.get("log") {
+            None => existing.log.clone(),
+            Some(Value::Null) => BTreeMap::new(),
+            Some(v) => parse_string_map(v, "log")?,
+        };
+        let trashed = match o.get("trashed") {
+            None => existing.trashed,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("trashed must be a boolean".into()),
+        };
+        let thumbnail = match o.get("thumbnail") {
+            None => existing.thumbnail,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("thumbnail must be a boolean".into()),
+        };
+        let output_location = match o.get("output_location") {
+            None => existing.output_location.clone(),
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            }
+            Some(_) => return Err("output_location must be a string or null".into()),
+        };
+        let order = if tape_id != existing.tape_id { self.next_order(tape_id) } else { existing.order };
+        let clip = self.clips.iter_mut().find(|c| c.id == id).unwrap();
+        clip.tape_id = tape_id;
+        clip.name = name;
+        clip.mark_in = timing.mark_in;
+        clip.mark_out = timing.mark_out;
+        clip.duration_secs = timing.duration_secs;
+        clip.duration_locked = timing.duration_locked;
+        clip.metadata = metadata;
+        clip.log = log;
+        clip.trashed = trashed;
+        clip.thumbnail = thumbnail;
+        clip.output_location = output_location;
+        clip.order = order;
+        Ok(clip.clone())
+    }
+
+    pub fn delete_clip(&mut self, id: u32) -> Option<Clip> {
+        let pos = self.clips.iter().position(|c| c.id == id)?;
+        Some(self.clips.remove(pos))
+    }
+
+    /// Set the clip stitch order. All ids must exist and be unique; when `tape_id` is given
+    /// every listed clip must belong to that tape. Unlisted clips on the tape follow after.
+    pub fn set_clip_order(&mut self, clip_ids: &[u32], tape_id: Option<u32>) -> Result<Vec<Clip>, String> {
+        if clip_ids.is_empty() {
+            return Err("clip_ids must contain at least one clip id".into());
+        }
+        if let Some(tid) = tape_id {
+            if self.tape(tid).is_none() {
+                return Err("tape not found".into());
+            }
+        }
+        let mut seen = Vec::new();
+        for id in clip_ids {
+            if seen.contains(id) {
+                return Err(format!("duplicate clip id {id} in order"));
+            }
+            seen.push(*id);
+            let clip = self.clip(*id).ok_or_else(|| format!("clip {id} not found"))?;
+            if let Some(tid) = tape_id {
+                if clip.tape_id != Some(tid) {
+                    return Err(format!("clip {id} is not on tape {tid}"));
+                }
+            }
+        }
+        for (i, id) in clip_ids.iter().enumerate() {
+            if let Some(clip) = self.clips.iter_mut().find(|c| c.id == *id) {
+                clip.order = i as u32;
+            }
+        }
+        if let Some(tid) = tape_id {
+            let mut rest: Vec<u32> = self
+                .clips
+                .iter()
+                .filter(|c| c.tape_id == Some(tid) && !seen.contains(&c.id))
+                .map(|c| c.id)
+                .collect();
+            rest.sort();
+            for (i, id) in rest.iter().enumerate() {
+                if let Some(clip) = self.clips.iter_mut().find(|c| c.id == *id) {
+                    clip.order = 1000 + i as u32;
+                }
+            }
+        }
+        Ok(clip_ids.iter().filter_map(|id| self.clip(*id).cloned()).collect())
+    }
+
+    /// Set the Clip Stitch Order timecode override (`HH:MM:SS:FF` or drop-frame `HH:MM:SS;FF`).
+    pub fn set_timecode_override(&mut self, v: &Value) -> Result<(), String> {
+        match v {
+            Value::Null => {
+                self.tape_timecode_override = None;
+                Ok(())
+            }
+            Value::String(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    self.tape_timecode_override = None;
+                    return Ok(());
+                }
+                parse_timecode_loose(t)?;
+                self.tape_timecode_override = Some(t.to_string());
+                Ok(())
+            }
+            _ => Err("timecode_override must be a timecode string or null".into()),
+        }
+    }
+
+    pub fn timecode_override_text(&self) -> String {
+        self.tape_timecode_override
+            .clone()
+            .unwrap_or_else(|| DEFAULT_STITCH_TIMECODE.to_string())
+    }
+
+    /* ------------------------------- EDL ------------------------------ */
+
+    pub fn edl_csv(&self, tape_id: Option<u32>) -> String {
+        let mut out = String::from("Tape Name,Clip Name,Mark In,Mark Out\r\n");
+        for clip in self.sorted_clips(tape_id) {
+            if clip.trashed {
+                continue;
+            }
+            let tape = match clip.tape_id.and_then(|id| self.tape(id)) {
+                Some(t) if !t.trashed => t.name.clone(),
+                Some(_) => continue,
+                None => String::new(),
+            };
+            if tape_id.is_none() && clip.tape_id.is_none() {
+                // Clips without a tape are exported with an empty Tape Name.
+            }
+            out.push_str(&csv_escape(&tape));
+            out.push(',');
+            out.push_str(&csv_escape(&clip.name));
+            out.push(',');
+            out.push_str(&csv_escape(clip.mark_in.as_deref().unwrap_or("")));
+            out.push(',');
+            out.push_str(&csv_escape(clip.mark_out.as_deref().unwrap_or("")));
+            out.push_str("\r\n");
+        }
+        out
+    }
+}
+
+/// Sanitize an export file name: `[workflowname].csv` (default `tape.csv`).
+pub fn edl_filename(workflow: Option<&str>) -> String {
+    let base: String = workflow
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c })
+        .collect();
+    let base = base.trim().trim_matches('.');
+    if base.is_empty() { "tape.csv".to_string() } else { format!("{base}.csv") }
+}
+
+pub fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Parse one CSV line (RFC 4180 quoting).
+pub fn parse_csv_line(line: &str) -> Result<Vec<String>, String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    let mut quote_closed = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                    quote_closed = true;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == ',' {
+            fields.push(std::mem::take(&mut cur));
+            quote_closed = false;
+        } else if c == '"' && cur.is_empty() && !quote_closed {
+            in_quotes = true;
+        } else {
+            cur.push(c);
+        }
+    }
+    if in_quotes {
+        return Err("unterminated quoted field".into());
+    }
+    fields.push(cur);
+    Ok(fields)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdlRow {
+    pub tape_name: String,
+    pub clip_name: String,
+    pub mark_in: String,
+    pub mark_out: String,
+}
+
+/// Parse an exported EDL CSV (`Tape Name, Clip Name, Mark In, Mark Out`). The header row is
+/// optional; blank lines are skipped; non-empty timecodes must be valid.
+pub fn parse_edl_csv(csv: &str) -> Result<Vec<EdlRow>, String> {
+    let text = csv.trim_start_matches('\u{feff}');
+    let mut rows = Vec::new();
+    let mut first = true;
+    for (idx, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields = parse_csv_line(line).map_err(|e| format!("line {}: {e}", idx + 1))?;
+        if first {
+            first = false;
+            if fields.len() >= 1 && fields[0].trim().eq_ignore_ascii_case("tape name") {
+                continue;
+            }
+        }
+        if fields.len() != 4 {
+            return Err(format!("line {}: expected 4 columns (Tape Name, Clip Name, Mark In, Mark Out)", idx + 1));
+        }
+        let tape_name = validate_tape_name(&fields[0]).map_err(|e| format!("line {}: {e}", idx + 1))?;
+        let clip_name = validate_clip_name(&fields[1]).map_err(|e| format!("line {}: {e}", idx + 1))?;
+        let mark_in_raw = fields[2].trim();
+        let mark_out_raw = fields[3].trim();
+        if mark_in_raw.is_empty() || mark_out_raw.is_empty() {
+            return Err(format!("line {}: Mark In and Mark Out are required", idx + 1));
+        }
+        let mark_in = parse_timecode_loose(mark_in_raw).map_err(|e| format!("line {}: mark in {e}", idx + 1))?;
+        let mark_out = parse_timecode_loose(mark_out_raw).map_err(|e| format!("line {}: mark out {e}", idx + 1))?;
+        timecode_span_secs(&mark_in, &mark_out).map_err(|e| format!("line {}: {e}", idx + 1))?;
+        rows.push(EdlRow { tape_name, clip_name, mark_in, mark_out });
+        if rows.len() > 5000 {
+            return Err("EDL has too many rows (max 5000)".into());
+        }
+    }
+    if rows.is_empty() {
+        return Err("no clip rows found in EDL".into());
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+    use crate::workflow::CaptureEngine;
+
+    #[test]
+    fn channel_options_patch_and_gang_eligibility() {
+        let mut o = ChannelOptions::default();
+        assert!(!o.gang);
+        assert_eq!(o.timecode_source, TimecodeSource::Source);
+        o.apply_patch(&json!({
+            "gang": true, "timecode_source": "Computer Clock",
+            "labels": {"Name": "Take 1"}, "variables": {"source_file": "reel.mxf"},
+            "primary_output": " /mnt/media ", "secondary_output": "\\\\nas\\share", "audio_pair": 3, "audio_muted": true
+        })).unwrap();
+        assert!(o.gang);
+        assert_eq!(o.timecode_source.as_str(), "Computer Clock");
+        assert_eq!(o.labels["Name"], "Take 1");
+        assert_eq!(o.primary_output, "/mnt/media");
+        assert_eq!(o.audio_pair, 3);
+        assert!(o.audio_muted);
+        // aliases and all documented timecode sources parse
+        assert_eq!(TimecodeSource::parse("Analog LTC"), Some(TimecodeSource::AnalogLtc));
+        assert_eq!(TimecodeSource::parse("rs422"), Some(TimecodeSource::Rs422));
+        assert_eq!(TimecodeSource::parse("none"), Some(TimecodeSource::None));
+        assert_eq!(TimecodeSource::parse("Source"), Some(TimecodeSource::Source));
+        assert_eq!(TimecodeSource::parse("bogus"), None);
+        let before = o.clone();
+        for bad in [
+            json!([]), json!({"unknown": 1}), json!({"gang": "yes"}), json!({"timecode_source": "GPS"}),
+            json!({"labels": []}), json!({"labels": {"k": 5}}), json!({"labels": {"": "v"}}),
+            json!({"audio_pair": 0}), json!({"audio_pair": 9}), json!({"audio_pair": 1.5}),
+            json!({"audio_muted": 1}), json!({"primary_output": 5}),
+            json!({"gang": true, "audio_pair": 99}),
+        ] {
+            assert!(o.apply_patch(&bad).is_err(), "{bad} must be rejected");
+            assert_eq!(o, before, "{bad} must be atomic");
+        }
+        assert!(gang_eligible(TriggerKind::Manual));
+        assert!(gang_eligible(TriggerKind::RecurringSegment));
+        assert!(gang_eligible(TriggerKind::WebService));
+        assert!(!gang_eligible(TriggerKind::Dai));
+        assert!(!gang_eligible(TriggerKind::CalDav));
+    }
+
+    #[test]
+    fn timecode_sources_and_audio_levels() {
+        let tc = timecode_for(TimecodeSource::ComputerClock, 1, 3600.0);
+        assert_eq!(tc, "01:00:00:00");
+        let tc = timecode_for(TimecodeSource::ComputerClock, 1, 3661.5);
+        assert_eq!(tc, "01:01:01:15");
+        assert_eq!(timecode_for(TimecodeSource::None, 1, 100.0), "00:00:00:00");
+        assert_eq!(timecode_for(TimecodeSource::Source, 1, 0.0), "01:00:01:00");
+        assert_eq!(timecode_for(TimecodeSource::AnalogLtc, 1, 0.0), "00:00:01:00");
+        for src in [TimecodeSource::Source, TimecodeSource::ComputerClock, TimecodeSource::AnalogLtc, TimecodeSource::Rs422] {
+            let a = timecode_for(src, 2, 12345.0);
+            let b = timecode_for(src, 2, 12346.0);
+            assert_ne!(a, b);
+            assert_eq!(parse_timecode(&a).unwrap() < 24 * 3600 * 30, true);
+            assert_eq!(parse_timecode(&b).unwrap() < 24 * 3600 * 30, true);
+        }
+        // 8 pairs always; silent when waiting; moving while recording; muted = all zero.
+        let idle = audio_levels(ChannelState::Waiting, false, 1, 1, 1000);
+        assert_eq!(idle.len(), 8);
+        assert!(idle.iter().all(|p| p["left"] == 0 && p["right"] == 0));
+        let rec = audio_levels(ChannelState::Recording, false, 2, 1, 1000);
+        assert!(rec.iter().all(|p| p["left"].as_u64().unwrap() >= 35));
+        assert!(rec[1]["active"] == true);
+        assert!(rec[0]["active"] == false);
+        let rec_later = audio_levels(ChannelState::Recording, false, 2, 1, 2000);
+        assert_ne!(rec, rec_later);
+        let muted = audio_levels(ChannelState::Recording, true, 2, 1, 1000);
+        assert!(muted.iter().all(|p| p["left"] == 0 && p["right"] == 0 && p["peak"] == 0));
+    }
+
+    #[test]
+    fn preview_payload_uses_real_channel_state() {
+        let mut e = CaptureEngine::new();
+        let cid = e.add_channel("SDI 1 - Capture", "ST 2110 1", TriggerKind::Manual, 0).unwrap();
+        let (st, wf) = crate::http::route_with_body(
+            &mut e,
+            "POST",
+            "/api/workflows",
+            r#"{"name":"SDI 1 - Capture","source":"ST 2110 1","trigger":"Manual","actions":["Captures"]}"#,
+        );
+        assert_eq!(st, 400, "sanity: invalid action rejected; workflow not created");
+        let _ = wf;
+        e.console.options_mut(cid).apply_patch(&json!({
+            "gang": true, "timecode_source": "Computer Clock", "audio_pair": 4,
+            "labels": {"segment": "open"}, "variables": {"source_file": "cam1.mxf", "other": "x"}
+        })).unwrap();
+        let _ = e.set_channel_capture(cid, Some(Some("lavfi:testsrc2=size=640x360:rate=30".into())), None, None);
+        let _ = e.start_channel_now(cid);
+        let c = e.channel(cid).unwrap();
+        let p = preview_json(&e, c, 3600.0, None);
+        assert_eq!(p["state"], "Recording");
+        assert_eq!(p["timecode"], "01:00:00:00");
+        assert_eq!(p["gang"], true);
+        assert_eq!(p["queued_jobs"], 0);
+        assert_eq!(p["failed_jobs"], 0);
+        assert_eq!(p["audio"]["pairs"], 8);
+        assert_eq!(p["audio"]["active_pair"], 4);
+        assert_eq!(p["audio"]["levels"].as_array().unwrap().len(), 8);
+        assert_eq!(p["video"]["resolution"], "640x360");
+        assert_eq!(p["video"]["frame_rate"], 30);
+        assert_eq!(p["video"]["bit_depth"], 10);
+        assert_eq!(p["st2110"]["applicable"], true);
+        assert_eq!(p["st2110"]["primary"], "live");
+        assert_eq!(p["labels"]["segment"], "open");
+        assert_eq!(p["source_files"].as_array().unwrap().len(), 1);
+        assert_eq!(p["source_files"][0]["name"], "source_file");
+        assert_eq!(p["outputs"]["primary"]["configured"], false);
+        assert!(p["preview"]["thumbnail_url"].as_str().unwrap().contains("/api/channels/1/slate.svg?v="));
+        assert_eq!(p["preview"]["live"], false);
+
+        // second channel state words + failed job counts
+        let cid2 = e.add_channel("WS", "SRT 1", TriggerKind::WebService, 0).unwrap();
+        let p2 = preview_json(&e, e.channel(cid2).unwrap(), 100.0, None);
+        assert_eq!(p2["state_word"], "Listening...");
+        let cid3 = e.add_channel("Cal", "SRT 1", TriggerKind::CalDav, 0).unwrap();
+        assert_eq!(preview_json(&e, e.channel(cid3).unwrap(), 100.0, None)["state_word"], "Awaiting...");
+        e.queue_job(cid2, "q1").unwrap();
+        e.queue_job(cid2, "q2").unwrap();
+        assert_eq!(preview_json(&e, e.channel(cid2).unwrap(), 100.0, None)["queued_jobs"], 2);
+        e.fail_channel(cid2).unwrap();
+        assert_eq!(preview_json(&e, e.channel(cid2).unwrap(), 100.0, None)["failed_jobs"], 2);
+    }
+
+    #[test]
+    fn tape_clip_timing_duration_lock_and_order() {
+        let mut s = ConsoleState::default();
+        let tape = s.add_tape("Reel 1").unwrap();
+        let tape2 = s.add_tape("Reel 2").unwrap();
+        assert!(s.add_tape("Reel 1").is_err());
+        assert!(s.add_tape("  ").is_err());
+        let c1 = s.add_clip_json(&json!({"tape_id": tape.id, "name": "Clip A", "mark_in": "01:00:00:00", "mark_out": "01:00:10:00"})).unwrap();
+        assert_eq!(c1.duration_secs, Some(10));
+        assert_eq!(c1.mark_out.as_deref(), Some("01:00:10:00"));
+        // Mark-OUT excluded: 10 s + 1 frame rounds partial second up to 11 s.
+        let c2 = s.add_clip_json(&json!({"tape_id": tape.id, "name": "Clip B", "mark_in": "01:00:00:00", "mark_out": "01:00:10:01"})).unwrap();
+        assert_eq!(c2.duration_secs, Some(11));
+        // Wrap past midnight.
+        let c3 = s.add_clip_json(&json!({"tape_id": tape.id, "name": "Wrap", "mark_in": "23:59:55:00", "mark_out": "00:00:05:00"})).unwrap();
+        assert_eq!(c3.duration_secs, Some(10));
+        // Duration overrides / computes Mark Out.
+        let c4 = s.add_clip_json(&json!({"tape_id": tape.id, "name": "Dur", "mark_in": "02:00:00:00", "duration_secs": 30})).unwrap();
+        assert_eq!(c4.mark_out.as_deref(), Some("02:00:30:00"));
+        assert_eq!(c4.duration_secs, Some(30));
+        // Duration Lock keeps the duration when Mark In moves.
+        let mut lk = s.add_clip_json(&json!({"tape_id": tape.id, "name": "Lock", "mark_in": "03:00:00:00", "duration_secs": 15, "duration_locked": true})).unwrap();
+        assert_eq!(lk.mark_out.as_deref(), Some("03:00:15:00"));
+        lk = s.update_clip_json(lk.id, &json!({"mark_in": "03:01:00:00"})).unwrap();
+        assert_eq!(lk.mark_out.as_deref(), Some("03:01:15:00"));
+        assert_eq!(lk.duration_secs, Some(15));
+        // Without lock, moving Mark In keeps Mark Out and re-derives duration.
+        let mut nl = s.add_clip_json(&json!({"tape_id": tape.id, "name": "NoLock", "mark_in": "04:00:00:00", "mark_out": "04:00:20:00"})).unwrap();
+        nl = s.update_clip_json(nl.id, &json!({"mark_in": "04:00:05:00"})).unwrap();
+        assert_eq!(nl.mark_out.as_deref(), Some("04:00:20:00"));
+        assert_eq!(nl.duration_secs, Some(15));
+        // Editing duration moves Mark Out (Duration edit -> updates out TC).
+        nl = s.update_clip_json(nl.id, &json!({"duration_secs": 5})).unwrap();
+        assert_eq!(nl.mark_out.as_deref(), Some("04:00:10:00"));
+        // Metadata/log and trash patch.
+        nl = s.update_clip_json(nl.id, &json!({"metadata": {"label": "v"}, "log": {"note": "ok"}})).unwrap();
+        assert_eq!(nl.metadata["label"], "v");
+        assert_eq!(nl.log["note"], "ok");
+        // Invalid patches.
+        for bad in [
+            json!({"mark_out": "bad"}), json!({"duration_secs": 0}), json!({"duration_secs": -5}),
+            json!({"duration_secs": 1.5}), json!({"mark_in": "05:00:00:00", "mark_out": "05:00:00:00"}),
+            json!({"unknown": true}), json!({"tape_id": 999}), json!({"name": ""}),
+        ] {
+            assert!(s.update_clip_json(nl.id, &bad).is_err(), "{bad} should be rejected");
+        }
+        // Stitch order and override.
+        let ordered = s.set_clip_order(&[c4.id, c1.id, c2.id], Some(tape.id)).unwrap();
+        assert_eq!(ordered.iter().map(|c| c.id).collect::<Vec<_>>(), vec![c4.id, c1.id, c2.id]);
+        assert_eq!(s.clip(c4.id).unwrap().order, 0);
+        assert_eq!(s.clip(c1.id).unwrap().order, 1);
+        assert_eq!(s.clip(c2.id).unwrap().order, 2);
+        assert!(s.set_clip_order(&[], Some(tape.id)).is_err());
+        assert!(s.set_clip_order(&[c4.id, c4.id], Some(tape.id)).is_err());
+        assert!(s.set_clip_order(&[c4.id], Some(tape2.id)).is_err());
+        assert!(s.set_clip_order(&[9999], None).is_err());
+        assert_eq!(s.timecode_override_text(), "01:00:00;00");
+        s.set_timecode_override(&json!("01:30:00;00")).unwrap();
+        assert_eq!(s.timecode_override_text(), "01:30:00;00");
+        assert!(s.set_timecode_override(&json!("not a tc")).is_err());
+        assert_eq!(s.timecode_override_text(), "01:30:00;00");
+        // Deleting a tape deletes its clips.
+        assert!(s.delete_tape(tape.id).is_some());
+        assert_eq!(s.clips_json(Some(tape.id)).len(), 0);
+        assert!(s.clip(c1.id).is_none());
+        assert!(s.tape(tape2.id).is_some());
+    }
+
+    #[test]
+    fn edl_csv_roundtrip_and_parsing() {
+        let mut s = ConsoleState::default();
+        let tape = s.add_tape("Reel, \"One\"").unwrap();
+        let tape2 = s.add_tape("Reel 2").unwrap();
+        let a = s.add_clip_json(&json!({"tape_id": tape.id, "name": "Clip, A", "mark_in": "01:00:00:00", "mark_out": "01:00:10:00"})).unwrap();
+        let b = s.add_clip_json(&json!({"tape_id": tape.id, "name": "Clip \"B\"", "mark_in": "01:00:10:00", "mark_out": "01:00:20:00"})).unwrap();
+        let c = s.add_clip_json(&json!({"tape_id": tape2.id, "name": "Clip C", "mark_in": "02:00:00;00", "mark_out": "02:00:05;00"})).unwrap();
+        assert_eq!(c.mark_in.as_deref(), Some("02:00:00:00"));
+        let _ = s.update_clip_json(b.id, &json!({"trashed": true})).unwrap();
+        let csv = s.edl_csv(Some(tape.id));
+        assert!(csv.starts_with("Tape Name,Clip Name,Mark In,Mark Out\r\n"));
+        assert!(csv.contains("\"Reel, \"\"One\"\"\",\"Clip, A\",01:00:00:00,01:00:10:00"));
+        assert!(!csv.contains("Clip \"B\""), "trashed clips are excluded");
+        let all = s.edl_csv(None);
+        assert!(all.contains("Reel 2,Clip C,02:00:00:00,02:00:05:00"));
+        // Roundtrip.
+        let rows = parse_edl_csv(&csv).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0], EdlRow {
+            tape_name: "Reel, \"One\"".into(),
+            clip_name: "Clip, A".into(),
+            mark_in: "01:00:00:00".into(),
+            mark_out: "01:00:10:00".into(),
+        });
+        // Import without header.
+        let rows = parse_edl_csv("Tape X,Clip 1,00:00:00:00,00:00:05:00\r\n\r\nTape X,\"Clip, 2\",00:00:05:00,00:00:15:00\r\n").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].clip_name, "Clip, 2");
+        // Bad CSV.
+        for bad in [
+            "", "   ", "Tape,Clip,00:00:00:00", "Tape,Clip,notc,00:00:01:00",
+            "Tape,Clip,00:00:05:00,00:00:05:00", "Tape,,00:00:00:00,00:00:01:00",
+            "\"unterminated,Clip,00:00:00:00,00:00:01:00",
+        ] {
+            assert!(parse_edl_csv(bad).is_err(), "{bad:?} should fail");
+        }
+        assert_eq!(edl_filename(Some("VTR 1 - Tape")), "VTR 1 - Tape.csv");
+        assert_eq!(edl_filename(Some("bad/name")), "bad_name.csv");
+        assert_eq!(edl_filename(None), "tape.csv");
+        let _ = a;
+        // ensure clamp check compiles: unused variable silence
+        let _ = c;
+    }
+
+    #[test]
+    fn resource_report_status_uses_settings_warnings() {
+        let mut e = CaptureEngine::new();
+        let mut s = Settings::default();
+        s.notifications.file_drive = "Z:\\missing".into();
+        let (st, out) = crate::http::route_with_body(&mut e, "POST", "/api/resources/report", r#"{"disk_pct":92,"cpu_pct":95}"#);
+        assert_eq!(st, 200, "{out}");
+        let status = e.console.resource_status(&s);
+        let warnings = status["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w["resource"] == "disk" && w["level"] == "High" && w["value"] == 92));
+        assert!(warnings.iter().any(|w| w["resource"] == "cpu" && w["level"] == "Critical"));
+        // 112% CPU threshold accepted, disabling notifications silences warnings.
+        e.settings.apply_patch(&json!({"notifications": {"enabled": false}})).unwrap();
+        assert!(e.console.resource_status(&e.settings)["warnings"].as_array().unwrap().is_empty());
+    }
+}

@@ -59,6 +59,7 @@
 
   <div class="banner-wrap">
     <div class="alert error banner" id="global-alert" role="alert" hidden></div>
+    <div class="alert error banner" id="resource-alert" role="status" aria-live="polite" hidden></div>
   </div>
 
   <main class="wrap" id="main">
@@ -108,6 +109,17 @@
           <div class="toolbar card" role="toolbar" aria-label="Channel Previews toolbar">
             <button class="btn sm action-record" id="btn-record-all" type="button" title="Open the Record dialog for channels that are ready">Record All</button>
             <button class="btn sm action-stop" id="btn-stop-all" type="button" title="Stop every channel that is currently recording">Stop All</button>
+            <details class="menu toolbar-menu" id="gang-menu">
+              <summary class="btn sm" role="button" aria-haspopup="true" title="Gang channel menu">Gang ▾</summary>
+              <div class="menu-pop" role="menu" aria-label="Gang menu">
+                <button class="menu-item" type="button" role="menuitem" data-gang-action="gang_all">Gang All</button>
+                <button class="menu-item" type="button" role="menuitem" data-gang-action="ungang_all">Ungang All</button>
+                <button class="menu-item" type="button" role="menuitem" data-gang-action="record_ganged" id="btn-gang-record">Record Ganged</button>
+                <button class="menu-item" type="button" role="menuitem" data-gang-action="stop_ganged" id="btn-gang-stop">Stop Ganged</button>
+                <button class="menu-item" type="button" role="menuitem" data-gang-action="record_ganged_custom">Record Ganged Custom</button>
+              </div>
+            </details>
+            <button class="btn sm ghost" id="btn-preferences" type="button" title="Open Preferences and Notification Settings">Preferences</button>
             <span class="toolbar-sep" aria-hidden="true"></span>
             <label class="inline-field" for="channel-sort">Sort
               <select id="channel-sort">
@@ -404,6 +416,148 @@
           </tbody>
         </table>
       </div>
+
+      <div class="alert error" id="load-tape-clips" role="status" hidden></div>
+      <div class="alert" id="msg-tape-clips" role="alert" hidden></div>
+
+      <div class="tape-workbench">
+        <section class="clip-log card" id="clip-log" aria-label="Clip Log">
+          <div class="pane-head">
+            <h3>Clip Log</h3>
+            <span class="chip" id="clip-log-tape">No tape selected</span>
+          </div>
+
+          <div class="toolbar clip-toolbar" role="toolbar" aria-label="Clip Log toolbar">
+            <button class="btn sm" type="button" id="btn-clip-order" title="Open Clip Stitch Order dialog">Set Clip Order</button>
+            <button class="btn sm action-record" type="button" id="btn-capture-clips" title="Capture the clips on the selected tape">Capture Clips</button>
+            <button class="btn sm" type="button" id="btn-whole-tape" title="Capture the whole tape">Whole Tape Capture</button>
+            <button class="btn sm" type="button" id="btn-edl-export" title="Export the clip list as CSV EDL">Export EDL</button>
+            <button class="btn sm" type="button" id="btn-edl-import" title="Import a CSV EDL">Import EDL</button>
+            <span class="count" id="edl-note">EDL columns: Tape Name, Clip Name, Mark In, Mark Out</span>
+          </div>
+
+          <div class="tape-columns">
+            <div class="tape-pane">
+              <div class="pane-head">
+                <h4>Tapes</h4>
+                <span class="chip" id="tapes-count">0 tapes</span>
+              </div>
+              <form id="tape-new-form" class="inline-form" autocomplete="off" novalidate>
+                <label class="cfg-field"><span class="cfg-label">New Tape Name</span>
+                  <input id="tape-new-name" type="text" maxlength="120" placeholder="Reel 1" autocomplete="off">
+                </label>
+                <button class="btn sm primary" type="submit" id="tape-new-btn">New Tape</button>
+              </form>
+              <div class="table-wrap flush">
+                <table class="compact">
+                  <thead>
+                    <tr><th scope="col">Tape</th><th scope="col">Clips</th><th scope="col">Manage</th></tr>
+                  </thead>
+                  <tbody id="tapes-body">
+                    <tr class="empty"><td colspan="3">No tapes yet. Configure a tape above.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="tape-pane clip-panel">
+              <div class="pane-head">
+                <h4>Clip panel</h4>
+                <span class="chip" id="clip-panel-mode">new clip</span>
+              </div>
+              <form id="clip-form" autocomplete="off" novalidate>
+                <div class="cfg-grid">
+                  <label class="cfg-field"><span class="cfg-label">Clip Name</span>
+                    <input id="clip-name" type="text" maxlength="200" placeholder="Clip 1" autocomplete="off">
+                  </label>
+                  <label class="cfg-field"><span class="cfg-label">Mark In</span>
+                    <input id="clip-mark-in" type="text" placeholder="HH:MM:SS:FF" autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="cfg-field"><span class="cfg-label">Mark Out</span>
+                    <input id="clip-mark-out" type="text" placeholder="HH:MM:SS:FF (Mark-OUT excluded)" autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="cfg-field"><span class="cfg-label">Duration (seconds)</span>
+                    <input id="clip-duration" type="number" min="1" step="1" placeholder="Derived or override">
+                  </label>
+                  <label class="check cfg-check"><input id="clip-duration-lock" type="checkbox"><span>Duration Lock</span></label>
+                </div>
+                <label class="block-label">Metadata
+                  <textarea id="clip-metadata" rows="2" spellcheck="false" placeholder="key: value (one per line)"></textarea>
+                </label>
+                <label class="block-label">Log
+                  <textarea id="clip-log-text" rows="2" spellcheck="false" placeholder="log note (one per line)"></textarea>
+                </label>
+                <div class="form-actions">
+                  <button class="btn primary sm" type="submit" id="clip-save-btn">Save Clip</button>
+                  <button class="btn ghost sm" type="button" id="clip-reset-btn">New Clip</button>
+                  <span class="form-note" id="clip-form-note">POST /api/tape/clips</span>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <div class="pane-head">
+            <h4 id="clips-tape-title">Clips On Tape</h4>
+            <span class="chip" id="clips-count">0 clips</span>
+          </div>
+          <div class="table-wrap flush">
+            <table class="compact">
+              <thead>
+                <tr>
+                  <th scope="col">Order</th>
+                  <th scope="col">Clip Name</th>
+                  <th scope="col">Mark In</th>
+                  <th scope="col">Mark Out</th>
+                  <th scope="col">Duration</th>
+                  <th scope="col">Lock</th>
+                  <th scope="col">Captured</th>
+                  <th scope="col">Manage</th>
+                </tr>
+              </thead>
+              <tbody id="clips-body">
+                <tr class="empty"><td colspan="8">No clips yet for the selected tape.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="preview-player card" id="tape-preview" aria-label="Preview Player">
+          <div class="pane-head">
+            <h3>Preview Player</h3>
+            <span class="chip" id="tape-preview-state">VTR idle</span>
+          </div>
+          <div class="preview-display has-slate tape-preview-display" id="tape-preview-display">
+            <img class="slate-img" id="tape-preview-img" alt="Tape preview" width="640" height="360">
+            <span class="pd-state" id="tape-preview-source">Source Display</span>
+            <span class="pd-note" id="tape-cue">Cue 01:00:00;00</span>
+          </div>
+          <div class="indicator-row" role="group" aria-label="VTR indicators">
+            <span class="chip indicator" id="ind-source-lock">Source Lock: unlocked</span>
+            <span class="chip indicator" id="ind-tape-in">TAPE IN</span>
+            <span class="chip indicator" id="ind-remote">LOCAL</span>
+            <span class="chip indicator" id="ind-rs422">NO RS422</span>
+            <span class="chip indicator" id="ind-alarm">Alarm: clear</span>
+          </div>
+          <div class="timecode-display" id="tape-timecode" aria-live="off">01:00:00:00</div>
+          <div class="audio-meters" id="tape-audio-meters" aria-label="Audio meters"></div>
+          <div class="vtr-controls" role="group" aria-label="VTR controls">
+            <button class="btn sm" type="button" data-vtr="mark-in" title="Mark In (i)">Mark In</button>
+            <button class="btn sm" type="button" data-vtr="mark-out" title="Mark Out (o)">Mark Out</button>
+            <button class="btn sm" type="button" data-vtr="log-clip" title="Log Clip (p)">Log Clip</button>
+            <button class="btn sm" type="button" data-vtr="rew" title="Rewind (j)">Rewind</button>
+            <button class="btn sm" type="button" data-vtr="step-back" title="Step Backward ([)">Step Backward</button>
+            <button class="btn sm" type="button" data-vtr="stop" title="Stop (k)">Stop</button>
+            <button class="btn sm" type="button" data-vtr="step-fwd" title="Step Forward (])">Step Forward</button>
+            <button class="btn sm primary" type="button" data-vtr="play" title="Play (Space)">Play</button>
+            <button class="btn sm" type="button" data-vtr="ff" title="Fast Forward (l)">Fast Forward</button>
+            <button class="btn sm ghost" type="button" data-vtr="shortcuts" title="VTR keyboard shortcuts">Shortcuts</button>
+          </div>
+          <p class="hint" id="vtr-shortcuts" hidden>Shortcuts: i Mark In · o Mark Out · p Log Clip · j Rewind · [ Step Backward · k Stop · ] Step Forward · Space Play · l Fast Forward. Click Clip Log timecode fields and press Enter to commit; Esc cancels.</p>
+          <dl class="kv wide" id="tape-media-details">
+            <dt>Video / Audio details</dt><dd>Select a tape or channel to preview media details.</dd>
+          </dl>
+        </section>
+      </div>
     </section>
 
     <!-- ===================================================================== -->
@@ -467,6 +621,7 @@
             <h3 class="section-title">Configure Source</h3>
             <p class="muted">Each form is generated from the kind's <code>defaults</code> in <code>GET /api/source-types</code>. Enter a name, adjust the config and save to create a definition (<code>POST /api/source-defs</code>) or update the one loaded with Edit (<code>PUT /api/source-defs/{id}</code>). SRT tuning must satisfy flow control × 1472 &gt; buffer size.</p>
           </div>
+          <label class="check adv-toggle" title="Hide developer/advanced fields"><input type="checkbox" id="advanced-mode-toggle"><span>Advanced Mode</span></label>
         </div>
         <div class="alert" id="msg-source-defs" role="alert" hidden></div>
         <div class="alert error" id="load-source-defs" role="status" hidden></div>
@@ -483,6 +638,7 @@
             <span class="chip">GET/POST /api/settings</span>
           </div>
           <p class="muted">Persisted console settings. Thresholds follow <code>storage::validate_thresholds</code> (1–100, warning lower than critical) and drive the Live Stores <code>disk_state</code>.</p>
+          <label class="check adv-toggle" title="Hide developer/reference sections and advanced fields"><input type="checkbox" id="settings-advanced-mode"><span>Advanced Mode</span></label>
           <div class="alert error" id="load-settings" role="status" hidden></div>
           <div class="alert" id="msg-settings" role="alert" hidden></div>
           <fieldset class="cfg-group">
@@ -502,13 +658,91 @@
               <label class="cfg-field"><span class="cfg-label">Job expiry (hours)</span><input id="settings-expiry" type="number" min="0" step="1" value="24"><span class="hint">0 disables job expiry.</span></label>
             </div>
           </fieldset>
+          <fieldset class="cfg-group">
+            <legend>Network</legend>
+            <div class="cfg-grid">
+              <label class="cfg-field"><span class="cfg-label">RTMP listener port</span><input id="settings-rtmp-port" type="number" min="1" max="65535" step="1" value="1935"><span class="hint">Typed network setting; default 1935.</span></label>
+              <label class="cfg-field"><span class="cfg-label">Preview port range start</span><input id="settings-preview-min" type="number" min="1" max="65535" step="1" value="1024"><span class="hint">Default 1024.</span></label>
+              <label class="cfg-field"><span class="cfg-label">Preview port range end</span><input id="settings-preview-max" type="number" min="1" max="65535" step="1" value="65534"><span class="hint">Default 65534; must be ≥ range start.</span></label>
+            </div>
+          </fieldset>
           <div class="form-actions">
             <button class="btn primary" type="submit">Save settings</button>
-            <span class="form-note">Changes apply to the Live Stream link, Live Stores state and job expiry.</span>
+            <span class="form-note">Changes apply to the Live Stream link, Live Stores state, job expiry and network settings.</span>
           </div>
         </form>
 
-        <div class="card doc-card">
+        <div class="grid-2 settings-depth">
+          <form class="card doc-card" id="preferences-form" autocomplete="off" novalidate>
+            <div class="pane-head">
+              <h3>Preferences</h3>
+              <span class="chip">Record confirmations</span>
+            </div>
+            <p class="muted">Confirmation prompts apply to manual start/stop actions. Immediate ganged start/stop gates disable the matching Channel Previews toolbar buttons and Gang menu items.</p>
+            <div class="alert" id="msg-preferences" role="alert" hidden></div>
+            <div class="check-stack">
+              <label class="check"><input id="pref-confirm-start" type="checkbox"><span>Prompt for Confirmation Before Starting Recordings</span></label>
+              <label class="check"><input id="pref-confirm-stop" type="checkbox"><span>Prompt for Confirmation Before Stopping Recordings</span></label>
+              <label class="check"><input id="pref-immediate-start" type="checkbox" checked><span>Enable Immediate Ganged Start</span></label>
+              <label class="check"><input id="pref-immediate-stop" type="checkbox" checked><span>Enable Immediate Ganged Stop</span></label>
+            </div>
+            <div class="form-actions">
+              <button class="btn primary" type="submit">Save preferences</button>
+            </div>
+          </form>
+
+          <form class="card doc-card" id="notifications-form" autocomplete="off" novalidate>
+            <div class="pane-head">
+              <h3>Notification Settings</h3>
+              <span class="chip" id="notif-detected">host metrics</span>
+            </div>
+            <p class="muted">Resource warning thresholds (percent). Warnings are informational and never block recording. GPU rows appear when a GPU is detected or reported.</p>
+            <div class="alert" id="msg-notifications" role="alert" hidden></div>
+            <div class="cfg-grid">
+              <label class="check cfg-check"><input id="notif-enabled" type="checkbox" checked><span>Enable System Resource Notifications</span></label>
+              <label class="cfg-field"><span class="cfg-label">File Drive</span><input id="notif-drive" type="text" maxlength="260" placeholder="D:\"></label>
+            </div>
+            <fieldset class="cfg-group">
+              <legend>Disk usage thresholds</legend>
+              <div class="cfg-grid">
+                <label class="cfg-field"><span class="cfg-label">High Disk Usage Threshold (%)</span><input id="notif-disk-high" type="number" min="1" max="100" step="1" value="90"></label>
+                <label class="cfg-field"><span class="cfg-label">Critical Disk Usage Threshold (%)</span><input id="notif-disk-crit" type="number" min="1" max="100" step="1" value="98"></label>
+              </div>
+            </fieldset>
+            <fieldset class="cfg-group">
+              <legend>CPU utilization thresholds (max 112%)</legend>
+              <div class="cfg-grid">
+                <label class="cfg-field"><span class="cfg-label">High CPU Usage Threshold (%)</span><input id="notif-cpu-high" type="number" min="1" max="112" step="1" value="80"></label>
+                <label class="cfg-field"><span class="cfg-label">Critical CPU Usage Threshold (%)</span><input id="notif-cpu-crit" type="number" min="1" max="112" step="1" value="90"></label>
+              </div>
+            </fieldset>
+            <fieldset class="cfg-group" id="notif-gpu-group" hidden>
+              <legend>GPU thresholds</legend>
+              <div class="cfg-grid">
+                <label class="cfg-field"><span class="cfg-label">High GPU Utilization Threshold (%)</span><input id="notif-gpu-util-high" type="number" min="1" max="100" step="1" value="90"></label>
+                <label class="cfg-field"><span class="cfg-label">Critical GPU Utilization Threshold (%)</span><input id="notif-gpu-util-crit" type="number" min="1" max="100" step="1" value="100"></label>
+                <label class="cfg-field"><span class="cfg-label">High GPU Memory Threshold (%)</span><input id="notif-gpu-mem-high" type="number" min="1" max="100" step="1" value="90"></label>
+                <label class="cfg-field"><span class="cfg-label">Critical GPU Memory Threshold (%)</span><input id="notif-gpu-mem-crit" type="number" min="1" max="100" step="1" value="95"></label>
+              </div>
+            </fieldset>
+            <fieldset class="cfg-group">
+              <legend>Memory and NIC thresholds</legend>
+              <div class="cfg-grid">
+                <label class="cfg-field"><span class="cfg-label">High Memory Usage Threshold (%)</span><input id="notif-mem-high" type="number" min="1" max="100" step="1" value="90"></label>
+                <label class="cfg-field"><span class="cfg-label">Critical Memory Usage Threshold (%)</span><input id="notif-mem-crit" type="number" min="1" max="100" step="1" value="95"></label>
+                <label class="cfg-field"><span class="cfg-label">High NIC Utilization Threshold (%)</span><input id="notif-nic-high" type="number" min="1" max="100" step="1" value="90"></label>
+                <label class="cfg-field"><span class="cfg-label">Critical NIC Utilization Threshold (%)</span><input id="notif-nic-crit" type="number" min="1" max="100" step="1" value="95"></label>
+              </div>
+            </fieldset>
+            <div class="form-actions">
+              <button class="btn primary" type="submit">Save notification settings</button>
+            </div>
+            <dl class="kv wide" id="notif-status"><dt>—</dt><dd>Loading resource status…</dd></dl>
+            <ul class="rule-list" id="notif-warnings"></ul>
+          </form>
+        </div>
+
+        <div class="card doc-card" id="ports-reference">
           <div class="pane-head">
             <h3>Service ports &amp; endpoints</h3>
             <span class="chip">documented reference</span>
@@ -727,11 +961,16 @@
           <h2>Group Portal</h2>
           <p class="muted">Create, edit and remove Group Portal groups (<code>GET/POST /api/groups</code>, <code>PUT/DELETE /api/groups/{id}</code>) with portal address, port (default 8084) and users with roles.</p>
         </div>
+        <div class="row-actions">
+          <button class="btn sm" id="groups-export-btn" type="button" title="Download all groups as groups.json">Export groups</button>
+          <button class="btn sm" id="groups-import-btn" type="button" title="Import groups from groups.json">Import groups</button>
+        </div>
         <span class="count" id="groups-count">0 groups</span>
       </div>
 
       <div class="alert error" id="load-groups" role="status" hidden></div>
       <div class="alert" id="msg-groups" role="alert" hidden></div>
+      <div class="alert" id="msg-groups-io" role="alert" hidden></div>
 
       <div class="wj-forms">
         <form class="form-card inner" id="group-form" autocomplete="off" novalidate>
@@ -779,6 +1018,12 @@
             <tr class="empty"><td colspan="6">No groups yet. Create one above.</td></tr>
           </tbody>
         </table>
+      </div>
+
+      <h4 class="subhead">Group Details <span class="count inline-count" id="group-detail-count">no group selected</span></h4>
+      <p class="hint">Select <strong>Details</strong> on a group row to inspect connection, authentication and redundancy status, systems, extra servers, inactive specifications and manage users. Licensing is not applicable in this open-source build.</p>
+      <div id="group-detail" class="group-detail card">
+        <p class="muted">No group selected.</p>
       </div>
     </section>
 
@@ -953,10 +1198,22 @@
           <div id="record-channels" class="record-channels"></div>
         </fieldset>
 
+        <div class="form-grid cols-2">
+          <label>Primary Output Location
+            <input id="record-primary-output" type="text" list="record-output-locations" placeholder="Live Store location or Folder Address Book entry" maxlength="1024" autocomplete="off">
+            <span class="hint">Optional per-job override; empty uses the workflow / channel Primary Output.</span>
+          </label>
+          <label>Secondary Output Location
+            <input id="record-secondary-output" type="text" list="record-output-locations" placeholder="Secondary output location (optional)" maxlength="1024" autocomplete="off">
+            <span class="hint">Active only when a secondary output is enabled for the channel.</span>
+          </label>
+        </div>
+        <datalist id="record-output-locations"></datalist>
+
         <div class="form-grid">
           <label>Base Name
             <input id="record-base-name" type="text" placeholder="Optional job base name (same for Record All)" maxlength="120" autocomplete="off">
-            <span class="hint">Stored on each created job and shown in Jobs.</span>
+            <span class="hint">Shown in the job name; applied to all selected channels.</span>
           </label>
         </div>
 
@@ -978,16 +1235,183 @@
           <div class="check-row">
             <label class="check"><input id="record-record-duration" type="checkbox" disabled><span>Record Duration (ignores Stop)</span></label>
             <label class="check"><input id="record-ignore-disc" type="checkbox" disabled><span>Ignore Discontinuity</span></label>
+            <label class="check"><input id="record-disable-cue" type="checkbox"><span>Disable Cue</span></label>
           </div>
           <p class="rule-note" id="record-timecode-note"><strong>Timecode rule:</strong> start ≤60 s in the past = immediate start; more than 60 s in the past = next day / +24 h. The Stop Mark-OUT frame is excluded and Record Duration overrides Stop.</p>
         </fieldset>
 
-        <p class="hint" id="record-dialog-hint">Sends JSON to <code>POST /api/channels/{id}/record</code> with <code>base_name</code>, <code>timed</code>, <code>start_timecode</code>, <code>stop_timecode</code>, <code>duration_secs</code> and <code>ignore_discontinuity</code>. Record All posts the same options to every selected channel. Output locations come from each workflow's outputs.</p>
+        <p class="hint" id="record-dialog-hint">Sends JSON to <code>POST /api/channels/{id}/record</code> with <code>base_name</code>, <code>primary_output</code>, <code>secondary_output</code>, <code>disable_cue</code>, <code>timed</code>, <code>start_timecode</code>, <code>stop_timecode</code>, <code>duration_secs</code> and <code>ignore_discontinuity</code>. Record All posts the same options to every selected channel. Output locations come from each workflow's outputs or the entered override.</p>
       </div>
 
       <footer class="dialog-foot">
         <button class="btn ghost" type="button" id="record-cancel-btn">Cancel</button>
         <button class="btn primary" type="submit" id="record-confirm-btn">Record</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- ======================================================================= -->
+  <!-- Channel Options (Labels / Variables / Recordings)                       -->
+  <!-- ======================================================================= -->
+  <dialog class="record-dialog wide-dialog" id="channel-options-dialog" aria-labelledby="channel-options-title">
+    <form id="channel-options-form" novalidate>
+      <header class="dialog-head">
+        <div>
+          <h3 id="channel-options-title">Channel Options</h3>
+          <p class="muted" id="channel-options-sub">Channel options</p>
+        </div>
+        <button class="icon-btn" type="button" id="channel-options-x" aria-label="Close Channel Options dialog" title="Close">×</button>
+      </header>
+      <div class="dialog-body">
+        <div class="alert error" id="channel-options-msg" role="alert" hidden></div>
+        <div id="channel-options-body"></div>
+      </div>
+      <footer class="dialog-foot">
+        <button class="btn ghost" type="button" id="channel-options-close">Close</button>
+        <button class="btn primary" type="submit" id="channel-options-save">Save</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- ======================================================================= -->
+  <!-- Confirmation dialog (Preferences prompts)                               -->
+  <!-- ======================================================================= -->
+  <dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-dialog-title">
+    <form id="confirm-form" novalidate>
+      <header class="dialog-head">
+        <div>
+          <h3 id="confirm-dialog-title">Confirm</h3>
+          <p class="muted" id="confirm-dialog-text">Are you sure?</p>
+        </div>
+        <button class="icon-btn" type="button" id="confirm-x" aria-label="Close confirmation dialog" title="Close">×</button>
+      </header>
+      <footer class="dialog-foot">
+        <button class="btn ghost" type="button" id="confirm-cancel-btn">Cancel</button>
+        <button class="btn primary" type="submit" id="confirm-ok-btn">Confirm</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- ======================================================================= -->
+  <!-- Tape Capture dialogs: Capture Whole Tape / Capture Clips                -->
+  <!-- ======================================================================= -->
+  <dialog class="record-dialog" id="tape-capture-dialog" aria-labelledby="tape-capture-title">
+    <form id="tape-capture-form" novalidate>
+      <header class="dialog-head">
+        <div>
+          <h3 id="tape-capture-title">Capture Clips</h3>
+          <p class="muted" id="tape-capture-sub">Capture the selected tape through a Tape workflow.</p>
+        </div>
+        <button class="icon-btn" type="button" id="tape-capture-x" aria-label="Close capture dialog" title="Close">×</button>
+      </header>
+      <div class="dialog-body">
+        <div class="alert error" id="tape-capture-msg" role="alert" hidden></div>
+        <p class="hint" id="tape-capture-note"></p>
+        <div class="form-grid cols-2">
+          <label>Base Name
+            <input id="tape-base-name" type="text" maxlength="120" autocomplete="off" placeholder="Defaults to the tape or clip name">
+          </label>
+          <label id="tape-clip-name-field">Clip Name
+            <input id="tape-clip-name" type="text" maxlength="200" value="Whole Tape Capture" autocomplete="off">
+          </label>
+          <label>Tape Workflow
+            <select id="tape-capture-workflow"></select>
+          </label>
+          <label>Output Location
+            <input id="tape-output-location" type="text" maxlength="1024" placeholder="Live Store location or Folder Address Book entry" autocomplete="off">
+          </label>
+          <label>Primary Output Configuration
+            <input id="tape-primary-config" type="text" maxlength="120" placeholder="Default configuration template" autocomplete="off">
+          </label>
+          <label>Secondary Output Configuration
+            <input id="tape-secondary-config" type="text" maxlength="120" placeholder="Secondary configuration template" autocomplete="off">
+          </label>
+        </div>
+        <label class="check"><input id="tape-disable-secondary" type="checkbox"><span>Disable Secondary Output</span></label>
+      </div>
+      <footer class="dialog-foot">
+        <button class="btn ghost" type="button" id="tape-capture-cancel">Cancel</button>
+        <button class="btn primary" type="submit" id="tape-capture-submit">Capture</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- ======================================================================= -->
+  <!-- Clip Stitch Order dialog                                                -->
+  <!-- ======================================================================= -->
+  <dialog class="record-dialog" id="order-dialog" aria-labelledby="order-dialog-title">
+    <form id="order-form" novalidate>
+      <header class="dialog-head">
+        <div>
+          <h3 id="order-dialog-title">Clip Stitch Order</h3>
+          <p class="muted">Order the clips on the selected tape; the stitched output starts at the timecode override.</p>
+        </div>
+        <button class="icon-btn" type="button" id="order-x" aria-label="Close Clip Stitch Order dialog" title="Close">×</button>
+      </header>
+      <div class="dialog-body">
+        <div class="alert error" id="order-msg" role="alert" hidden></div>
+        <div id="order-clip-list" class="order-list"></div>
+        <div class="form-grid">
+          <label>Timecode Override
+            <input id="order-tc-override" type="text" placeholder="01:00:00;00" autocomplete="off" spellcheck="false">
+            <span class="hint">Defaults to 01:00:00;00 when the Tape action override is not enabled.</span>
+          </label>
+        </div>
+      </div>
+      <footer class="dialog-foot">
+        <button class="btn ghost" type="button" id="order-cancel">Cancel</button>
+        <button class="btn primary" type="submit" id="order-save">Save order</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- ======================================================================= -->
+  <!-- EDL Import dialog                                                       -->
+  <!-- ======================================================================= -->
+  <dialog class="record-dialog" id="edl-dialog" aria-labelledby="edl-dialog-title">
+    <form id="edl-import-form" novalidate>
+      <header class="dialog-head">
+        <div>
+          <h3 id="edl-dialog-title">Import EDL</h3>
+          <p class="muted">Paste CSV rows with columns Tape Name, Clip Name, Mark In, Mark Out. Missing tapes are created.</p>
+        </div>
+        <button class="icon-btn" type="button" id="edl-x" aria-label="Close EDL Import dialog" title="Close">×</button>
+      </header>
+      <div class="dialog-body">
+        <div class="alert error" id="edl-msg" role="alert" hidden></div>
+        <label class="block-label">EDL CSV
+          <textarea id="edl-import-text" rows="8" spellcheck="false" placeholder="Tape Name, Clip Name, Mark In, Mark Out&#10;Reel 1, Clip 1, 01:00:00:00, 01:00:10:00"></textarea>
+        </label>
+      </div>
+      <footer class="dialog-foot">
+        <button class="btn ghost" type="button" id="edl-cancel">Cancel</button>
+        <button class="btn primary" type="submit" id="edl-import-submit">Import</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- ======================================================================= -->
+  <!-- Group Portal import dialog                                              -->
+  <!-- ======================================================================= -->
+  <dialog class="record-dialog" id="group-import-dialog" aria-labelledby="group-import-title">
+    <form id="group-import-form" novalidate>
+      <header class="dialog-head">
+        <div>
+          <h3 id="group-import-title">Import Groups</h3>
+          <p class="muted">Paste a groups.json export. Groups are merged by name unless Replace is selected.</p>
+        </div>
+        <button class="icon-btn" type="button" id="group-import-x" aria-label="Close group import dialog" title="Close">×</button>
+      </header>
+      <div class="dialog-body">
+        <div class="alert error" id="group-import-msg" role="alert" hidden></div>
+        <label class="block-label">groups.json
+          <textarea id="group-import-text" rows="8" spellcheck="false" placeholder='{"groups": []}'></textarea>
+        </label>
+        <label class="check"><input id="group-import-replace" type="checkbox"><span>Replace all existing groups</span></label>
+      </div>
+      <footer class="dialog-foot">
+        <button class="btn ghost" type="button" id="group-import-cancel">Cancel</button>
+        <button class="btn primary" type="submit" id="group-import-submit">Import</button>
       </footer>
     </form>
   </dialog>

@@ -461,8 +461,28 @@ fn openapi_advertises_all_runtime_wired_routes() {
     let mut e = CaptureEngine::new();
     let (st, doc) = route(&mut e, "GET", "/api/openapi.json");
     assert_eq!(st, 200);
-    assert_eq!(doc["paths"].as_object().unwrap().len(), 51);
+    assert_eq!(doc["paths"].as_object().unwrap().len(), 70);
     let expected: &[(&str, &[&str])] = &[
+        ("/api/channels/{id}/options", &["put"]),
+        ("/api/channels/{id}/preview", &["get"]),
+        ("/api/channels/gang", &["post"]),
+        ("/api/groups/{id}", &["get", "put", "delete"]),
+        ("/api/groups/export", &["get"]),
+        ("/api/groups/import", &["post"]),
+        ("/api/groups/{id}/users", &["post"]),
+        ("/api/groups/{id}/users/{name}", &["put", "delete"]),
+        ("/api/notifications/status", &["get"]),
+        ("/api/resources/report", &["post"]),
+        ("/api/tape/tapes", &["get", "post"]),
+        ("/api/tape/tapes/{id}", &["put", "delete"]),
+        ("/api/tape/clips", &["get", "post"]),
+        ("/api/tape/clips/{id}", &["put", "delete"]),
+        ("/api/tape/order", &["post"]),
+        ("/api/tape/edl", &["get"]),
+        ("/api/tape/edl.csv", &["get"]),
+        ("/api/tape/edl/import", &["post"]),
+        ("/api/tape/capture/whole", &["post"]),
+        ("/api/tape/capture/clips", &["post"]),
         ("/api/dib/catalog", &["get"]),
         ("/api/assemble/render", &["post"]),
         ("/api/channels/{id}", &["get", "put"]),

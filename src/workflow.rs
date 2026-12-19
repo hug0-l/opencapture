@@ -101,6 +101,11 @@ pub struct Job {
     /// Unix epoch second at which a scheduled job becomes due (`tick_time` starts it);
     /// `None` for immediate recordings and plain Web Service queue jobs.
     pub scheduled_start_secs: Option<u64>,
+    /// Record dialog output location override (Live Store location / Folder Address Book entry).
+    pub primary_output: Option<String>,
+    pub secondary_output: Option<String>,
+    /// Per-channel cue bypass selected in the Record dialog.
+    pub disable_cue: bool,
 }
 
 impl Job {
@@ -118,6 +123,9 @@ impl Job {
             "start_offset_secs": self.start_offset_secs,
             "next_day": self.next_day,
             "scheduled_start_secs": self.scheduled_start_secs,
+            "primary_output": self.primary_output,
+            "secondary_output": self.secondary_output,
+            "disable_cue": self.disable_cue,
         })
     }
 }
@@ -162,6 +170,52 @@ pub fn now_seconds_of_day() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Format nominal frames since midnight as `HH:MM:SS:FF` (wraps at 24 h).
+pub fn format_timecode(frames: u64) -> String {
+    let day = 24 * 3600 * TIMECODE_FPS;
+    let f = frames % day;
+    let ff = f % TIMECODE_FPS;
+    let total = f / TIMECODE_FPS;
+    format!("{:02}:{:02}:{:02}:{:02}", total / 3600, (total % 3600) / 60, total % 60, ff)
+}
+
+/// Parse a timecode that may use a drop-frame `;` before the frame field (`HH:MM:SS;FF`).
+/// The returned string is normalised to the canonical `HH:MM:SS:FF` form.
+pub fn parse_timecode_loose(s: &str) -> Result<String, String> {
+    let raw = s.trim();
+    let normalised = if raw.len() >= 3 && raw.as_bytes()[raw.len() - 3] == b';' {
+        format!("{}:{}", &raw[..raw.len() - 3], &raw[raw.len() - 2..])
+    } else {
+        raw.to_string()
+    };
+    parse_timecode(&normalised)?;
+    Ok(normalised)
+}
+
+/// Exclusive Stop − Start span in whole seconds (Mark-OUT frame excluded, partial seconds
+/// round up, wraps past midnight when Stop is earlier than Start).
+pub fn timecode_span_secs(start: &str, stop: &str) -> Result<u64, String> {
+    let s = parse_timecode(start)?;
+    let e = parse_timecode(stop)?;
+    let day = 24 * 3600 * TIMECODE_FPS;
+    let span = if e > s {
+        e - s
+    } else if e < s {
+        day - (s - e)
+    } else {
+        return Err("stop_timecode must differ from start_timecode".into());
+    };
+    Ok((span + TIMECODE_FPS - 1) / TIMECODE_FPS)
+}
+
+/// Add a whole number of seconds to a timecode (wraps at 24 h).
+pub fn add_seconds_to_timecode(start: &str, secs: u64) -> Result<String, String> {
+    let s = parse_timecode(start)?;
+    let day = 24 * 3600 * TIMECODE_FPS;
+    let delta = secs % (24 * 3600) * TIMECODE_FPS;
+    Ok(format_timecode((s + delta) % day))
+}
+
 /// Current Unix epoch time in seconds (fractional).  The timed-recording scheduler
 /// (`tick_time`) and CalDAV queue window use epoch seconds.
 pub fn unix_now_secs() -> f64 {
@@ -180,6 +234,9 @@ pub struct RecordOptions {
     pub stop_timecode: Option<String>,
     pub duration_secs: Option<u64>,
     pub ignore_discontinuity: bool,
+    pub primary_output: Option<String>,
+    pub secondary_output: Option<String>,
+    pub disable_cue: bool,
 }
 
 fn opt_bool(o: &serde_json::Map<String, Value>, key: &str) -> Result<bool, String> {
@@ -188,6 +245,29 @@ fn opt_bool(o: &serde_json::Map<String, Value>, key: &str) -> Result<bool, Strin
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(format!("{key} must be a boolean")),
     }
+}
+
+fn opt_location(o: &serde_json::Map<String, Value>, keys: &[&str], label: &str) -> Result<Option<String>, String> {
+    for key in keys {
+        match o.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if t.chars().count() > 1024 {
+                    return Err(format!("{label} must be at most 1024 characters"));
+                }
+                if t.chars().any(|c| c.is_control()) {
+                    return Err(format!("{label} must not contain control characters"));
+                }
+                return Ok(Some(t.to_string()));
+            }
+            Some(_) => return Err(format!("{label} must be a string")),
+        }
+    }
+    Ok(None)
 }
 
 fn opt_timecode(o: &serde_json::Map<String, Value>, key: &str) -> Result<Option<String>, String> {
@@ -234,10 +314,16 @@ impl RecordOptions {
             },
         };
         let ignore_discontinuity = opt_bool(o, "ignore_discontinuity")?;
+        let primary_output = opt_location(o, &["primary_output", "primary_output_location"], "primary_output")?;
+        let secondary_output = opt_location(o, &["secondary_output", "secondary_output_location"], "secondary_output")?;
+        let disable_cue = opt_bool(o, "disable_cue")?;
         if timed && start_timecode.is_none() {
             return Err("start_timecode is required when timed is true".into());
         }
-        Ok(Self { base_name, timed, start_timecode, stop_timecode, duration_secs, ignore_discontinuity })
+        Ok(Self {
+            base_name, timed, start_timecode, stop_timecode, duration_secs, ignore_discontinuity,
+            primary_output, secondary_output, disable_cue,
+        })
     }
 }
 
@@ -249,18 +335,8 @@ pub fn resolve_duration_secs(opts: &RecordOptions) -> Result<Option<u64>, String
         return Ok(Some(d));
     }
     if let (Some(start), Some(stop)) = (&opts.start_timecode, &opts.stop_timecode) {
-        let s = parse_timecode(start)?;
-        let e = parse_timecode(stop)?;
-        let day = 24 * 3600 * TIMECODE_FPS;
-        let span = if e > s {
-            e - s
-        } else if e < s {
-            day - (s - e)
-        } else {
-            return Err("stop_timecode must differ from start_timecode".into());
-        };
         // Mark-OUT frame is excluded; round a partial second up.
-        return Ok(Some((span + TIMECODE_FPS - 1) / TIMECODE_FPS));
+        return Ok(Some(timecode_span_secs(start, stop)?));
     }
     Ok(None)
 }
@@ -385,6 +461,9 @@ pub struct CaptureEngine {
     pub dai_triggers: BTreeMap<u32, crate::dai::DaiTrigger>,
     /// Own minimal SNMPv2c agent runtime (config, live view, counters).
     pub snmp_agent: crate::snmp_agent::AgentRuntime,
+    /// Console UI domain state: channel options (gang/timecode/labels/variables/audio),
+    /// Tape Capture tapes/clips/stitch order and the last operator resource report.
+    pub console: crate::console::ConsoleState,
     next_id: u32,
     next_job: u64,
     next_workflow: u32,
@@ -409,6 +488,7 @@ impl Default for CaptureEngine {
             mimir_real_base: 0,
             dai_triggers: BTreeMap::new(),
             snmp_agent: crate::snmp_agent::AgentRuntime::default(),
+            console: crate::console::ConsoleState::default(),
             next_id: 0,
             next_job: 0,
             next_workflow: 0,
@@ -524,7 +604,7 @@ impl CaptureEngine {
             id: jid, channel_id, base_name: base_name.into(), state: ChannelState::Queued,
             timed: false, start_timecode: None, stop_timecode: None, duration_secs: None,
             ignore_discontinuity: false, start_offset_secs: 0, next_day: false,
-            scheduled_start_secs: None,
+            scheduled_start_secs: None, primary_output: None, secondary_output: None, disable_cue: false,
         });
         Ok(jid)
     }
@@ -575,6 +655,10 @@ impl CaptureEngine {
         now_secs: f64,
         now_epoch_secs: f64,
     ) -> Result<u64, String> {
+        let ch = self.channel(channel_id).ok_or_else(|| "channel not found".to_string())?;
+        if opts.timed && ch.trigger == TriggerKind::RecurringSegment {
+            return Err("Timed Recording is not active for Recurring Segment channels".into());
+        }
         let plan = plan_record(opts, now_secs)?;
         if plan.timed && plan.start_offset_secs > 0 {
             let ch = self.channel(channel_id).ok_or_else(|| "channel not found".to_string())?;
@@ -597,6 +681,9 @@ impl CaptureEngine {
                 start_offset_secs: plan.start_offset_secs,
                 next_day: plan.next_day,
                 scheduled_start_secs: Some(due),
+                primary_output: opts.primary_output.clone(),
+                secondary_output: opts.secondary_output.clone(),
+                disable_cue: opts.disable_cue,
             });
             return Ok(jid);
         }
@@ -616,6 +703,9 @@ impl CaptureEngine {
             start_offset_secs: plan.start_offset_secs,
             next_day: plan.next_day,
             scheduled_start_secs: None,
+            primary_output: opts.primary_output.clone(),
+            secondary_output: opts.secondary_output.clone(),
+            disable_cue: opts.disable_cue,
         });
         Ok(jid)
     }
@@ -651,6 +741,9 @@ impl CaptureEngine {
             start_offset_secs: offset,
             next_day: false,
             scheduled_start_secs: Some(start_epoch_secs),
+            primary_output: None,
+            secondary_output: None,
+            disable_cue: false,
         });
         Ok(jid)
     }
@@ -714,6 +807,18 @@ impl CaptureEngine {
     }
 
     pub fn reset_channel(&mut self, channel_id: u32) -> Result<(), String> { self.apply(channel_id, "reset").map(|_| ()) }
+
+    /// Mark a channel Failed (downstream failure) and fail its active Queued/Recording/Pending jobs.
+    pub fn fail_channel(&mut self, channel_id: u32) -> Result<(), String> {
+        self.apply(channel_id, "fail")?;
+        for j in self.jobs.iter_mut().filter(|j| {
+            j.channel_id == channel_id
+                && matches!(j.state, ChannelState::Queued | ChannelState::Recording | ChannelState::Pending)
+        }) {
+            j.state = ChannelState::Failed;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -813,6 +918,99 @@ mod tests {
         // timed on a recording channel fails without creating a job
         assert!(e.start_channel_recording(cid, &opts).is_err());
         assert_eq!(e.jobs.len(), 2);
+    }
+
+    #[test]
+    fn record_dialog_extended_options_and_timecode_rules() {
+        // Extended Record dialog fields parse; location aliases are accepted.
+        let opts = RecordOptions::from_json(&json!({
+            "base_name": "Take 1",
+            "timed": true,
+            "start_timecode": "02:00:00:00",
+            "stop_timecode": "02:00:10:01",
+            "primary_output_location": "/store/primary",
+            "secondary_output": "\\\\nas\\secondary",
+            "disable_cue": true,
+            "ignore_discontinuity": true
+        })).unwrap();
+        assert_eq!(opts.primary_output.as_deref(), Some("/store/primary"));
+        assert_eq!(opts.secondary_output.as_deref(), Some("\\\\nas\\secondary"));
+        assert!(opts.disable_cue);
+        // Mark-OUT excluded; 10 s + 1 frame rounds up to 11 s.
+        assert_eq!(resolve_duration_secs(&opts).unwrap(), Some(11));
+        // Record Duration overrides Stop.
+        let mut o2 = opts.clone();
+        o2.duration_secs = Some(4);
+        assert_eq!(resolve_duration_secs(&o2).unwrap(), Some(4));
+        // Start <=60 s in the past (or in the future) is immediate.
+        let p = plan_record(&opts, 2.0 * 3600.0 + 60.0).unwrap();
+        assert!(p.timed && !p.next_day && p.start_offset_secs == 0);
+        let p = plan_record(&opts, 1.0 * 3600.0).unwrap();
+        assert!(!p.next_day && p.start_offset_secs == 0);
+        // Start >60 s in the past schedules the next day (+24 h window).
+        let p = plan_record(&opts, 2.0 * 3600.0 + 61.0).unwrap();
+        assert!(p.next_day);
+        assert_eq!(p.start_offset_secs, 86_400 - 61);
+        // Invalid extended fields.
+        for bad in [
+            json!({"primary_output": 5}),
+            json!({"secondary_output": ["x"]}),
+            json!({"primary_output": "a\nb"}),
+            json!({"disable_cue": "true"}),
+            json!({"secondary_output": "x".repeat(1025)}),
+        ] {
+            assert!(RecordOptions::from_json(&bad).is_err(), "{bad} must be rejected");
+        }
+        // format_timecode / add_seconds / loose drop-frame parser.
+        assert_eq!(format_timecode(30 * 3661 + 15), "01:01:01:15");
+        assert_eq!(format_timecode(30 * 86_399 + 29), "23:59:59:29");
+        assert_eq!(add_seconds_to_timecode("23:59:55:00", 10).unwrap(), "00:00:05:00");
+        assert_eq!(parse_timecode_loose("01:00:00;00").unwrap(), "01:00:00:00");
+        assert_eq!(timecode_span_secs("01:00:00:00", "01:00:10:01").unwrap(), 11);
+    }
+
+    #[test]
+    fn recurring_segment_rejects_timed_recording_and_jobs_persist_extended_fields() {
+        let mut e = CaptureEngine::new();
+        let rec = e.add_channel("Rec", "SDI 1", TriggerKind::RecurringSegment, 30).unwrap();
+        let timed = RecordOptions::from_json(&json!({
+            "timed": true, "start_timecode": "02:00:00:00", "duration_secs": 10
+        })).unwrap();
+        let err = e.start_channel_recording_at(rec, &timed, 0.0).unwrap_err();
+        assert!(err.contains("Timed Recording is not active for Recurring Segment channels"));
+        assert_eq!(e.channel(rec).unwrap().state, ChannelState::Waiting);
+        assert!(e.jobs.is_empty());
+        // Non-timed recording persists extended options on the job and JSON.
+        let opts = RecordOptions::from_json(&json!({
+            "base_name": "Take 2", "primary_output": "/p", "secondary_output": "/s", "disable_cue": true
+        })).unwrap();
+        let jid = e.start_channel_recording_at(rec, &opts, 0.0).unwrap();
+        let j = e.job(jid).unwrap();
+        assert_eq!(j.primary_output.as_deref(), Some("/p"));
+        assert_eq!(j.secondary_output.as_deref(), Some("/s"));
+        assert!(j.disable_cue);
+        let json = j.to_json();
+        assert_eq!(json["primary_output"], "/p");
+        assert_eq!(json["secondary_output"], "/s");
+        assert_eq!(json["disable_cue"], true);
+        // Scheduled next-day job keeps extended fields too.
+        let manual = e.add_channel("Man", "SDI 2", TriggerKind::Manual, 0).unwrap();
+        let sched = RecordOptions::from_json(&json!({
+            "base_name": "Later", "timed": true, "start_timecode": "01:00:00:00",
+            "duration_secs": 30, "primary_output": "/p", "disable_cue": true
+        })).unwrap();
+        let sjid = e.start_channel_recording_at_epoch(manual, &sched, 2.0 * 3600.0, 500.0).unwrap();
+        let sj = e.job(sjid).unwrap();
+        assert_eq!(sj.state, ChannelState::Queued);
+        assert_eq!(sj.primary_output.as_deref(), Some("/p"));
+        assert!(sj.disable_cue);
+        assert_eq!(sj.scheduled_start_secs, Some(500 + 86_400 - 3600));
+        // fail_channel marks active jobs Failed; reset restores Waiting.
+        e.fail_channel(manual).unwrap();
+        assert_eq!(e.channel(manual).unwrap().state, ChannelState::Failed);
+        assert_eq!(e.job(sjid).unwrap().state, ChannelState::Failed);
+        e.reset_channel(manual).unwrap();
+        assert_eq!(e.channel(manual).unwrap().state, ChannelState::Waiting);
     }
 
     #[test]

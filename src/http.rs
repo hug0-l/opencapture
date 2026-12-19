@@ -5,6 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::console;
 use crate::dai::{self, DaiAction, DaiRule, DaiTrigger};
 use crate::groups::{self, Group};
 use crate::hardware;
@@ -23,7 +24,10 @@ use crate::workflow::{CaptureEngine, Channel, ChannelState, RecordOptions, Trigg
 use serde_json::{json, Value};
 
 /// JSON representation of a channel (shared by list, get and create responses).
-fn channel_json(c: &Channel) -> Value {
+fn channel_json(engine: &CaptureEngine, c: &Channel) -> Value {
+    let opts = engine.console.options(c.id);
+    let queued = engine.jobs.iter().filter(|j| j.channel_id == c.id && j.state == ChannelState::Queued).count();
+    let failed = engine.jobs.iter().filter(|j| j.channel_id == c.id && j.state == ChannelState::Failed).count();
     json!({
         "id": c.id, "name": c.name, "source": c.source,
         "trigger": c.trigger.as_str(), "state": c.state.as_str(),
@@ -31,7 +35,45 @@ fn channel_json(c: &Channel) -> Value {
         "capture_input": c.capture_input,
         "capture_out": c.capture_out,
         "capture_seconds": c.capture_seconds,
+        "gang": opts.gang,
+        "gang_eligible": console::gang_eligible(c.trigger),
+        "timecode_source": opts.timecode_source.as_str(),
+        "labels": opts.labels,
+        "variables": opts.variables,
+        "primary_output": opts.primary_output,
+        "secondary_output": opts.secondary_output,
+        "audio_muted": opts.audio_muted,
+        "audio_pair": opts.audio_pair,
+        "disable_cue": opts.disable_cue,
+        "queued_jobs": queued,
+        "failed_jobs": failed,
+        "timecode": console::timecode_for(opts.timecode_source, c.id, crate::workflow::unix_now_secs()),
+        "state_word": console::state_word(c),
+        "options": opts.to_json(),
     })
+}
+
+/// Snapshot of the live ingest worker bound to `channel_id` for this engine instance, if any.
+fn channel_worker_snapshot(engine: &CaptureEngine, channel_id: u32) -> Option<Value> {
+    let mut guard = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_mut(&(engine.instance_id, channel_id)).map(|w| w.to_json())
+}
+
+/// Build the `GET /api/channels/{id}/preview` payload (real status + generated preview frame).
+fn channel_preview_json(engine: &CaptureEngine, c: &Channel, now_epoch: f64) -> Value {
+    let worker = channel_worker_snapshot(engine, c.id);
+    console::preview_json(engine, c, now_epoch, worker)
+}
+
+/// Export one workflow output replacement helper: returns `(status, json)` for record/gang start.
+fn start_channel_with_worker(engine: &mut CaptureEngine, cid: u32, opts: &RecordOptions) -> Result<(u64, Option<Value>), String> {
+    let jid = engine.start_channel_recording(cid, opts)?;
+    let worker = if engine.channel(cid).map(|c| c.state) == Some(ChannelState::Recording) {
+        ensure_channel_ingest(engine, cid)
+    } else {
+        None
+    };
+    Ok((jid, worker))
 }
 
 /// Parse an optional channel capture path/input field: `None` = key absent,
@@ -566,6 +608,560 @@ fn spawn_ingest_for_started_jobs(engine: &CaptureEngine, started: &[u64]) -> Vec
     workers
 }
 
+/* ------------------------------------------------------------------ *
+ * Console feature helpers: gang actions, Tape Capture, group detail,  *
+ * CSV EDL download.                                                   *
+ * ------------------------------------------------------------------ */
+
+fn group_by_key(engine: &CaptureEngine, key: &str) -> Option<usize> {
+    engine.groups.iter().position(|g| group_key_matches(g, key))
+}
+
+fn group_detail_json(engine: &CaptureEngine, g: &Group) -> Value {
+    let systems: Vec<Value> = engine
+        .channels
+        .iter()
+        .map(|c| {
+            json!({
+                "id": format!("channel-{}", c.id),
+                "channel_id": c.id,
+                "name": c.name,
+                "source": c.source,
+                "role": c.trigger.as_str(),
+                "state": c.state.as_str(),
+                "status": if c.state == ChannelState::Failed { "Inactive" } else { "Active" },
+            })
+        })
+        .collect();
+    json!({
+        "group": g.to_json(),
+        "details": {
+            "connection": {
+                "address": g.address, "port": g.port, "peer_address": g.address,
+                "configured": true, "chiclet": "Configured",
+            },
+            "auth": {
+                "mode": "Local Users", "users": g.users.len(),
+                "chiclet": if g.users.is_empty() { "No Users" } else { "Configured" },
+            },
+            "redundancy": {
+                "mode": if g.extra_servers.is_empty() { "Standalone" } else { "Redundant" },
+                "extra_servers": g.extra_servers.len(),
+                "chiclet": if g.extra_servers.is_empty() { "Standalone" } else { "Redundant" },
+            },
+            "licensing": {
+                "mode": "Open Source", "active": true,
+                "note": "Open-source build: no license key required.",
+            },
+            "systems": systems,
+            "extra_servers": g.extra_servers,
+            "inactive_specifications": g.inactive_specifications,
+            "peer_address": g.address,
+            "connect_system": { "connected": !engine.channels.is_empty(), "systems": systems.len() },
+        },
+    })
+}
+
+fn handle_channel_gang(engine: &mut CaptureEngine, body: &str) -> (u16, Value) {
+    let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+    let Some(o) = v.as_object() else {
+        return (400, json!({"error": "gang body must be a JSON object"}));
+    };
+    let Some(action) = o.get("action").and_then(Value::as_str) else {
+        return (400, json!({"error": "action is required (gang_all, ungang_all, record_ganged, stop_ganged, record_all, stop_all)"}));
+    };
+    match action {
+        "gang_all" => {
+            let mut ganged = Vec::new();
+            let mut skipped = Vec::new();
+            for c in engine.channels.clone() {
+                if console::gang_eligible(c.trigger) {
+                    engine.console.options_mut(c.id).gang = true;
+                    ganged.push(c.id);
+                } else {
+                    skipped.push(json!({
+                        "channel_id": c.id,
+                        "reason": "Gang Recording is not available for this trigger",
+                    }));
+                }
+            }
+            let count = ganged.len();
+            (200, json!({"ok": true, "action": "gang_all", "ganged": ganged, "skipped": skipped, "count": count}))
+        }
+        "ungang_all" => {
+            let mut unganged = Vec::new();
+            for c in engine.channels.clone() {
+                engine.console.options_mut(c.id).gang = false;
+                unganged.push(c.id);
+            }
+            let count = unganged.len();
+            (200, json!({"ok": true, "action": "ungang_all", "ganged": [], "unganged": unganged, "count": count}))
+        }
+        "record_ganged" | "record_all" => {
+            if !engine.settings.preferences.immediate_ganged_start {
+                return (409, json!({
+                    "ok": false,
+                    "error": "immediate ganged start is disabled in Preferences",
+                    "gated": "immediate_ganged_start",
+                }));
+            }
+            let opts = match RecordOptions::from_json(&v) {
+                Ok(o) => o,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let targets: Vec<u32> = engine
+                .channels
+                .iter()
+                .filter(|c| {
+                    if action == "record_all" {
+                        matches!(c.state, ChannelState::Waiting | ChannelState::Queued)
+                    } else {
+                        engine.console.options(c.id).gang
+                    }
+                })
+                .map(|c| c.id)
+                .collect();
+            if targets.is_empty() {
+                let msg = if action == "record_all" {
+                    "no channels are ready to record (Waiting or Queued)"
+                } else {
+                    "no channels are ganged"
+                };
+                return (409, json!({"ok": false, "error": msg, "started": [], "skipped": []}));
+            }
+            let mut started = Vec::new();
+            let mut skipped = Vec::new();
+            for cid in targets {
+                match start_channel_with_worker(engine, cid, &opts) {
+                    Ok((jid, worker)) => {
+                        let mut item = json!({
+                            "channel_id": cid,
+                            "job_id": jid,
+                            "base_name": opts.base_name,
+                            "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+                        });
+                        if let Some(j) = engine.job(jid) {
+                            item["job_state"] = json!(j.state.as_str());
+                            item["timed"] = json!(j.timed);
+                            item["next_day"] = json!(j.next_day);
+                            item["start_offset_secs"] = json!(j.start_offset_secs);
+                            item["scheduled_start_secs"] = json!(j.scheduled_start_secs);
+                        }
+                        if let Some(w) = worker {
+                            item["ingest"] = w;
+                        }
+                        started.push(item);
+                    }
+                    Err(e) => skipped.push(json!({"channel_id": cid, "reason": e})),
+                }
+            }
+            let ok = !started.is_empty();
+            let count = started.len();
+            let mut out = json!({"ok": ok, "action": action, "started": started, "skipped": skipped, "count": count});
+            if !ok {
+                out["error"] = json!("no selected channels could start recording");
+                return (409, out);
+            }
+            (200, out)
+        }
+        "stop_ganged" | "stop_all" => {
+            if !engine.settings.preferences.immediate_ganged_stop {
+                return (409, json!({
+                    "ok": false,
+                    "error": "immediate ganged stop is disabled in Preferences",
+                    "gated": "immediate_ganged_stop",
+                }));
+            }
+            let targets: Vec<u32> = engine
+                .channels
+                .iter()
+                .filter(|c| {
+                    c.state == ChannelState::Recording
+                        && (action == "stop_all" || engine.console.options(c.id).gang)
+                })
+                .map(|c| c.id)
+                .collect();
+            if targets.is_empty() {
+                let msg = if action == "stop_all" {
+                    "no channels are currently recording"
+                } else {
+                    "no ganged channels are recording"
+                };
+                return (409, json!({"ok": false, "error": msg, "stopped": [], "skipped": []}));
+            }
+            let mut stopped = Vec::new();
+            let mut skipped = Vec::new();
+            for cid in targets {
+                match engine.stop_channel(cid) {
+                    Ok(()) => {
+                        let stopped_ingest = stop_channel_worker(engine.instance_id, cid);
+                        let state = engine.channel(cid).map(|c| c.state.as_str()).unwrap_or("");
+                        stopped.push(json!({
+                            "channel_id": cid, "state": state, "stopped_ingest": stopped_ingest,
+                        }));
+                    }
+                    Err(e) => skipped.push(json!({"channel_id": cid, "reason": e})),
+                }
+            }
+            let ok = !stopped.is_empty();
+            let count = stopped.len();
+            let mut out = json!({"ok": ok, "action": action, "stopped": stopped, "skipped": skipped, "count": count});
+            if !ok {
+                out["error"] = json!("no selected channels could be stopped");
+                return (409, out);
+            }
+            (200, out)
+        }
+        other => (400, json!({"error": format!("unknown gang action '{other}'")})),
+    }
+}
+
+fn tape_workflow_id(engine: &CaptureEngine, o: &serde_json::Map<String, Value>) -> Result<u32, String> {
+    match o.get("workflow_id") {
+        Some(Value::Null) | None => engine
+            .workflows
+            .iter()
+            .find(|w| w.actions.iter().any(|a| a == "Tape"))
+            .map(|w| w.id)
+            .ok_or_else(|| "no Tape workflow available; create a Tape workflow first".to_string()),
+        Some(v) => {
+            let wid = v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "workflow_id must be a positive integer".to_string())?;
+            let wf = engine.workflow(wid).ok_or_else(|| "workflow not found".to_string())?;
+            if !wf.actions.iter().any(|a| a == "Tape") {
+                return Err(format!("workflow #{wid} is not a Tape workflow"));
+            }
+            Ok(wid)
+        }
+    }
+}
+
+fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Value) {
+    let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+    let Some(o) = v.as_object() else {
+        return (400, json!({"error": "capture body must be a JSON object"}));
+    };
+    let tape_id = match o.get("tape_id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
+        Some(id) => id,
+        None => return (400, json!({"error": "tape_id is required"})),
+    };
+    let Some(tape) = engine.console.tape(tape_id).cloned() else {
+        return (404, json!({"error": "tape not found"}));
+    };
+    if tape.trashed {
+        return (409, json!({"error": "tape is in the trash; restore it before capturing"}));
+    }
+    let wid = match tape_workflow_id(engine, o) {
+        Ok(w) => w,
+        Err(e) => return (400, json!({"error": e})),
+    };
+    if whole {
+        let clip_name = match o.get("clip_name") {
+            None | Some(Value::Null) => "Whole Tape Capture".to_string(),
+            Some(Value::String(s)) => match console::validate_clip_name(s) {
+                Ok(n) => n,
+                Err(e) => return (400, json!({"error": e})),
+            },
+            Some(_) => return (400, json!({"error": "clip_name must be a string"})),
+        };
+        // Whole tape capture ignores Abort on Discontinuity.
+        let mut rec = serde_json::Map::new();
+        rec.insert("base_name".into(), json!(clip_name));
+        if let Some(loc) = o.get("output_location").or_else(|| o.get("primary_output")) {
+            rec.insert("primary_output".into(), loc.clone());
+        }
+        if let Some(loc) = o.get("secondary_output") {
+            rec.insert("secondary_output".into(), loc.clone());
+        }
+        let opts = match RecordOptions::from_json(&Value::Object(rec)) {
+            Ok(opts) => opts,
+            Err(e) => return (400, json!({"error": e})),
+        };
+        let (cid, jid) = match engine.run_workflow_with_options(wid, &opts) {
+            Ok(r) => r,
+            Err(e) => return (409, json!({"error": e})),
+        };
+        let worker = ensure_channel_ingest(engine, cid);
+        let meta = json!({
+            "mode": "whole_tape",
+            "tape_name": tape.name,
+            "capture": "whole_tape",
+            "workflow_id": wid.to_string(),
+            "job_id": jid.to_string(),
+            "base_name": clip_name,
+            "primary_output": opts.primary_output.clone().unwrap_or_default(),
+        });
+        let log = json!({"capture": "Whole Tape Capture", "base_name": clip_name});
+        let clip_body = json!({
+            "tape_id": tape_id,
+            "name": clip_name,
+            "mark_in": "00:00:00:00",
+            "mark_out": "23:59:59:00",
+            "metadata": meta,
+            "log": log,
+        });
+        let clip = match engine.console.add_clip_json(&clip_body) {
+            Ok(c) => c,
+            Err(e) => return (400, json!({"error": e})),
+        };
+        // Mark the created clip captured and remember its output location.
+        let mut patch = serde_json::Map::new();
+        if let Some(loc) = &opts.primary_output {
+            patch.insert("output_location".into(), json!(loc));
+        }
+        if let Err(e) = engine.console.update_clip_json(clip.id, &Value::Object(patch)) {
+            return (400, json!({"error": e}));
+        }
+        let captured_clip = engine.console.clip(clip.id).cloned();
+        if let Some(c) = captured_clip {
+            if let Some(slot) = engine.console.clips.iter_mut().find(|x| x.id == c.id) {
+                slot.captured = true;
+                slot.log.insert("captured".into(), "true".into());
+            }
+        }
+        let clip_json = engine.console.clip(clip.id).map(|c| c.to_json(Some(&tape.name))).unwrap_or(Value::Null);
+        let job = engine.job(jid).cloned();
+        let mut out = json!({
+            "ok": true,
+            "action": "capture_whole_tape",
+            "tape_id": tape_id,
+            "clip": clip_json,
+            "workflow_id": wid,
+            "channel_id": cid,
+            "job_id": jid,
+            "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+            "base_name": opts.base_name,
+        });
+        if let Some(j) = job {
+            out["job_state"] = json!(j.state.as_str());
+            out["timed"] = json!(j.timed);
+            out["duration_secs"] = json!(j.duration_secs);
+        }
+        if let Some(w) = worker {
+            out["ingest"] = w;
+        }
+        return (200, out);
+    }
+
+    // Capture Clips: selected clips on the tape in stitch order, defaulting to every clip.
+    let all_on_tape: Vec<u32> = engine
+        .console
+        .clips_json(Some(tape_id))
+        .iter()
+        .filter(|c| c["trashed"] == false)
+        .filter_map(|c| c["id"].as_u64().map(|n| n as u32))
+        .collect();
+    let selected: Vec<u32> = match o.get("clip_ids") {
+        None | Some(Value::Null) => all_on_tape,
+        Some(Value::Array(arr)) => {
+            let mut ids = Vec::new();
+            for item in arr {
+                let Some(id) = item.as_u64().and_then(|n| u32::try_from(n).ok()) else {
+                    return (400, json!({"error": "clip_ids must be an array of clip ids"}));
+                };
+                if ids.contains(&id) {
+                    return (400, json!({"error": format!("duplicate clip id {id}")}));
+                }
+                let Some(clip) = engine.console.clip(id) else {
+                    return (404, json!({"error": format!("clip {id} not found")}));
+                };
+                if clip.tape_id != Some(tape_id) {
+                    return (400, json!({"error": format!("clip {id} is not on tape {tape_id}")}));
+                }
+                if clip.trashed {
+                    return (400, json!({"error": format!("clip {id} is in the trash")}));
+                }
+                ids.push(id);
+            }
+            ids
+        }
+        Some(_) => return (400, json!({"error": "clip_ids must be an array of clip ids"})),
+    };
+    if selected.is_empty() {
+        return (400, json!({"error": "no clips to capture on this tape"}));
+    }
+    let base_name = match o.get("base_name") {
+        None | Some(Value::Null) => tape.name.clone(),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(Value::String(_)) => tape.name.clone(),
+        Some(_) => return (400, json!({"error": "base_name must be a string"})),
+    };
+    let disable_secondary = match o.get("disable_secondary") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return (400, json!({"error": "disable_secondary must be a boolean"})),
+    };
+    let mut rec = serde_json::Map::new();
+    rec.insert("base_name".into(), json!(base_name));
+    if let Some(loc) = o.get("output_location").or_else(|| o.get("primary_output")) {
+        rec.insert("primary_output".into(), loc.clone());
+    }
+    if !disable_secondary {
+        if let Some(loc) = o.get("secondary_output") {
+            rec.insert("secondary_output".into(), loc.clone());
+        }
+    }
+    let opts = match RecordOptions::from_json(&Value::Object(rec)) {
+        Ok(opts) => opts,
+        Err(e) => return (400, json!({"error": e})),
+    };
+    let primary_config = o.get("primary_configuration").or_else(|| o.get("primary_config")).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let secondary_config = o.get("secondary_configuration").or_else(|| o.get("secondary_config")).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let (cid, jid) = match engine.run_workflow_with_options(wid, &opts) {
+        Ok(r) => r,
+        Err(e) => return (409, json!({"error": e})),
+    };
+    let worker = ensure_channel_ingest(engine, cid);
+    // Apply stitch order for the captured clips, mark them captured and record capture metadata/log.
+    let mut trial = engine.console.clone();
+    if let Err(e) = trial.set_clip_order(&selected, Some(tape_id)) {
+        return (400, json!({"error": e}));
+    }
+    for id in &selected {
+        let mut patch = serde_json::Map::new();
+        if let Some(loc) = &opts.primary_output {
+            patch.insert("output_location".into(), json!(loc));
+        }
+        let meta = json!({
+            "mode": "capture_clips",
+            "capture": "Capture Clips",
+            "tape_name": tape.name,
+            "workflow_id": wid.to_string(),
+            "job_id": jid.to_string(),
+            "base_name": opts.base_name,
+            "primary_configuration": primary_config,
+            "secondary_configuration": secondary_config,
+            "disable_secondary": disable_secondary.to_string(),
+        });
+        patch.insert("metadata".into(), meta);
+        let log = json!({"capture": "Capture Clips", "base_name": opts.base_name});
+        patch.insert("log".into(), log);
+        if let Err(e) = trial.update_clip_json(*id, &Value::Object(patch)) {
+            return (400, json!({"error": e}));
+        }
+        if let Some(slot) = trial.clips.iter_mut().find(|c| c.id == *id) {
+            slot.captured = true;
+            slot.log.insert("captured".into(), "true".into());
+        }
+    }
+    engine.console = trial;
+    let clips: Vec<Value> = selected
+        .iter()
+        .filter_map(|id| engine.console.clip(*id).map(|c| c.to_json(Some(&tape.name))))
+        .collect();
+    let job = engine.job(jid).cloned();
+    let mut out = json!({
+        "ok": true,
+        "action": "capture_clips",
+        "tape_id": tape_id,
+        "clip_ids": selected,
+        "clips": clips,
+        "count": selected.len(),
+        "workflow_id": wid,
+        "channel_id": cid,
+        "job_id": jid,
+        "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+        "base_name": opts.base_name,
+        "output_location": opts.primary_output,
+        "primary_configuration": primary_config,
+        "secondary_configuration": secondary_config,
+        "disable_secondary": disable_secondary,
+        "timecode_override": engine.console.timecode_override_text(),
+    });
+    if let Some(j) = job {
+        out["job_state"] = json!(j.state.as_str());
+        out["timed"] = json!(j.timed);
+        out["duration_secs"] = json!(j.duration_secs);
+    }
+    if let Some(w) = worker {
+        out["ingest"] = w;
+    }
+    (200, out)
+}
+
+fn group_user_route(engine: &mut CaptureEngine, method: &str, gkey: &str, uname: Option<&str>, body: &str) -> (u16, Value) {
+    let Some(pos) = group_by_key(engine, gkey) else {
+        return (404, json!({"error": "group not found"}));
+    };
+    let id = engine.groups[pos].id;
+    match (method, uname) {
+        ("POST", None) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let mut group = engine.groups[pos].clone();
+            match group.add_user(&v) {
+                Ok(user) => {
+                    let out = group.to_json();
+                    engine.groups[pos] = group;
+                    (201, json!({"ok": true, "id": id, "user": user_json(&user), "group": out}))
+                }
+                Err(e) if e.contains("already exists") => (409, json!({"error": e})),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("PUT", Some(name)) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let mut group = engine.groups[pos].clone();
+            match group.update_user(name, &v) {
+                Ok(user) => {
+                    let out = group.to_json();
+                    engine.groups[pos] = group;
+                    (200, json!({"ok": true, "id": id, "user": user_json(&user), "group": out}))
+                }
+                Err(e) if e.contains("not found") => (404, json!({"error": e})),
+                Err(e) if e.contains("already exists") => (409, json!({"error": e})),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("DELETE", Some(name)) => {
+            let mut group = engine.groups[pos].clone();
+            match group.remove_user(name) {
+                Ok(user) => {
+                    let out = group.to_json();
+                    engine.groups[pos] = group;
+                    (200, json!({"ok": true, "id": id, "deleted": user_json(&user), "group": out}))
+                }
+                Err(e) => (404, json!({"error": e})),
+            }
+        }
+        _ => (404, json!({"error": "not found"})),
+    }
+}
+
+fn user_json(u: &groups::GroupUser) -> Value {
+    json!({"name": u.name, "role": u.role})
+}
+
+/// Serve the exported EDL CSV at `GET /api/tape/edl.csv?tape_id=&workflow=`.
+pub fn csv_response(engine: &CaptureEngine, method: &str, path: &str) -> Option<(u16, &'static str, String)> {
+    let (path_only, query) = match path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path, ""),
+    };
+    if path_only.trim_end_matches('/') != "/api/tape/edl.csv" {
+        return None;
+    }
+    if method != "GET" {
+        return Some((405, ui::JSON, r#"{"error":"method not allowed"}"#.to_string()));
+    }
+    let tape_id = match query_param(query, "tape_id") {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => match raw.trim().parse::<u32>() {
+            Ok(id) => Some(id),
+            Err(_) => return Some((400, ui::JSON, json!({"error": "bad tape_id"}).to_string())),
+        },
+    };
+    if let Some(tid) = tape_id {
+        if engine.console.tape(tid).is_none() {
+            return Some((404, ui::JSON, json!({"error": "tape not found"}).to_string()));
+        }
+    }
+    let csv = engine.console.edl_csv(tape_id);
+    Some((200, "text/csv; charset=utf-8", csv))
+}
+
 /// Route a request without a body (GET/DELETE convenience).
 pub fn route(engine: &mut CaptureEngine, method: &str, path: &str) -> (u16, Value) {
     route_with_body(engine, method, path, "")
@@ -698,6 +1294,230 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 }
             }
         }
+        // ---------------- Tape Capture: tapes, clips, order, EDL, capture ----
+        ("GET", ["api", "tape", "tapes"]) => {
+            let list: Vec<Value> = engine.console.tapes.iter().map(|t| {
+                let mut v = t.to_json();
+                let clip_count = engine.console.clips.iter().filter(|c| c.tape_id == Some(t.id) && !c.trashed).count();
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("clip_count".into(), json!(clip_count));
+                }
+                v
+            }).collect();
+            let count = list.len();
+            (200, json!({"tapes": list, "count": count}))
+        }
+        ("POST", ["api", "tape", "tapes"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(name) = v.get("name").and_then(Value::as_str) else {
+                return (400, json!({"error": "tape name is required"}));
+            };
+            match engine.console.add_tape(name) {
+                Ok(tape) => (201, json!({"ok": true, "id": tape.id, "tape": tape.to_json()})),
+                Err(e) if e.contains("already exists") => (409, json!({"error": e})),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("PUT", ["api", "tape", "tapes", id]) => {
+            let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad tape id"})); };
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            match engine.console.update_tape(tid, &v) {
+                Ok(tape) => (200, json!({"ok": true, "id": tid, "tape": tape.to_json()})),
+                Err(e) if e.contains("not found") => (404, json!({"error": e})),
+                Err(e) if e.contains("already exists") => (409, json!({"error": e})),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("DELETE", ["api", "tape", "tapes", id]) => {
+            let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad tape id"})); };
+            let clips_before = engine.console.clips.len();
+            match engine.console.delete_tape(tid) {
+                Some(tape) => {
+                    let clips_deleted = clips_before - engine.console.clips.len();
+                    (200, json!({"ok": true, "deleted": tid, "name": tape.name, "clips_deleted": clips_deleted}))
+                }
+                None => (404, json!({"error": "tape not found"})),
+            }
+        }
+        ("GET", ["api", "tape", "clips"]) => {
+            let tape_filter = match query_param(query, "tape_id") {
+                None => None,
+                Some(raw) if raw.trim().is_empty() => None,
+                Some(raw) => match raw.trim().parse::<u32>() {
+                    Ok(id) => Some(id),
+                    Err(_) => return (400, json!({"error": "bad tape_id"})),
+                },
+            };
+            if let Some(tid) = tape_filter {
+                if engine.console.tape(tid).is_none() {
+                    return (404, json!({"error": "tape not found"}));
+                }
+            }
+            let clips = engine.console.clips_json(tape_filter);
+            let count = clips.len();
+            (200, json!({
+                "clips": clips, "count": count,
+                "timecode_override": engine.console.timecode_override_text(),
+                "stitch_order": engine.console.clips_json(tape_filter).iter().filter_map(|c| c["id"].as_u64()).collect::<Vec<_>>(),
+            }))
+        }
+        ("POST", ["api", "tape", "clips"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            match engine.console.add_clip_json(&v) {
+                Ok(clip) => {
+                    let out = clip.to_json(engine.console.tape_name(clip.tape_id));
+                    (201, json!({"ok": true, "id": clip.id, "clip": out}))
+                }
+                Err(e) if e.contains("tape not found") => (404, json!({"error": e})),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("PUT", ["api", "tape", "clips", id]) => {
+            let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad clip id"})); };
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            match engine.console.update_clip_json(cid, &v) {
+                Ok(clip) => {
+                    let out = clip.to_json(engine.console.tape_name(clip.tape_id));
+                    (200, json!({"ok": true, "id": cid, "clip": out}))
+                }
+                Err(e) if e.contains("not found") => (404, json!({"error": e})),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("DELETE", ["api", "tape", "clips", id]) => {
+            let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad clip id"})); };
+            match engine.console.delete_clip(cid) {
+                Some(clip) => (200, json!({"ok": true, "deleted": cid, "name": clip.name})),
+                None => (404, json!({"error": "clip not found"})),
+            }
+        }
+        ("POST", ["api", "tape", "order"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "order body must be a JSON object"}));
+            };
+            let Some(arr) = o.get("clip_ids").and_then(Value::as_array) else {
+                return (400, json!({"error": "clip_ids must be an array of clip ids"}));
+            };
+            let mut ids = Vec::new();
+            for item in arr {
+                match item.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(id) => ids.push(id),
+                    None => return (400, json!({"error": "clip_ids must be an array of clip ids"})),
+                }
+            }
+            let tape_id = match o.get("tape_id") {
+                None | Some(Value::Null) => None,
+                Some(x) => match x.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    Some(id) => Some(id),
+                    None => return (400, json!({"error": "tape_id must be a positive integer or null"})),
+                },
+            };
+            let mut trial = engine.console.clone();
+            let ordered = match trial.set_clip_order(&ids, tape_id) {
+                Ok(c) => c,
+                Err(e) if e.contains("not found") => return (404, json!({"error": e})),
+                Err(e) => return (400, json!({"error": e})),
+            };
+            if let Some(tc) = o.get("timecode_override") {
+                if let Err(e) = trial.set_timecode_override(tc) {
+                    return (400, json!({"error": e}));
+                }
+            }
+            engine.console = trial;
+            let clips: Vec<Value> = ordered.iter().map(|c| c.to_json(engine.console.tape_name(c.tape_id))).collect();
+            (200, json!({
+                "ok": true,
+                "tape_id": tape_id,
+                "order": ids,
+                "clips": clips,
+                "timecode_override": engine.console.timecode_override_text(),
+            }))
+        }
+        ("GET", ["api", "tape", "edl"]) => {
+            let tape_filter = match query_param(query, "tape_id") {
+                None => None,
+                Some(raw) if raw.trim().is_empty() => None,
+                Some(raw) => match raw.trim().parse::<u32>() {
+                    Ok(id) => Some(id),
+                    Err(_) => return (400, json!({"error": "bad tape_id"})),
+                },
+            };
+            if let Some(tid) = tape_filter {
+                if engine.console.tape(tid).is_none() {
+                    return (404, json!({"error": "tape not found"}));
+                }
+            }
+            let workflow = query_param(query, "workflow");
+            let csv = engine.console.edl_csv(tape_filter);
+            let rows = csv.lines().count().saturating_sub(1);
+            (200, json!({
+                "tape_id": tape_filter,
+                "workflow": workflow,
+                "filename": console::edl_filename(workflow.as_deref()),
+                "rows": rows,
+                "count": rows,
+                "csv": csv,
+                "format": "Tape Name, Clip Name, Mark In, Mark Out",
+            }))
+        }
+        ("POST", ["api", "tape", "edl", "import"]) => {
+            if body.trim().is_empty() {
+                return (400, json!({"error": "EDL CSV body is empty"}));
+            }
+            let trimmed = body.trim_start();
+            let csv_text: String = if trimmed.starts_with('{') {
+                match serde_json::from_str::<Value>(body) {
+                    Ok(Value::Object(o)) => match o.get("csv").or_else(|| o.get("text")).and_then(Value::as_str) {
+                        Some(s) => s.to_string(),
+                        None => return (400, json!({"error": "csv text is required"})),
+                    },
+                    Ok(_) => return (400, json!({"error": "import body must be a JSON object with csv or raw CSV text"})),
+                    Err(e) => return (400, json!({"error": format!("invalid JSON: {e}")})),
+                }
+            } else if trimmed.starts_with('"') {
+                match serde_json::from_str::<Value>(body) {
+                    Ok(Value::String(s)) => s,
+                    _ => body.to_string(),
+                }
+            } else {
+                body.to_string()
+            };
+            let rows = match console::parse_edl_csv(&csv_text) {
+                Ok(r) => r,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let mut trial = engine.console.clone();
+            let mut tapes_created = 0usize;
+            for row in &rows {
+                let (tid, created) = match trial.find_or_create_tape(&row.tape_name) {
+                    Ok(v) => v,
+                    Err(e) => return (400, json!({"error": e})),
+                };
+                if created {
+                    tapes_created += 1;
+                }
+                let body = json!({
+                    "tape_id": tid,
+                    "name": row.clip_name,
+                    "mark_in": row.mark_in,
+                    "mark_out": row.mark_out,
+                    "metadata": {"imported": "edl", "tape_name": row.tape_name},
+                });
+                if let Err(e) = trial.add_clip_json(&body) {
+                    return (400, json!({"error": e}));
+                }
+            }
+            engine.console = trial;
+            let imported = rows.len();
+            let tapes: Vec<Value> = engine.console.tapes.iter().map(|t| t.to_json()).collect();
+            (200, json!({
+                "ok": true, "imported": imported, "tapes_created": tapes_created,
+                "clips_added": imported, "rows": imported, "tapes": tapes,
+            }))
+        }
+        ("POST", ["api", "tape", "capture", "whole"]) => tape_capture(engine, true, body),
+        ("POST", ["api", "tape", "capture", "clips"]) => tape_capture(engine, false, body),
         ("POST", ["api", "tape", "stitch"]) => {
             let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
             let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
@@ -1144,6 +1964,73 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             engine.groups.push(group);
             (201, json!({"ok": true, "id": id, "group": out}))
         }
+        ("GET", ["api", "groups", "export"]) => {
+            let list: Vec<Value> = engine.groups.iter().map(Group::to_json).collect();
+            let count = list.len();
+            (200, json!({
+                "version": 1,
+                "count": count,
+                "groups": list,
+            }))
+        }
+        ("POST", ["api", "groups", "import"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "import body must be a JSON object"}));
+            };
+            let replace = match o.get("mode") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(s)) if s == "merge" => false,
+                Some(Value::String(s)) if s == "replace" => true,
+                Some(_) => return (400, json!({"error": "mode must be 'merge' or 'replace'"})),
+            };
+            let Some(items) = o.get("groups").and_then(Value::as_array) else {
+                return (400, json!({"error": "groups must be an array"}));
+            };
+            let mut parsed = Vec::new();
+            let mut names: Vec<String> = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                let g = match groups::parse_group(item, 0) {
+                    Ok(g) => g,
+                    Err(e) => return (400, json!({"error": format!("group[{}]: {e}", i)})),
+                };
+                if names.contains(&g.name) {
+                    return (400, json!({"error": format!("group[{}]: duplicate group name '{}' in import", i, g.name)}));
+                }
+                names.push(g.name.clone());
+                parsed.push(g);
+            }
+            if replace {
+                engine.groups.clear();
+            }
+            let mut added = 0usize;
+            let mut updated = 0usize;
+            for mut g in parsed {
+                if let Some(pos) = engine.groups.iter().position(|x| x.name == g.name) {
+                    g.id = engine.groups[pos].id;
+                    engine.groups[pos] = g;
+                    updated += 1;
+                } else {
+                    g.id = engine.alloc_group_id();
+                    engine.groups.push(g);
+                    added += 1;
+                }
+            }
+            let list: Vec<Value> = engine.groups.iter().map(Group::to_json).collect();
+            (200, json!({
+                "ok": true, "imported": added + updated, "added": added, "updated": updated,
+                "count": list.len(), "groups": list,
+            }))
+        }
+        ("GET", ["api", "groups", key]) => {
+            let Some(pos) = group_by_key(engine, key) else {
+                return (404, json!({"error": "group not found"}));
+            };
+            (200, group_detail_json(engine, &engine.groups[pos]))
+        }
+        ("POST", ["api", "groups", key, "users"]) => group_user_route(engine, "POST", key, None, body),
+        ("PUT", ["api", "groups", key, "users", uname]) => group_user_route(engine, "PUT", key, Some(uname), body),
+        ("DELETE", ["api", "groups", key, "users", uname]) => group_user_route(engine, "DELETE", key, Some(uname), body),
         ("PUT", ["api", "groups", key]) => {
             let Some(pos) = engine.groups.iter().position(|g| group_key_matches(g, key)) else {
                 return (404, json!({"error": "group not found"}));
@@ -1155,7 +2042,7 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             };
             let mut merged = existing.to_json();
             if let Some(m) = merged.as_object_mut() {
-                for field in ["name", "address", "port", "users"] {
+                for field in ["name", "address", "port", "users", "extra_servers", "inactive_specifications"] {
                     if let Some(value) = o.get(field) {
                         m.insert(field.to_string(), value.clone());
                     }
@@ -1206,7 +2093,10 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                         "warn_pct": storage::DEFAULT_WARN_PCT,
                         "critical_pct": storage::DEFAULT_CRITICAL_PCT,
                         "job_expiry_hours": storage::DEFAULT_JOB_EXPIRY_HOURS,
-                    }
+                    },
+                    "preferences": settings::Preferences::default().to_json(),
+                    "notifications": settings::NotificationSettings::default().to_json(),
+                    "network": settings::NetworkSettings::default().to_json(),
                 }));
             }
             (200, out)
@@ -1221,6 +2111,21 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     }
                     (200, out)
                 }
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+
+        // ---------------- Resource notifications ----------------
+        ("GET", ["api", "notifications", "status"]) => {
+            (200, engine.console.resource_status(&engine.settings))
+        }
+        ("POST", ["api", "resources", "report"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            match engine.console.record_resource_report(&v, crate::workflow::unix_now_secs()) {
+                Ok(()) => (200, json!({
+                    "ok": true,
+                    "status": engine.console.resource_status(&engine.settings),
+                })),
                 Err(e) => (400, json!({"error": e})),
             }
         }
@@ -1338,7 +2243,7 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             (200, json!({"sources": list}))
         }
         ("GET", ["api", "channels"]) => {
-            let list: Vec<Value> = engine.channels.iter().map(channel_json).collect();
+            let list: Vec<Value> = engine.channels.iter().map(|c| channel_json(engine, c)).collect();
             (200, json!({"channels": list}))
         }
         ("POST", ["api", "channels"]) => {
@@ -1396,7 +2301,7 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             match engine.add_channel(&name, &source, trigger, segment_minutes) {
                 Ok(id) => {
                     let _ = engine.set_channel_capture(id, Some(capture_input), Some(capture_out), Some(capture_seconds));
-                    let channel = channel_json(engine.channel(id).unwrap());
+                    let channel = channel_json(engine, engine.channel(id).unwrap());
                     (201, json!({"ok": true, "id": id, "channel": channel}))
                 }
                 Err(e) => (400, json!({"error": e})),
@@ -1405,7 +2310,7 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
         ("GET", ["api", "channels", id]) => {
             let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad channel id"})); };
             match engine.channel(cid) {
-                Some(c) => (200, channel_json(c)),
+                Some(c) => (200, channel_json(engine, c)),
                 None => (404, json!({"error": "channel not found"})),
             }
         }
@@ -1436,9 +2341,42 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             if let Err(e) = engine.set_channel_capture(cid, capture_input, capture_out, capture_seconds) {
                 return (404, json!({"error": e}));
             }
-            let channel = channel_json(engine.channel(cid).unwrap());
+            let channel = channel_json(engine, engine.channel(cid).unwrap());
             (200, json!({"ok": true, "id": cid, "channel": channel}))
         }
+        ("PUT", ["api", "channels", id, "options"]) => {
+            let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad channel id"})); };
+            if engine.channel(cid).is_none() {
+                return (404, json!({"error": "channel not found"}));
+            }
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let mut next = engine.console.options(cid);
+            if let Err(e) = next.apply_patch(&v) {
+                return (400, json!({"error": e}));
+            }
+            engine.console.channel_options.insert(cid, next);
+            let channel = channel_json(engine, engine.channel(cid).unwrap());
+            (200, json!({
+                "ok": true, "id": cid,
+                "options": engine.console.options(cid).to_json(),
+                "channel": channel,
+            }))
+        }
+        ("GET", ["api", "channels", id, "preview"]) => {
+            let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad channel id"})); };
+            let Some(c) = engine.channel(cid) else {
+                return (404, json!({"error": "channel not found"}));
+            };
+            let now = match query_param(query, "now") {
+                None => crate::workflow::unix_now_secs(),
+                Some(raw) => match raw.trim().parse::<f64>() {
+                    Ok(n) if n.is_finite() && n >= 0.0 => n,
+                    _ => return (400, json!({"error": "now must be a non-negative number"})),
+                },
+            };
+            (200, channel_preview_json(engine, c, now))
+        }
+        ("POST", ["api", "channels", "gang"]) => handle_channel_gang(engine, body),
         ("GET", ["api", "snmp"]) => {
             let source_oids: Vec<Value> = engine.channels.iter().map(|c| json!({
                 "index": c.id,
@@ -2128,6 +3066,9 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                             out["start_offset_secs"] = json!(j.start_offset_secs);
                             out["next_day"] = json!(j.next_day);
                             out["scheduled_start_secs"] = json!(j.scheduled_start_secs);
+                            out["primary_output"] = json!(j.primary_output);
+                            out["secondary_output"] = json!(j.secondary_output);
+                            out["disable_cue"] = json!(j.disable_cue);
                             out["job_state"] = json!(j.state.as_str());
                         }
                         out
@@ -2151,6 +3092,11 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 }
                 "reset" => {
                     let r = engine.reset_channel(cid);
+                    let stopped_ingest = if r.is_ok() { stop_channel_worker(engine.instance_id, cid) } else { false };
+                    r.map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str(), "stopped_ingest": stopped_ingest}))
+                }
+                "fail" => {
+                    let r = engine.fail_channel(cid);
                     let stopped_ingest = if r.is_ok() { stop_channel_worker(engine.instance_id, cid) } else { false };
                     r.map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str(), "stopped_ingest": stopped_ingest}))
                 }
@@ -2227,16 +3173,19 @@ fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine) {
     let mut first = head.lines().next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("");
     let path = first.next().unwrap_or("/");
-    // Generated SVG slates and the embedded Web GUI routes first; everything else is JSON API.
+    // Generated SVG slates, exported EDL CSV and the embedded Web GUI routes first; everything else is JSON API.
     let (status, content_type, text) = match slate_response(engine, method, path) {
         Some((status, content_type, svg)) => (status, content_type, svg),
-        None => match ui::asset(method, path) {
-            Some((status, content_type, asset_body)) => (status, content_type, asset_body.to_string()),
-            None => {
-                let (status, out) = route_with_body(engine, method, path, &body);
-                let text = serde_json::to_string(&out).unwrap_or_else(|_| "{}".into());
-                (status, ui::JSON, text)
-            }
+        None => match csv_response(engine, method, path) {
+            Some((status, content_type, csv)) => (status, content_type, csv),
+            None => match ui::asset(method, path) {
+                Some((status, content_type, asset_body)) => (status, content_type, asset_body.to_string()),
+                None => {
+                    let (status, out) = route_with_body(engine, method, path, &body);
+                    let text = serde_json::to_string(&out).unwrap_or_else(|_| "{}".into());
+                    (status, ui::JSON, text)
+                }
+            },
         },
     };
     let reason = match status {

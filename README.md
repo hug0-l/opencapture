@@ -54,6 +54,45 @@ Dependencies: `serde_json` only (std HTTP server in `src/http.rs`). The OpenAPI 
 | `GET /api/dib/catalog`, `POST /api/pipeline/plan`, `POST /api/hardware/{record}`, `POST /api/push/{plan,run}` | DIB catalog, pipeline stage graph, avio hardware bridge, CapturePush planning and threaded HTTP PUT uploads |
 | `POST /api/stores/{name}/usage` | Record operator-reported `used_pct` for a Live Store; returns `{name, used_pct, state, thresholds}` using active settings thresholds (defaults 90/98); `GET /api/stores` exposes `used_pct`/`disk_state`/`state` |
 | `GET /api/schedule-info`, `POST /api/schedule/plan`, `POST /api/schedule/tick` | Trigger/schedule limits and planning helper (`plan_window` + optional `recurring_segment_count`, `caldav_queue_allows`, `valid_caldav_duration`); `tick` runs `CaptureEngine::tick_time(now_secs?)` and returns `{started: [job ids], now_secs, ingest?: [worker snapshots]}` |
+| `PUT /api/channels/{id}/options` | Per-channel console options: `gang`, `timecode_source` (`Source`, `Computer Clock`, `None`, `Analog LTC`, `RS422`), `labels`, `variables`, `primary_output`, `secondary_output`, `audio_muted`, `audio_pair` (1–8), `disable_cue`; partial and atomic |
+| `GET /api/channels/{id}/preview` | Channel preview payload from live engine state: state word, timecode, 8-pair audio level payload, video/audio details, outputs, labels/variables, source-file selections, ingest worker snapshot and generated preview frame URL (`?now=` optional for deterministic tests) |
+| `POST /api/channels/gang` | Gang actions `gang_all`, `ungang_all`, `record_ganged`, `stop_ganged`, `record_all`, `stop_all`; record/stop actions accept Record dialog options and are gated by `preferences.immediate_ganged_start` / `immediate_ganged_stop` (409 when gated); `POST /api/channels/{id}/fail` marks a channel and its active jobs Failed |
+| `POST /api/channels/{id}/record` (extended) | Record dialog options additionally accept `primary_output`, `secondary_output`, `disable_cue` and persist them on jobs; Timed Recording is rejected for Recurring Segment channels; ≤60 s past start is immediate, >60 s past schedules +24 h, Stop Mark-OUT is exclusive, and `duration_secs` overrides Stop |
+| `GET /api/notifications/status`, `POST /api/resources/report` | Notification Settings evaluation against host metrics (OS APIs for disk/CPU/memory) + operator/host-agent reported GPU/NIC/other percentages; returns `{enabled, thresholds, metrics, warnings, detected}`; warnings are non-blocking. `POST /api/settings` additionally accepts `preferences`, `notifications` (disk 90/98, CPU 80/90 max 112, GPU util 90/100, GPU memory 90/95, memory 90/95, NIC 90/95) and `network` (RTMP 1935, preview ports 1024–65534) |
+| `GET/POST /api/tape/tapes`, `PUT/DELETE /api/tape/tapes/{id}`, `GET/POST /api/tape/clips`, `PUT/DELETE /api/tape/clips/{id}` | Tape Capture tape/clip store: Clip Name, Mark In/Out, Duration/Duration Lock (Mark-In edit shifts Mark Out when locked; Duration edit updates Mark Out; Mark-OUT excluded), metadata/log maps, trash/restore; deleting a tape deletes its clips |
+| `POST /api/tape/order`, `GET /api/tape/edl`, `GET /api/tape/edl.csv`, `POST /api/tape/edl/import` | Clip stitch order + Timecode Override (default `01:00:00;00`); EDL CSV export `[workflowname].csv` with columns `Tape Name, Clip Name, Mark In, Mark Out`; import from `{csv}` or raw CSV creates missing tapes and quotes/commas safely |
+| `POST /api/tape/capture/whole`, `POST /api/tape/capture/clips` | Whole Tape Capture and Capture Clips run a real Tape workflow through the workflow/channel/job model, mark clips captured, and log capture metadata/output locations/configuration names |
+| `GET /api/groups/{id}`, `POST /api/groups/{id}/users`, `PUT/DELETE /api/groups/{id}/users/{name}`, `GET /api/groups/export`, `POST /api/groups/import` | Group Portal detail (connection/authentication/redundancy chiclets, systems derived from channels, extra servers, inactive specifications, peer address, open-source licensing note), user role CRUD, and groups.json export/import (`merge`/`replace`, validated atomically) |
+
+### Console UI depth
+
+The embedded console (`GET /`) now exposes the Capture operator surfaces with real backend wiring:
+
+- **Channel Previews**: dynamic thumbnail frames from `/api/channels/{id}/slate.svg` with timecode and
+  state overlay, per-card Gang toggle, Timecode Source selector, queued/failed job counters, Channel
+  Options menu (Labels / Variables / Recordings with recording table), Record Options, and a right-hand
+  Channel Display with preview banner, generated live preview frame, 8-pair visual audio meters with
+  active-pair selector and audio mute toggle, source-file selections, video/audio details and labels.
+- **Gang actions**: toolbar Gang menu (Gang All, Ungang All, Record Ganged, Stop Ganged, Record Ganged
+  Custom). Record/Stop actions honor Preferences gates and confirmation prompts.
+- **Record dialog**: ganged channel checkboxes, Primary/Secondary Output Location, Base Name, Timed
+  Recording Start/Stop/Duration, Record Duration, Ignore Discontinuity and Disable Cue.
+- **Preferences / Notification Settings**: confirmation prompts before start/stop, immediate ganged
+  start/stop gates, enable switch, File Drive and disk/CPU/GPU utilization/GPU memory/memory/NIC high
+  and critical thresholds persisted in `/api/settings`; resource warnings appear as non-blocking
+  banners. GPU threshold rows appear only when a GPU reading is detected/reported.
+- **Tape Capture**: Clip panel (Clip Name, Mark In/Out, Duration, Duration Lock, Metadata, Log), Tapes
+  panel (new/rename/trash/delete), Clips On Tape list, Clip Log toolbar (Set Clip Order, Capture Clips,
+  Whole Tape Capture, Import/Export EDL), Clip Stitch Order + Timecode Override dialog, EDL import
+  dialog, and a Preview Player with Cue timecode, Source Lock/Tape/Remote/RS422/Alarm indicators, 8-pair
+  audio meters, VTR transport controls and keyboard shortcuts (`i o p j [ k ] Space l`, `?`).
+- **Source Manager / System Settings**: typed configuration sections, Advanced Mode toggle hiding
+  developer fields, network settings (RTMP port, preview port range), Preferences and Notification
+  Settings forms, inline validation.
+- **Group Portal**: group table plus Group Details panel with connection/authentication/redundancy
+  status chiclets, Systems table, Extra Servers, Inactive Specifications, peer address update, user
+  add/role-save/remove management, groups.json export/import, and an open-source licensing note (no
+  license-key UI).
 
 ### Real media workers
 

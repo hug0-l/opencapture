@@ -187,7 +187,7 @@ pub fn document() -> Value {
             },
             "/api/channels/{id}/{action}": {
                 "post": {
-                    "summary": "Operate a channel (record, stop, complete, reset, queue)",
+                    "summary": "Operate a channel (record, stop, complete, reset, queue, fail)",
                     "parameters": [
                         id_param("id", "Channel id"),
                         {
@@ -197,7 +197,7 @@ pub fn document() -> Value {
                             "description": "Channel control verb",
                             "schema": {
                                 "type": "string",
-                                "enum": ["record", "stop", "complete", "reset", "queue"]
+                                "enum": ["record", "stop", "complete", "reset", "queue", "fail"]
                             }
                         }
                     ],
@@ -206,11 +206,14 @@ pub fn document() -> Value {
                         "description": "Optional body for record/queue",
                         "properties": {
                             "base_name": { "type": "string", "description": "Job base name persisted on the created job (prohibited path characters rejected)" },
-                            "timed": { "type": "boolean", "description": "Timed recording toggle; requires start_timecode" },
+                            "timed": { "type": "boolean", "description": "Timed recording toggle; requires start_timecode; not active for RecurringSegment channels" },
                             "start_timecode": { "type": "string", "description": "HH:MM:SS:FF start timecode (timed recording)" },
                             "stop_timecode": { "type": "string", "description": "HH:MM:SS:FF exclusive Mark-OUT timecode (timed recording)" },
                             "duration_secs": { "type": "integer", "minimum": 1, "description": "Record Duration in seconds; overrides stop_timecode" },
-                            "ignore_discontinuity": { "type": "boolean" }
+                            "ignore_discontinuity": { "type": "boolean" },
+                            "primary_output": { "type": "string", "description": "Primary Output Location override persisted on the job" },
+                            "secondary_output": { "type": "string", "description": "Secondary Output Location override persisted on the job" },
+                            "disable_cue": { "type": "boolean", "description": "Per-channel Cue bypass persisted on the job" }
                         }
                     })),
                     "responses": {
@@ -676,6 +679,14 @@ pub fn document() -> Value {
                 }
             },
             "/api/groups/{id}": {
+                "get": {
+                    "summary": "Group Portal group detail: connection/auth/redundancy/licensing chiclets, systems, extra servers, inactive specifications, peer address",
+                    "parameters": [string_path_param("id", "Group id (or group name)")],
+                    "responses": {
+                        "200": json_response("Group detail ({group, details})"),
+                        "404": json_response("Group not found")
+                    }
+                },
                 "put": {
                     "summary": "Update a group by id (or by name); provided fields are replaced",
                     "parameters": [string_path_param("id", "Group id (or group name)")],
@@ -710,6 +721,39 @@ pub fn document() -> Value {
                             "warn_pct": { "type": "integer", "minimum": 1, "maximum": 100 },
                             "critical_pct": { "type": "integer", "minimum": 1, "maximum": 100 },
                             "job_expiry_hours": { "type": "integer", "minimum": 0 },
+                            "preferences": {
+                                "type": "object",
+                                "description": "Confirmation prompts and immediate ganged start/stop gates",
+                                "properties": {
+                                    "confirm_before_start": { "type": "boolean" },
+                                    "confirm_before_stop": { "type": "boolean" },
+                                    "immediate_ganged_start": { "type": "boolean", "default": true },
+                                    "immediate_ganged_stop": { "type": "boolean", "default": true }
+                                }
+                            },
+                            "notifications": {
+                                "type": "object",
+                                "description": "Notification Settings resource warning thresholds (disk 90/98, CPU 80/90 max 112, GPU utilization 90/100, GPU memory 90/95, memory 90/95, NIC 90/95)",
+                                "properties": {
+                                    "enabled": { "type": "boolean" },
+                                    "file_drive": { "type": "string" },
+                                    "disk": { "type": "object" },
+                                    "cpu": { "type": "object" },
+                                    "gpu_util": { "type": "object" },
+                                    "gpu_memory": { "type": "object" },
+                                    "memory": { "type": "object" },
+                                    "nic": { "type": "object" }
+                                }
+                            },
+                            "network": {
+                                "type": "object",
+                                "description": "Typed network settings (RTMP listener port, preview port range)",
+                                "properties": {
+                                    "rtmp_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                                    "preview_port_min": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                                    "preview_port_max": { "type": "integer", "minimum": 1, "maximum": 65535 }
+                                }
+                            },
                             "thresholds": {
                                 "type": "object",
                                 "properties": {
@@ -990,6 +1034,345 @@ pub fn document() -> Value {
                     "responses": { "200": json_response("Upload report"), "400": json_response("Invalid request") }
                 }
             },
+            "/api/channels/{id}/options": {
+                "put": {
+                    "summary": "Update per-channel options (gang, timecode_source, labels, variables, output defaults, audio pair/mute, disable_cue); partial and atomic",
+                    "parameters": [id_param("id", "Channel id")],
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "properties": {
+                            "gang": { "type": "boolean" },
+                            "timecode_source": { "type": "string", "enum": ["Source", "Computer Clock", "None", "Analog LTC", "RS422"] },
+                            "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+                            "variables": { "type": "object", "additionalProperties": { "type": "string" } },
+                            "primary_output": { "type": "string" },
+                            "secondary_output": { "type": "string" },
+                            "audio_muted": { "type": "boolean" },
+                            "audio_pair": { "type": "integer", "minimum": 1, "maximum": 8 },
+                            "disable_cue": { "type": "boolean" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Options saved ({ok, id, options, channel})"),
+                        "400": json_response("Invalid option field"),
+                        "404": json_response("Channel not found")
+                    }
+                }
+            },
+            "/api/channels/{id}/preview": {
+                "get": {
+                    "summary": "Channel preview payload: state word, timecode, 8 audio pairs, video/audio details, outputs, labels/variables, live worker and generated preview frame URL",
+                    "parameters": [
+                        id_param("id", "Channel id"),
+                        { "name": "now", "in": "query", "required": false, "description": "Optional epoch seconds for deterministic timecode/levels", "schema": { "type": "number", "minimum": 0 } }
+                    ],
+                    "responses": {
+                        "200": json_response("Preview data"),
+                        "400": json_response("Bad channel id or now"),
+                        "404": json_response("Channel not found")
+                    }
+                }
+            },
+            "/api/channels/gang": {
+                "post": {
+                    "summary": "Gang actions: gang_all, ungang_all, record_ganged, stop_ganged, record_all, stop_all (record/stop actions accept Record dialog options and are gated by the immediate ganged preferences)",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["action"],
+                        "properties": {
+                            "action": { "type": "string", "enum": ["gang_all", "ungang_all", "record_ganged", "stop_ganged", "record_all", "stop_all"] },
+                            "base_name": { "type": "string" },
+                            "timed": { "type": "boolean" },
+                            "start_timecode": { "type": "string" },
+                            "stop_timecode": { "type": "string" },
+                            "duration_secs": { "type": "integer", "minimum": 1 },
+                            "ignore_discontinuity": { "type": "boolean" },
+                            "primary_output": { "type": "string" },
+                            "secondary_output": { "type": "string" },
+                            "disable_cue": { "type": "boolean" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Gang action result ({ok, action, started|stopped, skipped, count})"),
+                        "400": json_response("Invalid action or options"),
+                        "409": json_response("Gated by Preferences or no channel eligible")
+                    }
+                }
+            },
+            "/api/notifications/status": {
+                "get": {
+                    "summary": "Notification Settings status: host/reported resource metrics, detected flags and non-blocking warnings evaluated against thresholds",
+                    "responses": { "200": json_response("Resource warning status") }
+                }
+            },
+            "/api/resources/report": {
+                "post": {
+                    "summary": "Record an operator/host-agent resource report (percent values 0..=100: disk_pct, cpu_pct, gpu_util_pct, gpu_mem_pct, memory_pct, nic_pct; null clears)",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "properties": {
+                            "disk_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+                            "cpu_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+                            "gpu_util_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+                            "gpu_mem_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+                            "memory_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+                            "nic_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Report stored ({ok, status})"),
+                        "400": json_response("Invalid report")
+                    }
+                }
+            },
+            "/api/tape/tapes": {
+                "get": {
+                    "summary": "List Tape Capture tapes with clip counts",
+                    "responses": { "200": json_response("Tapes") }
+                },
+                "post": {
+                    "summary": "Create a tape ({name}); names are unique",
+                    "requestBody": json_body_schema(true, json!({ "type": "object", "required": ["name"], "properties": { "name": { "type": "string" } } })),
+                    "responses": {
+                        "201": json_response("Tape created ({ok, id, tape})"),
+                        "400": json_response("Invalid tape name"),
+                        "409": json_response("Duplicate tape name")
+                    }
+                }
+            },
+            "/api/tape/tapes/{id}": {
+                "put": {
+                    "summary": "Rename, trash or restore a tape ({name, trashed}); trashing keeps clips, deleting removes them",
+                    "parameters": [id_param("id", "Tape id")],
+                    "requestBody": json_body_schema(true, json!({ "type": "object", "properties": { "name": { "type": "string" }, "trashed": { "type": "boolean" } } })),
+                    "responses": {
+                        "200": json_response("Tape updated"),
+                        "400": json_response("Invalid field"),
+                        "404": json_response("Tape not found"),
+                        "409": json_response("Duplicate tape name")
+                    }
+                },
+                "delete": {
+                    "summary": "Delete a tape and all of its clips",
+                    "parameters": [id_param("id", "Tape id")],
+                    "responses": { "200": json_response("Tape deleted"), "404": json_response("Tape not found") }
+                }
+            },
+            "/api/tape/clips": {
+                "get": {
+                    "summary": "List clips (optional ?tape_id= filter) in stitch order with the active timecode override",
+                    "responses": { "200": json_response("Clips") }
+                },
+                "post": {
+                    "summary": "Create a clip (name, tape_id, mark_in, mark_out, duration_secs, duration_locked, metadata, log); duration overrides/computes Mark Out, Mark Out is exclusive",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["name"],
+                        "properties": {
+                            "name": { "type": "string" },
+                            "tape_id": { "type": ["integer", "null"] },
+                            "mark_in": { "type": ["string", "null"] },
+                            "mark_out": { "type": ["string", "null"] },
+                            "duration_secs": { "type": ["integer", "null"], "minimum": 1 },
+                            "duration_locked": { "type": "boolean" },
+                            "metadata": { "type": "object" },
+                            "log": { "type": "object" }
+                        }
+                    })),
+                    "responses": {
+                        "201": json_response("Clip created"),
+                        "400": json_response("Invalid clip"),
+                        "404": json_response("Tape not found")
+                    }
+                }
+            },
+            "/api/tape/clips/{id}": {
+                "put": {
+                    "summary": "Update a clip (partial): name, tape_id, mark_in, mark_out, duration_secs, duration_locked, metadata, log, trashed, thumbnail, output_location. Duration Lock shifts Mark Out when Mark In moves",
+                    "parameters": [id_param("id", "Clip id")],
+                    "requestBody": json_body_schema(true, json!({ "type": "object" })),
+                    "responses": {
+                        "200": json_response("Clip updated"),
+                        "400": json_response("Invalid clip field"),
+                        "404": json_response("Clip or tape not found")
+                    }
+                },
+                "delete": {
+                    "summary": "Delete a clip permanently",
+                    "parameters": [id_param("id", "Clip id")],
+                    "responses": { "200": json_response("Clip deleted"), "404": json_response("Clip not found") }
+                }
+            },
+            "/api/tape/order": {
+                "post": {
+                    "summary": "Set Clip Order / Clip Stitch Order ({tape_id?, clip_ids, timecode_override?}); default override 01:00:00;00",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["clip_ids"],
+                        "properties": {
+                            "tape_id": { "type": ["integer", "null"] },
+                            "clip_ids": { "type": "array", "items": { "type": "integer" } },
+                            "timecode_override": { "type": ["string", "null"] }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Order and override saved"),
+                        "400": json_response("Invalid order"),
+                        "404": json_response("Clip or tape not found")
+                    }
+                }
+            },
+            "/api/tape/edl": {
+                "get": {
+                    "summary": "Export clips as EDL CSV text in JSON ({filename, rows, csv}); columns Tape Name, Clip Name, Mark In, Mark Out; filename [workflowname].csv",
+                    "responses": { "200": json_response("EDL export") }
+                }
+            },
+            "/api/tape/edl.csv": {
+                "get": {
+                    "summary": "Download the EDL CSV dial list (?tape_id=&workflow=) with content-type text/csv",
+                    "responses": {
+                        "200": {
+                            "description": "EDL CSV",
+                            "content": { "text/csv": { "schema": { "type": "string" } } }
+                        },
+                        "400": json_response("Bad tape_id"),
+                        "404": json_response("Tape not found")
+                    }
+                }
+            },
+            "/api/tape/edl/import": {
+                "post": {
+                    "summary": "Import an EDL CSV (JSON {csv} or raw CSV body): creates missing tapes and adds clips in row order",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["csv"],
+                        "properties": { "csv": { "type": "string" } }
+                    })),
+                    "responses": {
+                        "200": json_response("EDL imported ({imported, tapes_created, clips_added})"),
+                        "400": json_response("Invalid CSV or timecode")
+                    }
+                }
+            },
+            "/api/tape/capture/whole": {
+                "post": {
+                    "summary": "Whole Tape Capture: runs a Tape workflow (default or workflow_id), marks base_name (default Whole Tape Capture) and logs a whole-tape clip",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["tape_id"],
+                        "properties": {
+                            "tape_id": { "type": "integer" },
+                            "clip_name": { "type": "string" },
+                            "workflow_id": { "type": "integer" },
+                            "output_location": { "type": "string" },
+                            "secondary_output": { "type": "string" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Whole tape capture started ({clip, workflow_id, channel_id, job_id, state})"),
+                        "400": json_response("Invalid request or no Tape workflow"),
+                        "404": json_response("Tape or workflow not found"),
+                        "409": json_response("Channel busy or tape trashed")
+                    }
+                }
+            },
+            "/api/tape/capture/clips": {
+                "post": {
+                    "summary": "Capture Clips: runs a Tape workflow for the selected clips on a tape (stitch order), marks them captured and logs capture metadata",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["tape_id"],
+                        "properties": {
+                            "tape_id": { "type": "integer" },
+                            "clip_ids": { "type": "array", "items": { "type": "integer" } },
+                            "workflow_id": { "type": "integer" },
+                            "base_name": { "type": "string" },
+                            "output_location": { "type": "string" },
+                            "secondary_output": { "type": "string" },
+                            "primary_configuration": { "type": "string" },
+                            "secondary_configuration": { "type": "string" },
+                            "disable_secondary": { "type": "boolean" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Clip capture started ({clips, clip_ids, workflow_id, channel_id, job_id, state})"),
+                        "400": json_response("Invalid request or no clips"),
+                        "404": json_response("Tape, clip or workflow not found"),
+                        "409": json_response("Channel busy or tape trashed")
+                    }
+                }
+            },
+            "/api/groups/export": {
+                "get": {
+                    "summary": "Export all Group Portal groups as a groups.json document ({version, count, groups})",
+                    "responses": { "200": json_response("Groups export") }
+                }
+            },
+            "/api/groups/import": {
+                "post": {
+                    "summary": "Import groups ({groups, mode: merge|replace}); validates every group atomically",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["groups"],
+                        "properties": {
+                            "groups": { "type": "array", "items": { "type": "object" } },
+                            "mode": { "type": "string", "enum": ["merge", "replace"], "default": "merge" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Groups imported ({imported, added, updated, groups})"),
+                        "400": json_response("Invalid group or mode")
+                    }
+                }
+            },
+            "/api/groups/{id}/users": {
+                "post": {
+                    "summary": "Add a user to a group ({name, role}); roles Administrator, Operator, Scheduler, Monitor",
+                    "parameters": [string_path_param("id", "Group id (or group name)")],
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["name"],
+                        "properties": { "name": { "type": "string" }, "role": { "type": "string" } }
+                    })),
+                    "responses": {
+                        "201": json_response("User added ({ok, user, group})"),
+                        "400": json_response("Invalid user or role"),
+                        "404": json_response("Group not found"),
+                        "409": json_response("Duplicate user")
+                    }
+                }
+            },
+            "/api/groups/{id}/users/{name}": {
+                "put": {
+                    "summary": "Update a group user's name and/or role",
+                    "parameters": [
+                        string_path_param("id", "Group id (or group name)"),
+                        string_path_param("name", "Current user name")
+                    ],
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "properties": { "name": { "type": "string" }, "role": { "type": "string" } }
+                    })),
+                    "responses": {
+                        "200": json_response("User updated"),
+                        "400": json_response("Invalid update"),
+                        "404": json_response("Group or user not found"),
+                        "409": json_response("Duplicate user name")
+                    }
+                },
+                "delete": {
+                    "summary": "Remove a user from a group",
+                    "parameters": [
+                        string_path_param("id", "Group id (or group name)"),
+                        string_path_param("name", "User name")
+                    ],
+                    "responses": {
+                        "200": json_response("User removed"),
+                        "404": json_response("Group or user not found")
+                    }
+                }
+            },
             "/api/openapi.json": {
                 "get": {
                     "summary": "This OpenAPI 3.1 document",
@@ -1011,6 +1394,9 @@ mod tests {
         ("/api/channels", &["get", "post"]),
         ("/api/channels/{id}", &["get", "put"]),
         ("/api/channels/{id}/{action}", &["post"]),
+        ("/api/channels/{id}/options", &["put"]),
+        ("/api/channels/{id}/preview", &["get"]),
+        ("/api/channels/gang", &["post"]),
         ("/api/channels/{id}/dai", &["post"]),
         ("/api/channels/{id}/caldav/event", &["post"]),
         ("/api/channels/{id}/slate.svg", &["get"]),
@@ -1038,8 +1424,14 @@ mod tests {
         ("/api/stores/{name}", &["delete"]),
         ("/api/stores/{name}/usage", &["post"]),
         ("/api/groups", &["get", "post", "delete"]),
-        ("/api/groups/{id}", &["put", "delete"]),
+        ("/api/groups/{id}", &["get", "put", "delete"]),
+        ("/api/groups/{id}/users", &["post"]),
+        ("/api/groups/{id}/users/{name}", &["put", "delete"]),
+        ("/api/groups/export", &["get"]),
+        ("/api/groups/import", &["post"]),
         ("/api/settings", &["get", "post"]),
+        ("/api/notifications/status", &["get"]),
+        ("/api/resources/report", &["post"]),
         ("/api/schedule-info", &["get"]),
         ("/api/schedule/plan", &["post"]),
         ("/api/schedule/tick", &["post"]),
@@ -1049,6 +1441,16 @@ mod tests {
         ("/api/dib/catalog", &["get"]),
         ("/api/ingest/capture", &["post"]),
         ("/api/tape/stitch", &["post"]),
+        ("/api/tape/tapes", &["get", "post"]),
+        ("/api/tape/tapes/{id}", &["put", "delete"]),
+        ("/api/tape/clips", &["get", "post"]),
+        ("/api/tape/clips/{id}", &["put", "delete"]),
+        ("/api/tape/order", &["post"]),
+        ("/api/tape/edl", &["get"]),
+        ("/api/tape/edl.csv", &["get"]),
+        ("/api/tape/edl/import", &["post"]),
+        ("/api/tape/capture/whole", &["post"]),
+        ("/api/tape/capture/clips", &["post"]),
         ("/api/assemble/render", &["post"]),
         ("/api/pipeline/plan", &["post"]),
         ("/api/mimir/record", &["post"]),
@@ -1065,7 +1467,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 51);
+        assert_eq!(EXPECTED.len(), 70);
     }
 
     #[test]

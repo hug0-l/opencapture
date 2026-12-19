@@ -2,6 +2,7 @@
 #![recursion_limit = "512"]
 pub mod assemble;
 pub mod capture_mode;
+pub mod console;
 pub mod dai;
 pub mod dib;
 pub mod graph;

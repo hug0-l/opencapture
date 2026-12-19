@@ -53,13 +53,28 @@
     jobs: [],
     tapeWorkflows: [],
     tapeJobs: [],
+    tapes: [],
+    clips: [],
+    selectedTapeId: null,
+    tapeClipEditingId: null,
+    tapeOrderIds: [],
+    tapeTimecodeOverride: null,
+    tapeCapture: { mode: 'clips', clipIds: [] },
+    tapePreview: { frames: 3600 * 30, playing: false, fast: false },
     tapeEditingId: null,
     groups: [],
     groupEditingId: null,
+    selectedGroupId: null,
+    groupDetail: null,
     sourceDefs: [],
     stores: [],
     storeThresholds: null,
     settings: null,
+    resourceStatus: null,
+    preview: null,
+    advancedMode: false,
+    confirm: { onConfirm: null },
+    channelOptionsDialog: { channelId: null, mode: 'labels' },
     sourceTypes: [],
     srtDefaults: {},
     snmp: null,
@@ -127,7 +142,32 @@
     recordDuration: $('record-duration'),
     recordRecordDuration: $('record-record-duration'),
     recordIgnoreDisc: $('record-ignore-disc'),
+    recordPrimaryOutput: $('record-primary-output'),
+    recordSecondaryOutput: $('record-secondary-output'),
+    recordDisableCue: $('record-disable-cue'),
+    recordOutputLocations: $('record-output-locations'),
     groupFilterClear: $('group-filter-clear'),
+
+    // Channel options / confirmation dialogs
+    channelOptionsDialog: $('channel-options-dialog'),
+    channelOptionsForm: $('channel-options-form'),
+    channelOptionsTitle: $('channel-options-title'),
+    channelOptionsSub: $('channel-options-sub'),
+    channelOptionsBody: $('channel-options-body'),
+    channelOptionsMsg: $('channel-options-msg'),
+    channelOptionsSave: $('channel-options-save'),
+    channelOptionsClose: $('channel-options-close'),
+    channelOptionsX: $('channel-options-x'),
+    gangMenu: $('gang-menu'),
+    btnPreferences: $('btn-preferences'),
+    resourceAlert: $('resource-alert'),
+    confirmDialog: $('confirm-dialog'),
+    confirmForm: $('confirm-form'),
+    confirmTitle: $('confirm-dialog-title'),
+    confirmText: $('confirm-dialog-text'),
+    confirmOkBtn: $('confirm-ok-btn'),
+    confirmCancelBtn: $('confirm-cancel-btn'),
+    confirmX: $('confirm-x'),
 
     // Tape Capture
     tapeCount: $('tape-count'),
@@ -146,6 +186,78 @@
     tapeWorkflowsCount: $('tape-workflows-count'),
     tapeJobsBody: $('tape-jobs-body'),
     tapeJobsCount: $('tape-jobs-count'),
+    // Tape Capture clip log / VTR preview
+    tapeNewForm: $('tape-new-form'),
+    tapeNewName: $('tape-new-name'),
+    tapesBody: $('tapes-body'),
+    tapesCount: $('tapes-count'),
+    clipLogTape: $('clip-log-tape'),
+    clipForm: $('clip-form'),
+    clipPanelMode: $('clip-panel-mode'),
+    clipName: $('clip-name'),
+    clipMarkIn: $('clip-mark-in'),
+    clipMarkOut: $('clip-mark-out'),
+    clipDuration: $('clip-duration'),
+    clipDurationLock: $('clip-duration-lock'),
+    clipMetadata: $('clip-metadata'),
+    clipLog: $('clip-log-text'),
+    clipSaveBtn: $('clip-save-btn'),
+    clipResetBtn: $('clip-reset-btn'),
+    clipFormNote: $('clip-form-note'),
+    clipsBody: $('clips-body'),
+    clipsCount: $('clips-count'),
+    clipsTapeTitle: $('clips-tape-title'),
+    btnClipOrder: $('btn-clip-order'),
+    btnCaptureClips: $('btn-capture-clips'),
+    btnWholeTape: $('btn-whole-tape'),
+    btnEdlExport: $('btn-edl-export'),
+    btnEdlImport: $('btn-edl-import'),
+    tapeCaptureDialog: $('tape-capture-dialog'),
+    tapeCaptureForm: $('tape-capture-form'),
+    tapeCaptureTitle: $('tape-capture-title'),
+    tapeCaptureSub: $('tape-capture-sub'),
+    tapeCaptureNote: $('tape-capture-note'),
+    tapeCaptureMsg: $('tape-capture-msg'),
+    tapeCaptureX: $('tape-capture-x'),
+    tapeCaptureCancel: $('tape-capture-cancel'),
+    tapeCaptureSubmit: $('tape-capture-submit'),
+    tapeBaseName: $('tape-base-name'),
+    tapeClipName: $('tape-clip-name'),
+    tapeClipNameField: $('tape-clip-name-field'),
+    tapeCaptureWorkflow: $('tape-capture-workflow'),
+    tapeOutputLocation: $('tape-output-location'),
+    tapePrimaryConfig: $('tape-primary-config'),
+    tapeSecondaryConfig: $('tape-secondary-config'),
+    tapeDisableSecondary: $('tape-disable-secondary'),
+    orderDialog: $('order-dialog'),
+    orderForm: $('order-form'),
+    orderX: $('order-x'),
+    orderCancel: $('order-cancel'),
+    orderSave: $('order-save'),
+    orderMsg: $('order-msg'),
+    orderClipList: $('order-clip-list'),
+    orderTcOverride: $('order-tc-override'),
+    edlDialog: $('edl-dialog'),
+    edlImportForm: $('edl-import-form'),
+    edlX: $('edl-x'),
+    edlCancel: $('edl-cancel'),
+    edlImportSubmit: $('edl-import-submit'),
+    edlMsg: $('edl-msg'),
+    edlImportText: $('edl-import-text'),
+    tapePreviewImg: $('tape-preview-img'),
+    tapePreviewDisplay: $('tape-preview-display'),
+    tapePreviewSource: $('tape-preview-source'),
+    tapeCue: $('tape-cue'),
+    tapeTimecode: $('tape-timecode'),
+    tapePreviewState: $('tape-preview-state'),
+    tapeAudioMeters: $('tape-audio-meters'),
+    tapeMediaDetails: $('tape-media-details'),
+    vtrShortcuts: $('vtr-shortcuts'),
+    indSourceLock: $('ind-source-lock'),
+    indTapeIn: $('ind-tape-in'),
+    indRemote: $('ind-remote'),
+    indRs422: $('ind-rs422'),
+    indAlarm: $('ind-alarm'),
 
     // Group Portal
     groupsCount: $('groups-count'),
@@ -160,6 +272,19 @@
     groupSubmit: $('group-submit'),
     groupCancelEdit: $('group-cancel-edit'),
     groupsBody: $('groups-body'),
+    groupsExportBtn: $('groups-export-btn'),
+    groupsImportBtn: $('groups-import-btn'),
+    msgGroupsIo: $('msg-groups-io'),
+    groupDetail: $('group-detail'),
+    groupDetailCount: $('group-detail-count'),
+    groupImportDialog: $('group-import-dialog'),
+    groupImportForm: $('group-import-form'),
+    groupImportX: $('group-import-x'),
+    groupImportCancel: $('group-import-cancel'),
+    groupImportSubmit: $('group-import-submit'),
+    groupImportText: $('group-import-text'),
+    groupImportReplace: $('group-import-replace'),
+    groupImportMsg: $('group-import-msg'),
 
     // Live Stream / settings
     liveStreamState: $('live-stream-state'),
@@ -172,6 +297,36 @@
     settingsWarn: $('settings-warn'),
     settingsCritical: $('settings-critical'),
     settingsExpiry: $('settings-expiry'),
+    settingsRtmpPort: $('settings-rtmp-port'),
+    settingsPreviewMin: $('settings-preview-min'),
+    settingsPreviewMax: $('settings-preview-max'),
+    settingsAdvancedMode: $('settings-advanced-mode'),
+    advancedModeToggle: $('advanced-mode-toggle'),
+    portsReference: $('ports-reference'),
+    preferencesForm: $('preferences-form'),
+    prefConfirmStart: $('pref-confirm-start'),
+    prefConfirmStop: $('pref-confirm-stop'),
+    prefImmediateStart: $('pref-immediate-start'),
+    prefImmediateStop: $('pref-immediate-stop'),
+    notificationsForm: $('notifications-form'),
+    notifEnabled: $('notif-enabled'),
+    notifDrive: $('notif-drive'),
+    notifDiskHigh: $('notif-disk-high'),
+    notifDiskCrit: $('notif-disk-crit'),
+    notifCpuHigh: $('notif-cpu-high'),
+    notifCpuCrit: $('notif-cpu-crit'),
+    notifGpuGroup: $('notif-gpu-group'),
+    notifGpuUtilHigh: $('notif-gpu-util-high'),
+    notifGpuUtilCrit: $('notif-gpu-util-crit'),
+    notifGpuMemHigh: $('notif-gpu-mem-high'),
+    notifGpuMemCrit: $('notif-gpu-mem-crit'),
+    notifMemHigh: $('notif-mem-high'),
+    notifMemCrit: $('notif-mem-crit'),
+    notifNicHigh: $('notif-nic-high'),
+    notifNicCrit: $('notif-nic-crit'),
+    notifStatus: $('notif-status'),
+    notifWarnings: $('notif-warnings'),
+    notifDetected: $('notif-detected'),
 
     // Source definitions / Source Manager
     sourceWorkspaceTitle: $('source-workspace-title'),
@@ -434,9 +589,97 @@
       .sort(comparators[sort] || comparators.name);
   }
 
+  const TIMECODE_SOURCE_OPTIONS = ['Source', 'Computer Clock', 'None', 'Analog LTC', 'RS422'];
+  const ROLE_OPTIONS = ['Administrator', 'Operator', 'Scheduler', 'Monitor'];
+
+  function pref() {
+    const p = state.settings && state.settings.preferences ? state.settings.preferences : {};
+    return {
+      confirm_before_start: p.confirm_before_start === true,
+      confirm_before_stop: p.confirm_before_stop === true,
+      immediate_ganged_start: p.immediate_ganged_start !== false,
+      immediate_ganged_stop: p.immediate_ganged_stop !== false,
+    };
+  }
+
+  function fmtPercent(value) {
+    if (value === null || value === undefined || Number.isNaN(Number(value))) return 'not available';
+    return (Math.round(Number(value) * 10) / 10) + '%';
+  }
+
+  /** Visual audio meters (up to 8 stereo pairs) built from preview payload levels. */
+  function renderAudioMeters(container, levels, activePair, muted) {
+    if (!container) return;
+    const list = Array.isArray(levels) && levels.length ? levels : [];
+    const rows = [];
+    for (let pair = 1; pair <= 8; pair += 1) {
+      const lv = list.find((l) => Number(l.pair) === pair) || { left: 0, right: 0, peak: 0 };
+      const active = activePair === pair;
+      const fill = (val) => h('div', { class: 'meter-track' },
+        h('div', { class: 'meter-fill' + (muted ? ' muted' : ''), style: 'width:' + Math.max(0, Math.min(100, Number(val) || 0)) + '%' }));
+      rows.push(h('div', { class: 'meter-pair' + (active ? ' active' : ''), dataset: { pair: String(pair) } },
+        h('span', { class: 'meter-label', text: active ? '▶ P' + pair : 'P' + pair }),
+        fill(lv.left),
+        fill(lv.right)));
+    }
+    container.replaceChildren(...rows);
+  }
+
+  function slateUrl(c) {
+    return '/api/channels/' + encodeURIComponent(c.id) + '/slate.svg?v=' + encodeURIComponent(c.state) + '-' + encodeURIComponent(c.source);
+  }
+
+  function channelIsGangEligible(c) {
+    if (typeof c.gang_eligible === 'boolean') return c.gang_eligible;
+    return c.trigger !== 'DAI' && c.trigger !== 'CalDav';
+  }
+
   function renderChannelCard(c) {
     const selected = c.id === state.selectedChannelId;
     const actions = [['record', 'Record'], ['stop', 'Stop'], ['complete', 'Complete'], ['reset', 'Reset']];
+    const eligible = channelIsGangEligible(c);
+    const tcSource = TIMECODE_SOURCE_OPTIONS.includes(c.timecode_source) ? c.timecode_source : 'Source';
+    const is2110 = /2110/i.test(String(c.source || ''));
+    const queued = Number(c.queued_jobs || 0);
+    const failed = Number(c.failed_jobs || 0);
+    const thumb = h('div', { class: 'channel-thumb' },
+      h('img', {
+        src: slateUrl(c),
+        width: '640',
+        height: '360',
+        alt: 'Preview thumbnail for ' + c.name + ' — state ' + c.state + ', source ' + c.source,
+        loading: 'lazy',
+        decoding: 'async',
+      }),
+      h('span', { class: 'thumb-tc', title: 'Timecode · ' + tcSource, text: c.timecode || '--:--:--:--' }),
+      h('span', { class: 'thumb-state', text: stateWord(c) }));
+
+    const tcSelect = h('select', {
+      class: 'tc-source',
+      dataset: { tcSource: String(c.id) },
+      'aria-label': 'Timecode Source for ' + c.name,
+      title: 'Timecode Source: ' + tcSource,
+    }, TIMECODE_SOURCE_OPTIONS.map((src) => h('option', { value: src, selected: src === tcSource }, src)));
+
+    const gangToggle = eligible
+      ? h('label', { class: 'gang-toggle', title: 'Gang Recording (yellow = on)' },
+        h('input', { type: 'checkbox', dataset: { gang: String(c.id) }, checked: Boolean(c.gang) }),
+        h('span', { text: 'Gang Recording' }))
+      : h('span', { class: 'muted gang-unavailable', title: 'Gang Recording is available for Manual, Recurring Segment and Web Service channels', text: 'Gang unavailable' });
+
+    const st2110 = is2110
+      ? h('span', { class: 'st2110-badges', title: 'ST 2110 primary/secondary status' },
+        h('span', null, h('span', { class: 'st-dot ' + (c.state === 'Failed' ? 'failure' : 'live') }), 'ST 2110 Primary'),
+        h('span', null, h('span', { class: 'st-dot ' + (c.state === 'Failed' ? 'failure' : 'live') }), 'Secondary'))
+      : null;
+
+    const optionMenu = h('details', { class: 'menu card-menu' },
+      h('summary', { class: 'btn sm ghost', role: 'button', 'aria-haspopup': 'true' }, 'Channel Options'),
+      h('div', { class: 'menu-pop', role: 'menu', 'aria-label': 'Channel Options for ' + c.name },
+        h('button', { class: 'menu-item', type: 'button', role: 'menuitem', dataset: { openOption: 'labels', id: String(c.id) } }, 'Labels'),
+        h('button', { class: 'menu-item', type: 'button', role: 'menuitem', dataset: { openOption: 'variables', id: String(c.id) } }, 'Variables'),
+        h('button', { class: 'menu-item', type: 'button', role: 'menuitem', dataset: { openOption: 'recordings', id: String(c.id) } }, 'Recordings')));
+
     return h('article', {
       class: 'channel-card' + (selected ? ' selected' : ''),
       dataset: { id: String(c.id) },
@@ -450,19 +693,41 @@
           title: 'Show ' + c.name + ' in Channel Display and Information',
         }, c.name),
         badge(c.state)),
+      thumb,
       h('div', { class: 'channel-card-meta' },
         h('span', { class: 'mono', text: '#' + c.id }),
         h('span', { class: 'tag', text: c.trigger }),
         h('span', { class: 'card-source', text: c.source }),
         c.trigger === 'RecurringSegment' ? h('span', { class: 'card-seg mono', text: c.segment_minutes + ' min' }) : null),
+      h('div', { class: 'card-state-line' },
+        h('span', { class: 'strong', text: 'Current State: ' }), badge(c.state),
+        stateWord(c) !== c.state ? h('span', { class: 'state-word', text: stateWord(c) }) : null,
+        st2110),
       h('div', { class: 'pipeline-chips', role: 'group', 'aria-label': 'Pipeline stages' }, channelChips(c, selected)),
+      h('div', { class: 'card-controls' },
+        gangToggle,
+        h('label', { class: 'inline-field' }, 'Timecode Source', tcSelect)),
+      h('div', { class: 'card-job-counts' },
+        h('button', {
+          class: 'job-count queued', type: 'button', dataset: { openRecordings: String(c.id) },
+          disabled: queued === 0, title: 'Queued jobs for ' + c.name + ' — open Recordings',
+        }, queued + ' queued'),
+        h('button', {
+          class: 'job-count failed', type: 'button', dataset: { openRecordings: String(c.id) },
+          disabled: failed === 0, title: 'Failed jobs for ' + c.name + ' — open Recordings',
+        }, failed + ' failed')),
       h('div', { class: 'card-actions row-actions' },
         actions.map(([action, label]) => h('button', {
           class: 'btn sm action-' + action,
           type: 'button',
           dataset: { action, id: String(c.id) },
           title: label + ' channel #' + c.id,
-        }, label))));
+        }, label)),
+        h('button', {
+          class: 'btn sm ghost', type: 'button', dataset: { action: 'record-options', id: String(c.id) },
+          title: 'Record Options for channel #' + c.id,
+        }, 'Record Options'),
+        optionMenu));
   }
 
   function renderSelection() {
@@ -534,7 +799,8 @@
       els.channelDisplay.appendChild(h('p', { class: 'muted', text: 'No channel selected. Create a channel under Workflows & Jobs to see it here.' }));
       return;
     }
-    const word = stateWord(c);
+    const p = state.preview && state.preview.channel_id === c.id ? state.preview : null;
+    const word = p ? p.state_word : stateWord(c);
     els.displayStateChip.textContent = c.state;
     const primary = outputFor(c, 0);
     const secondary = outputFor(c, 1);
@@ -552,8 +818,62 @@
         loading: 'eager',
         decoding: 'async',
       }),
-      h('span', { class: 'pd-state', text: 'Preview Slate · ' + word }),
-      h('span', { class: 'pd-note', text: '/api/channels/' + c.id + '/slate.svg' }));
+      h('span', { class: 'pd-state', text: 'Preview · ' + word + (p && p.preview && p.preview.live ? ' · Live worker' : '') }),
+      h('span', { class: 'pd-note', text: p ? ('Timecode ' + p.timecode + ' · ' + p.timecode_source) : '/api/channels/' + c.id + '/slate.svg' }));
+
+    const banner = h('div', { class: 'preview-banner', role: 'group', 'aria-label': 'Preview Banner' },
+      h('strong', { text: c.name }),
+      badge(c.state),
+      h('span', { class: 'state-word', text: word }),
+      h('span', { class: 'muted', text: 'OpenCapture domain · Source ' + c.source }),
+      h('span', { class: 'muted', text: 'Timecode ' + (p ? p.timecode : '—') + ' (' + (p ? p.timecode_source : (c.timecode_source || 'Source')) + ')' }));
+
+    const outputBlocks = p && p.outputs
+      ? h('div', { class: 'output-blocks' },
+        h('div', { class: 'output-block' },
+          h('span', { class: 'ob-label', text: 'Primary Output' }),
+          p.outputs.primary.configured
+            ? h('span', { class: 'ob-value' }, h('span', { class: 'tag kind', text: p.outputs.primary.kind || 'Output' }), ' ', p.outputs.primary.text)
+            : h('span', { class: 'ob-value ob-empty', text: 'Not configured' })),
+        h('div', { class: 'output-block' },
+          h('span', { class: 'ob-label', text: 'Secondary Output' }),
+          p.outputs.secondary.configured
+            ? h('span', { class: 'ob-value' }, h('span', { class: 'tag kind', text: p.outputs.secondary.kind || 'Output' }), ' ', p.outputs.secondary.text)
+            : h('span', { class: 'ob-value ob-empty', text: 'Not configured' })))
+      : h('div', { class: 'output-blocks' }, outputBlock('Primary Output', primary), outputBlock('Secondary Output', secondary));
+
+    const audio = p && p.audio ? p.audio : { pairs: 8, active_pair: 1, muted: false, levels: [], sample_rate: 48000, channels: 16, codec: 'mp2' };
+    const activePair = Number(audio.active_pair) || 1;
+    const muted = Boolean(audio.muted);
+    const meters = h('div', { class: 'audio-meters' });
+    renderAudioMeters(meters, audio.levels, activePair, muted);
+    const pairSelect = h('select', { 'aria-label': 'Active audio pair', title: 'One pair is audible at a time', on: { change: (ev) => patchChannelOptions(c.id, { audio_pair: Number(ev.target.value) }, 'Audio pair ' + ev.target.value + ' selected.') } },
+      Array.from({ length: 8 }, (_, i) => h('option', { value: String(i + 1), selected: i + 1 === activePair }, 'Pair ' + (i + 1))));
+    const muteBtn = h('button', {
+      class: 'btn sm', type: 'button', 'aria-pressed': muted ? 'true' : 'false',
+      title: 'Toggle audio output for this channel',
+      on: { click: () => patchChannelOptions(c.id, { audio_muted: !muted }, muted ? 'Audio unmuted.' : 'Audio muted.') },
+    }, muted ? 'Unmute Audio' : 'Mute Audio');
+    const audioPanel = h('div', { class: 'audio-panel', role: 'group', 'aria-label': 'Audio Meters and Controls' },
+      h('div', { class: 'audio-panel-head' },
+        h('strong', { text: 'Audio Meters and Controls (up to 8 pairs, one pair audible at a time)' }),
+        h('span', { class: 'row-actions' }, pairSelect, muteBtn)),
+      meters);
+
+    const v = p && p.video ? p.video : null;
+    const a = p && p.audio ? p.audio : null;
+    const videoAudioDetails = h('dl', { class: 'kv detail-list' },
+      h('dt', { text: 'Video Details' }), h('dd', { text: v ? (v.resolution + ' · ' + v.frame_rate + ' fps · ' + v.bit_depth + '-bit · ' + v.codec + ' · captions ' + v.captions) : '—' }),
+      h('dt', { text: 'Audio Details' }), h('dd', { text: a ? (a.channels + ' channels · ' + a.sample_rate + ' Hz · ' + a.codec + ' · ' + a.pairs + ' pairs') : '—' }),
+      h('dt', { text: 'Timecode' }), h('dd', { class: 'mono', text: p ? p.timecode : '—' }),
+      h('dt', { text: 'Source File Selections' }), h('dd', null,
+        p && Array.isArray(p.source_files) && p.source_files.length
+          ? h('div', { class: 'tag-list' }, p.source_files.map((sf) => h('span', { class: 'tag', title: sf.value, text: sf.name + ' = ' + sf.value })))
+          : h('span', { class: 'muted', text: 'None' })),
+      h('dt', { text: 'Labels' }), h('dd', null,
+        p && p.labels && Object.keys(p.labels).length
+          ? h('div', { class: 'tag-list' }, Object.entries(p.labels).map(([k, val]) => h('span', { class: 'tag', title: k + ' = ' + val, text: k + ': ' + val })))
+          : h('span', { class: 'muted', text: 'None' })));
 
     const details = h('dl', { class: 'kv detail-list' },
       h('dt', { text: 'Workflow Name' }), h('dd', { text: c.name }),
@@ -561,13 +881,41 @@
       h('dt', { text: 'Source' }), h('dd', { text: c.source }),
       h('dt', { text: 'Trigger Type' }), h('dd', { text: c.trigger }),
       h('dt', { text: 'Current State' }), h('dd', null, badge(c.state), word !== c.state ? h('span', { class: 'state-word', text: ' ' + word }) : null),
-      h('dt', { text: 'Segment Duration' }), h('dd', { text: c.trigger === 'RecurringSegment' ? c.segment_minutes + ' min' : '—' }));
+      h('dt', { text: 'Segment Duration' }), h('dd', { text: c.trigger === 'RecurringSegment' ? c.segment_minutes + ' min' : '—' }),
+      h('dt', { text: 'Queued / Failed Jobs' }), h('dd', { text: (Number(c.queued_jobs || 0)) + ' queued · ' + (Number(c.failed_jobs || 0)) + ' failed' }));
 
-    append(els.channelDisplay, [
-      display,
-      h('div', { class: 'output-blocks' }, outputBlock('Primary Output', primary), outputBlock('Secondary Output', secondary)),
-      details,
-    ]);
+    append(els.channelDisplay, [banner, display, outputBlocks, audioPanel, details, videoAudioDetails]);
+  }
+
+  /** GET /api/channels/{id}/preview for the selected channel. */
+  async function loadPreview() {
+    const c = findChannel(state.selectedChannelId);
+    if (!c) {
+      state.preview = null;
+      return;
+    }
+    try {
+      const data = await api('GET', '/api/channels/' + encodeURIComponent(c.id) + '/preview');
+      if (state.selectedChannelId === c.id) state.preview = data;
+    } catch (_) {
+      if (state.selectedChannelId === c.id) state.preview = null;
+    }
+  }
+
+  /** PUT /api/channels/{id}/options with a partial patch, then refresh channel + preview. */
+  async function patchChannelOptions(id, patch, okText) {
+    try {
+      const res = await api('PUT', '/api/channels/' + encodeURIComponent(id) + '/options', patch);
+      if (res && res.channel) {
+        const idx = state.channels.findIndex((c) => c.id === id);
+        if (idx >= 0) state.channels[idx] = res.channel;
+      }
+      if (okText) setAlert('msg-channels', okText, 'ok');
+    } catch (err) {
+      setAlert('msg-channels', 'Channel #' + id + ' options failed — ' + err.message, 'error');
+    }
+    await loadPreview();
+    renderChannels();
   }
 
   function renderStatusPanel() {
@@ -591,7 +939,9 @@
     const channels = state.channels;
     if (!channels.some((c) => c.id === state.selectedChannelId)) {
       state.selectedChannelId = channels.length ? channels[0].id : null;
+      state.preview = null;
     }
+    if (state.preview && state.preview.channel_id !== state.selectedChannelId) state.preview = null;
 
     els.channelsCount.textContent = plural(channels.length, 'channel');
     els.selectionSummary.textContent = plural(channels.length, 'channel');
@@ -631,7 +981,12 @@
     try {
       const data = await api('GET', '/api/channels');
       state.channels = data && Array.isArray(data.channels) ? data.channels : [];
+      if (!state.channels.some((c) => c.id === state.selectedChannelId)) {
+        state.selectedChannelId = state.channels.length ? state.channels[0].id : null;
+        state.preview = null;
+      }
       hideAlert('load-channels');
+      await loadPreview();
       renderChannels();
     } catch (err) {
       setAlert('load-channels', 'Could not load channels — ' + err.message, 'error');
@@ -652,8 +1007,269 @@
 
   function selectChannel(id) {
     if (!findChannel(id)) return;
+    if (state.selectedChannelId !== id) state.preview = null;
     state.selectedChannelId = id;
     renderChannels();
+    loadPreview().then(() => renderChannelDisplay());
+  }
+
+  /* ------------------ Confirm dialog / resource warnings ------------- */
+
+  function showConfirm(title, text, okLabel, onConfirm) {
+    state.confirm.onConfirm = onConfirm;
+    els.confirmTitle.textContent = title;
+    els.confirmText.textContent = text;
+    els.confirmOkBtn.textContent = okLabel || 'Confirm';
+    if (!els.confirmDialog.open) els.confirmDialog.showModal();
+    els.confirmOkBtn.focus();
+  }
+
+  function closeConfirm() {
+    state.confirm.onConfirm = null;
+    if (els.confirmDialog.open) els.confirmDialog.close();
+  }
+
+  function maybeConfirm(needConfirm, title, text, okLabel, onConfirm) {
+    if (!needConfirm) { onConfirm(); return; }
+    showConfirm(title, text, okLabel, onConfirm);
+  }
+
+  function applySettingsToControls() {
+    const p = pref();
+    const gateStart = !p.immediate_ganged_start;
+    const gateStop = !p.immediate_ganged_stop;
+    if (els.recordAllBtn) {
+      els.recordAllBtn.disabled = gateStart;
+      els.recordAllBtn.title = gateStart
+        ? 'Disabled: Enable Immediate Ganged Start is off in Preferences'
+        : 'Open the Record dialog for channels that are ready';
+    }
+    if (els.stopAllBtn) {
+      els.stopAllBtn.disabled = gateStop;
+      els.stopAllBtn.title = gateStop
+        ? 'Disabled: Enable Immediate Ganged Stop is off in Preferences'
+        : 'Stop every channel that is currently recording';
+    }
+    for (const btn of document.querySelectorAll('#gang-menu [data-gang-action]')) {
+      const action = btn.dataset.gangAction;
+      if (action === 'record_ganged') {
+        btn.disabled = gateStart;
+        btn.title = gateStart ? 'Disabled: Enable Immediate Ganged Start is off in Preferences' : 'Record every ganged channel';
+      } else if (action === 'stop_ganged') {
+        btn.disabled = gateStop;
+        btn.title = gateStop ? 'Disabled: Enable Immediate Ganged Stop is off in Preferences' : 'Stop every ganged channel';
+      }
+    }
+  }
+
+  function renderResourceAlert(status) {
+    if (!els.resourceAlert) return;
+    const warnings = status && Array.isArray(status.warnings) ? status.warnings : [];
+    if (!warnings.length) {
+      els.resourceAlert.hidden = true;
+      els.resourceAlert.replaceChildren();
+      return;
+    }
+    const signature = warnings.map((w) => w.resource + ':' + w.level).join('|');
+    if (state.resourceAlertDismissed === signature) {
+      els.resourceAlert.hidden = true;
+      return;
+    }
+    els.resourceAlert.hidden = false;
+    els.resourceAlert.replaceChildren();
+    append(els.resourceAlert, [
+      h('strong', { text: 'Resource warning: ' }),
+      warnings.map((w) => w.message).join(' ') + ' Recording is not blocked.',
+      h('button', {
+        class: 'dismiss', type: 'button', 'aria-label': 'Dismiss resource warning', title: 'Dismiss', 'aria-pressed': 'true',
+        on: { click: () => { state.resourceAlertDismissed = signature; els.resourceAlert.hidden = true; } },
+      }, '×'),
+    ]);
+  }
+
+  function renderResourceStatus() {
+    const s = state.resourceStatus;
+    if (!els.notifStatus) return;
+    const m = s && s.metrics ? s.metrics : {};
+    fillKv(els.notifStatus, {
+      'Disk used': fmtPercent(m.disk_pct),
+      'CPU': fmtPercent(m.cpu_pct),
+      'GPU utilization': fmtPercent(m.gpu_util_pct),
+      'GPU memory': fmtPercent(m.gpu_mem_pct),
+      'Memory': fmtPercent(m.memory_pct),
+      'NIC': fmtPercent(m.nic_pct),
+    }, 'No resource metrics');
+    const warnings = s && Array.isArray(s.warnings) ? s.warnings : [];
+    if (els.notifWarnings) {
+      els.notifWarnings.replaceChildren(...(warnings.length
+        ? warnings.map((w) => h('li', null, h('strong', { text: '[' + w.level + '] ' }), w.message))
+        : [h('li', { class: 'muted', text: s && s.enabled === false ? 'System resource notifications are disabled.' : 'No active resource warnings.' })]));
+    }
+    const detected = s && s.detected ? s.detected : {};
+    if (els.notifGpuGroup) els.notifGpuGroup.hidden = !detected.gpu;
+    if (els.notifDetected) els.notifDetected.textContent = detected.gpu ? 'GPU detected' : 'host metrics';
+  }
+
+  async function loadResourceStatus() {
+    try {
+      const data = await api('GET', '/api/notifications/status');
+      state.resourceStatus = data;
+      renderResourceAlert(data);
+      renderResourceStatus();
+    } catch (_) { /* resource status is informational */ }
+  }
+
+  /* ------------------------- Gang actions --------------------------- */
+
+  async function postGang(action, extra) {
+    try {
+      const res = await api('POST', '/api/channels/gang', Object.assign({ action }, extra || {}));
+      if (action === 'gang_all') {
+        setAlert('msg-channels', 'Gang All: ' + ((res.ganged || []).length) + ' channel(s) ganged' +
+          ((res.skipped || []).length ? ' · ' + (res.skipped || []).length + ' skipped (trigger not gang-eligible).' : '.'), 'ok');
+      } else if (action === 'ungang_all') {
+        setAlert('msg-channels', 'Ungang All: ' + ((res.unganged || []).length) + ' channel(s) unganged.', 'ok');
+      } else if (action.startsWith('record')) {
+        const started = (res.started || []).map((s) => '#' + s.channel_id + ' → ' + s.state + (s.job_id ? ' (job #' + s.job_id + ')' : ''));
+        const skipped = (res.skipped || []).map((s) => '#' + s.channel_id + ': ' + s.reason);
+        setAlert('msg-channels', (action === 'record_all' ? 'Record All' : 'Record Ganged') + ': ' + started.join(', ') +
+          (skipped.length ? ' · Skipped: ' + skipped.join('; ') : ''), 'ok');
+      } else if (action.startsWith('stop')) {
+        const stopped = (res.stopped || []).map((s) => '#' + s.channel_id + ' → ' + s.state);
+        const skipped = (res.skipped || []).map((s) => '#' + s.channel_id + ': ' + s.reason);
+        setAlert('msg-channels', (action === 'stop_all' ? 'Stop All' : 'Stop Ganged') + ': ' + stopped.join(', ') +
+          (skipped.length ? ' · Skipped: ' + skipped.join('; ') : ''), 'ok');
+      }
+    } catch (err) {
+      setAlert('msg-channels', 'Gang action ' + action + ' failed — ' + err.message, 'error');
+    }
+    await loadChannels();
+    await loadChannelGroups();
+    await loadSettings();
+    applySettingsToControls();
+    renderChannels();
+    await loadJobs();
+  }
+
+  function handleGangAction(action) {
+    if (els.gangMenu) els.gangMenu.open = false;
+    const p = pref();
+    if (action === 'gang_all' || action === 'ungang_all') {
+      postGang(action);
+      return;
+    }
+    if (action === 'record_ganged_custom') {
+      const readyAll = state.channels.filter((c) => ELIGIBLE_RECORD.includes(c.state));
+      if (!readyAll.length) {
+        setAlert('msg-channels', 'Record Ganged Custom: no channels are ready to record.', 'error');
+        return;
+      }
+      openRecordDialog(state.channels.map((c) => c.id), 'gang');
+      return;
+    }
+    if (action === 'record_ganged') {
+      if (!p.immediate_ganged_start) {
+        setAlert('msg-channels', 'Record Ganged is disabled: Enable Immediate Ganged Start is off in Preferences.', 'error');
+        return;
+      }
+      maybeConfirm(p.confirm_before_start, 'Start ganged recording?', 'Start recording on every ganged channel that is ready?', 'Record Ganged', () => postGang('record_ganged'));
+      return;
+    }
+    if (action === 'stop_ganged') {
+      if (!p.immediate_ganged_stop) {
+        setAlert('msg-channels', 'Stop Ganged is disabled: Enable Immediate Ganged Stop is off in Preferences.', 'error');
+        return;
+      }
+      maybeConfirm(p.confirm_before_stop, 'Stop ganged recording?', 'Stop every ganged channel that is currently recording?', 'Stop Ganged', () => postGang('stop_ganged'));
+    }
+  }
+
+  /* -------------------- Channel Options dialog ---------------------- */
+
+  function optionFieldRow(key, value) {
+    return h('div', { class: 'field-row' },
+      h('input', { type: 'text', value: key || '', placeholder: 'Name', dataset: { optKey: '1' }, 'aria-label': 'Option name', autocomplete: 'off' }),
+      h('input', { type: 'text', value: value || '', placeholder: 'Value', dataset: { optValue: '1' }, 'aria-label': 'Option value', autocomplete: 'off' }),
+      h('button', { class: 'btn sm ghost', type: 'button', dataset: { removeField: '1' }, title: 'Remove field', 'aria-label': 'Remove field' }, '×'));
+  }
+
+  function renderRecordingsTable(jobs) {
+    const rows = jobs.map((job) => h('tr', null,
+      h('td', null, badge(job.state)),
+      h('td', { class: 'strong', text: job.state }),
+      h('td', { class: 'mono', text: job.base_name || '—' }),
+      h('td', { class: 'mono', text: job.duration_secs !== null && job.duration_secs !== undefined ? job.duration_secs + ' s' : '—' }),
+      h('td', { class: 'mono', text: job.primary_output || '—' }),
+      h('td', { class: 'mono', text: job.secondary_output || '—' }),
+      h('td', { class: 'job-timing', text: (jobTimingText(job) || 'Immediate') + (job.disable_cue ? ' · cue disabled' : '') })));
+    return h('div', { class: 'table-wrap flush' },
+      h('table', { class: 'compact recordings-table' },
+        h('thead', null, h('tr', null, ['Capture State', 'Job State', 'Name', 'Duration', 'Primary Output', 'Secondary Output', 'Customization']
+          .map((label) => h('th', { scope: 'col', text: label })))),
+        h('tbody', null, rows.length ? rows : emptyRow(7, 'No recordings for this channel yet.'))));
+  }
+
+  function openChannelOptions(id, mode) {
+    const c = findChannel(id);
+    if (!c) return;
+    state.channelOptionsDialog = { channelId: id, mode };
+    els.channelOptionsTitle.textContent = 'Channel Options — ' + c.name;
+    els.channelOptionsSub.textContent = mode === 'recordings'
+      ? 'Recordings for channel #' + id
+      : 'Channel #' + id + ' · ' + (mode === 'labels' ? 'Configure Labels' : 'Customize Parameters (Variables)');
+    hideAlert('channel-options-msg');
+    els.channelOptionsBody.replaceChildren();
+    els.channelOptionsSave.hidden = mode === 'recordings';
+    if (mode === 'recordings') {
+      els.channelOptionsBody.appendChild(renderRecordingsTable(state.jobs.filter((j) => j.channel_id === id)));
+    } else {
+      const map = mode === 'labels' ? (c.labels || {}) : (c.variables || {});
+      const entries = Object.entries(map);
+      if (!entries.length) entries.push(['', '']);
+      const wrap = h('div', { class: 'option-fields' },
+        entries.map(([k, val]) => optionFieldRow(k, val)),
+        h('button', { class: 'btn sm', type: 'button', dataset: { addField: '1' } }, 'Add field'));
+      els.channelOptionsBody.appendChild(wrap);
+      els.channelOptionsBody.appendChild(h('p', {
+        class: 'hint',
+        text: mode === 'labels'
+          ? 'Label edits made while waiting apply at queue time; edits while recording/pending apply to the next job.'
+          : 'Variable values are stored with the channel options (for example source_file selections).',
+      }));
+    }
+    if (!els.channelOptionsDialog.open) els.channelOptionsDialog.showModal();
+  }
+
+  function closeChannelOptions() {
+    if (els.channelOptionsDialog.open) els.channelOptionsDialog.close();
+  }
+
+  async function submitChannelOptions() {
+    const d = state.channelOptionsDialog;
+    if (!d.channelId || d.mode === 'recordings') {
+      closeChannelOptions();
+      return;
+    }
+    const map = {};
+    for (const row of els.channelOptionsBody.querySelectorAll('.field-row')) {
+      const key = row.querySelector('[data-opt-key]');
+      const val = row.querySelector('[data-opt-value]');
+      if (!key || !val) continue;
+      const name = key.value.trim();
+      if (!name) continue;
+      map[name] = val.value;
+    }
+    const patch = d.mode === 'labels' ? { labels: map } : { variables: map };
+    try {
+      await api('PUT', '/api/channels/' + encodeURIComponent(d.channelId) + '/options', patch);
+      closeChannelOptions();
+      setAlert('msg-channels', 'Channel #' + d.channelId + ' ' + d.mode + ' saved.', 'ok');
+      await loadChannels();
+      await loadPreview();
+      renderChannels();
+    } catch (err) {
+      setAlert('channel-options-msg', 'Save ' + d.mode + ' failed — ' + err.message, 'error');
+    }
   }
 
   async function runChannelAction(id, action, btn) {
@@ -713,11 +1329,20 @@
     const allRecurring = channels.every((c) => c.trigger === 'RecurringSegment');
     els.recordTimedNote.hidden = !anyRecurring;
     els.recordDialogSub.textContent = mode === 'gang'
-      ? 'Choose channels to start. Only channels in Waiting or Queued can start recording; the same base name and timing options are sent to every selected channel.'
-      : 'Start recording on this channel.';
+      ? 'Choose channels with the ganged checkboxes. Only channels in Waiting or Queued can start recording; the same base name, output locations and timing options are sent to every selected channel.'
+      : 'Start recording on this channel. Ganged channel checkboxes list the selected channel(s).';
+
+    // Populate output location suggestions from Live Stores and workflow output templates.
+    const locs = new Set();
+    for (const s of state.stores || []) if (s.location) locs.add(s.location);
+    for (const w of state.workflows || []) for (const o of (w.outputs || [])) if (o.kind === 'File' && o.template) locs.add(o.template);
+    if (els.recordOutputLocations) els.recordOutputLocations.replaceChildren(...Array.from(locs).map((value) => h('option', { value })));
 
     // Reset the real Record options for this dialog session.
     els.recordBaseName.value = '';
+    if (els.recordPrimaryOutput) els.recordPrimaryOutput.value = '';
+    if (els.recordSecondaryOutput) els.recordSecondaryOutput.value = '';
+    if (els.recordDisableCue) els.recordDisableCue.checked = false;
     els.recordTimed.checked = false;
     els.recordTimed.disabled = allRecurring;
     els.recordStart.value = '';
@@ -752,15 +1377,23 @@
     if (els.recordDialog.open) els.recordDialog.close();
   }
 
+  const TIMECODE_RE = /^\d{2}:\d{2}:\d{2}:\d{2}$/;
+
   /** Build the Record request body from the dialog fields; returns { error } on invalid input. */
   function recordPayloadFromDialog() {
     const opts = {};
     const base = els.recordBaseName.value.trim();
     if (base) opts.base_name = base;
+    const primary = els.recordPrimaryOutput ? els.recordPrimaryOutput.value.trim() : '';
+    const secondary = els.recordSecondaryOutput ? els.recordSecondaryOutput.value.trim() : '';
+    if (primary) opts.primary_output = primary;
+    if (secondary) opts.secondary_output = secondary;
+    if (els.recordDisableCue && els.recordDisableCue.checked) opts.disable_cue = true;
     const timed = els.recordTimed.checked && !els.recordTimed.disabled;
     if (!timed) return { opts };
     const start = els.recordStart.value.trim();
     if (!start) return { error: 'Start (Timecode) is required for Timed Recording (HH:MM:SS:FF).' };
+    if (!TIMECODE_RE.test(start)) return { error: 'Start (Timecode) must use HH:MM:SS:FF.' };
     opts.timed = true;
     opts.start_timecode = start;
     if (els.recordRecordDuration.checked) {
@@ -772,13 +1405,16 @@
       opts.duration_secs = duration;
     } else {
       const stop = els.recordStop.value.trim();
-      if (stop) opts.stop_timecode = stop;
+      if (stop) {
+        if (!TIMECODE_RE.test(stop)) return { error: 'Stop (Timecode) must use HH:MM:SS:FF.' };
+        opts.stop_timecode = stop;
+      }
     }
     if (els.recordIgnoreDisc.checked) opts.ignore_discontinuity = true;
     return { opts };
   }
 
-  async function submitRecordDialog() {
+  function submitRecordDialog() {
     if (state.recordDialog.busy) return;
     const selected = Array.from(els.recordChannels.querySelectorAll('input[type="checkbox"]'))
       .filter((input) => input.checked)
@@ -794,6 +1430,14 @@
     }
     const payload = built.opts;
     hideAlert('record-dialog-msg');
+    const p = pref();
+    maybeConfirm(p.confirm_before_start, 'Confirm start recording',
+      'Start recording on ' + plural(selected.length, 'channel') + '? Cancel creates no job.', 'Confirm',
+      () => performRecordSubmit(selected, payload));
+  }
+
+  async function performRecordSubmit(selected, payload) {
+    if (state.recordDialog.busy) return;
     state.recordDialog.busy = true;
     els.recordConfirmBtn.disabled = true;
     els.recordConfirmBtn.textContent = 'Recording…';
@@ -823,11 +1467,18 @@
     }
     await loadChannels();
     await loadChannelGroups();
+    await loadSettings();
+    applySettingsToControls();
     renderChannels();
     await loadJobs();
   }
 
   function recordAll() {
+    const p = pref();
+    if (!p.immediate_ganged_start) {
+      setAlert('msg-channels', 'Record All is disabled: Enable Immediate Ganged Start is off in Preferences.', 'error');
+      return;
+    }
     const ready = state.channels.filter((c) => ELIGIBLE_RECORD.includes(c.state));
     if (ready.length === 0) {
       setAlert('msg-channels', 'Record All: no channels are ready to record (Waiting or Queued).', 'error');
@@ -836,53 +1487,66 @@
     openRecordDialog(state.channels.map((c) => c.id), 'gang');
   }
 
-  async function stopAll() {
-    if (state.busyAll) return;
+  function stopAll() {
+    const p = pref();
+    if (!p.immediate_ganged_stop) {
+      setAlert('msg-channels', 'Stop All is disabled: Enable Immediate Ganged Stop is off in Preferences.', 'error');
+      return;
+    }
     const recording = state.channels.filter((c) => c.state === 'Recording');
     if (recording.length === 0) {
       setAlert('msg-channels', 'Stop All: no channels are currently recording.', 'error');
       return;
     }
-    state.busyAll = true;
-    els.stopAllBtn.disabled = true;
-    const stopped = [];
-    const failed = [];
-    for (const c of recording) {
-      try {
-        const res = await api('POST', '/api/channels/' + encodeURIComponent(c.id) + '/stop', {});
-        stopped.push('#' + c.id + ' → ' + (res && res.state ? res.state : 'ok'));
-      } catch (err) {
-        failed.push('#' + c.id + ': ' + err.message);
-      }
-    }
-    state.busyAll = false;
-    els.stopAllBtn.disabled = false;
-    if (stopped.length && failed.length === 0) {
-      setAlert('msg-channels', 'Stop: ' + stopped.join(', '), 'ok');
-    } else if (stopped.length) {
-      setAlert('msg-channels', 'Stop: ' + stopped.join(', ') + ' · Failed: ' + failed.join('; '), 'error');
-    } else {
-      setAlert('msg-channels', 'Stop All failed: ' + failed.join('; '), 'error');
-    }
-    await loadChannels();
-    await loadJobs();
+    maybeConfirm(p.confirm_before_stop, 'Confirm stop recording',
+      'Stop all ' + plural(recording.length, 'recording channel') + '? Cancel keeps recording.', 'Stop All',
+      () => postGang('stop_all'));
   }
 
   function bindChannels() {
     els.channelCards.addEventListener('click', (ev) => {
+      const optBtn = closestFromEvent(ev, '[data-open-option]');
+      if (optBtn) {
+        const card = optBtn.closest('.channel-card');
+        if (card) card.querySelectorAll('details[open]').forEach((d) => { d.open = false; });
+        openChannelOptions(Number(optBtn.dataset.id), optBtn.dataset.openOption);
+        return;
+      }
+      const recBtn = closestFromEvent(ev, '[data-open-recordings]');
+      if (recBtn) {
+        if (recBtn.disabled) return;
+        openChannelOptions(Number(recBtn.dataset.openRecordings), 'recordings');
+        return;
+      }
       const actionBtn = closestFromEvent(ev, 'button[data-action]');
       if (actionBtn) {
         if (actionBtn.disabled) return;
         const id = Number(actionBtn.dataset.id);
         const action = actionBtn.dataset.action;
-        if (action === 'record') openRecordDialog([id], 'single');
-        else runChannelAction(id, action, actionBtn);
+        if (action === 'record' || action === 'record-options') openRecordDialog([id], 'single');
+        else if (action === 'stop') {
+          const p = pref();
+          maybeConfirm(p.confirm_before_stop, 'Confirm stop recording', 'Stop recording on channel #' + id + '? Cancel keeps recording.', 'Stop',
+            () => runChannelAction(id, action, actionBtn));
+        } else runChannelAction(id, action, actionBtn);
         return;
       }
       const selectEl = closestFromEvent(ev, '[data-select]');
       const card = closestFromEvent(ev, '.channel-card');
       const id = Number(selectEl ? selectEl.dataset.select : card ? card.dataset.id : NaN);
       if (id && id !== state.selectedChannelId) selectChannel(id);
+    });
+
+    els.channelCards.addEventListener('change', (ev) => {
+      const target = ev.target;
+      if (!(target instanceof Element)) return;
+      if (target.matches('[data-gang]')) {
+        const id = Number(target.dataset.gang);
+        patchChannelOptions(id, { gang: target.checked }, 'Channel #' + id + ' Gang Recording ' + (target.checked ? 'on' : 'off') + '.');
+      } else if (target.matches('[data-tc-source]')) {
+        const id = Number(target.dataset.tcSource);
+        patchChannelOptions(id, { timecode_source: target.value }, 'Channel #' + id + ' Timecode Source: ' + target.value + '.');
+      }
     });
 
     for (const container of [els.selectionChannels, els.channelStatusBody]) {
@@ -908,6 +1572,21 @@
 
     els.recordAllBtn.addEventListener('click', recordAll);
     els.stopAllBtn.addEventListener('click', stopAll);
+    if (els.gangMenu) {
+      els.gangMenu.addEventListener('click', (ev) => {
+        const btn = closestFromEvent(ev, '[data-gang-action]');
+        if (!btn || btn.disabled) return;
+        handleGangAction(btn.dataset.gangAction);
+      });
+    }
+    if (els.btnPreferences) {
+      els.btnPreferences.addEventListener('click', () => {
+        selectSourceView('settings');
+        if (els.preferencesForm && typeof els.preferencesForm.scrollIntoView === 'function') {
+          els.preferencesForm.scrollIntoView({ block: 'center' });
+        }
+      });
+    }
     els.channelSort.addEventListener('change', renderChannels);
     els.channelFilter.addEventListener('input', renderChannels);
     els.channelFilter.title = 'Filter by workflow name; * is a wildcard';
@@ -926,6 +1605,43 @@
     });
     els.recordDialog.addEventListener('click', (ev) => {
       if (ev.target === els.recordDialog) closeRecordDialog();
+    });
+
+    // Channel Options dialog (Labels / Variables / Recordings).
+    els.channelOptionsForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      submitChannelOptions();
+    });
+    els.channelOptionsClose.addEventListener('click', closeChannelOptions);
+    els.channelOptionsX.addEventListener('click', closeChannelOptions);
+    els.channelOptionsDialog.addEventListener('click', (ev) => {
+      if (ev.target === els.channelOptionsDialog) closeChannelOptions();
+    });
+    els.channelOptionsBody.addEventListener('click', (ev) => {
+      if (closestFromEvent(ev, '[data-add-field]')) {
+        const wrap = els.channelOptionsBody.querySelector('.option-fields');
+        const addBtn = wrap ? wrap.querySelector('[data-add-field]') : null;
+        if (wrap) wrap.insertBefore(optionFieldRow('', ''), addBtn);
+      } else {
+        const rm = closestFromEvent(ev, '[data-remove-field]');
+        if (rm) {
+          const row = rm.closest('.field-row');
+          if (row) row.remove();
+        }
+      }
+    });
+
+    // Confirmation dialog.
+    els.confirmForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const cb = state.confirm.onConfirm;
+      closeConfirm();
+      if (cb) cb();
+    });
+    els.confirmCancelBtn.addEventListener('click', closeConfirm);
+    els.confirmX.addEventListener('click', closeConfirm);
+    els.confirmDialog.addEventListener('click', (ev) => {
+      if (ev.target === els.confirmDialog) closeConfirm();
     });
 
     bindChannelForm();
@@ -1289,6 +2005,28 @@
     flow_control_packets: [1, null],
   };
 
+  // Advanced Mode hides developer/tuning fields (Configure Source + System Settings reference).
+  const ADVANCED_CONFIG_KEYS = new Set([
+    'force_8bit_video', 'ts_over_rtp', 'max_time_shift_secs', 'enable_ssm',
+    'flow_control_packets', 'buffer_bytes', 'registry_api_version', 'node_port',
+    'connection_port', 'discovery_port', 'max_audio_streams',
+  ]);
+  const CONFIG_PLACEHOLDERS = {
+    multicast_ip: '239.0.0.1',
+    stream_name: 'myStream',
+    stream: 'NDI stream name',
+  };
+
+  function applyAdvancedMode() {
+    const on = Boolean(state.advancedMode);
+    if (els.advancedModeToggle) els.advancedModeToggle.checked = on;
+    if (els.settingsAdvancedMode) els.settingsAdvancedMode.checked = on;
+    for (const el of document.querySelectorAll('#configure-sources [data-advanced], #source-view-settings [data-advanced]')) {
+      el.hidden = !on;
+    }
+    if (els.portsReference) els.portsReference.hidden = !on;
+  }
+
   function setControlValue(form, key, value) {
     const input = form.querySelector('[data-cfg-key="' + key + '"]');
     if (!input) return;
@@ -1299,8 +2037,12 @@
   function configInputField(key, value) {
     const label = CONFIG_LABELS[key] || key;
     const hint = CONFIG_HINTS[key] || null;
+    const advanced = ADVANCED_CONFIG_KEYS.has(key);
+    const placeholder = CONFIG_PLACEHOLDERS[key] || null;
     if (typeof value === 'boolean') {
-      return h('label', { class: 'check cfg-check' },
+      const attrs = { class: 'check cfg-check' };
+      if (advanced) attrs.dataset = { advanced: '1' };
+      return h('label', attrs,
         h('input', { type: 'checkbox', dataset: { cfgKey: key, cfgType: 'bool' }, checked: value }),
         h('span', { text: label }),
         hint ? h('span', { class: 'hint', text: hint }) : null);
@@ -1313,13 +2055,17 @@
       autocomplete: 'off',
       spellcheck: 'false',
     };
-    if (isNumber) attrs.step = '1';
+    if (advanced) attrs.dataset.advanced = '1';
+    if (isNumber) { attrs.step = '1'; attrs.inputmode = 'numeric'; }
+    if (placeholder) attrs.placeholder = placeholder;
     const bounds = CONFIG_BOUNDS[key];
     if (bounds) {
       attrs.min = String(bounds[0]);
       if (bounds[1] !== null) attrs.max = String(bounds[1]);
     }
-    return h('label', { class: 'cfg-field' },
+    const labelAttrs = { class: 'cfg-field' };
+    if (advanced) labelAttrs.dataset = { advanced: '1' };
+    return h('label', labelAttrs,
       h('span', { class: 'cfg-label', text: label }),
       h('input', attrs),
       hint ? h('span', { class: 'hint', text: hint }) : null);
@@ -1356,9 +2102,11 @@
     els.configureSources.replaceChildren();
     if (state.sourceTypes.length === 0) {
       els.configureSources.appendChild(h('p', { class: 'muted', text: 'No source types reported by the API.' }));
+      applyAdvancedMode();
       return;
     }
     append(els.configureSources, state.sourceTypes.map((entry) => renderConfigureForm(entry)));
+    applyAdvancedMode();
   }
 
   function renderSources() {
@@ -1460,11 +2208,22 @@
       else if (type === 'number') {
         const raw = input.value.trim();
         if (raw === '' || !/^-?\d+$/.test(raw)) { bad.push(CONFIG_LABELS[key] || key); continue; }
-        config[key] = Number(raw);
+        const n = Number(raw);
+        const bounds = CONFIG_BOUNDS[key];
+        if (bounds && (n < bounds[0] || (bounds[1] !== null && n > bounds[1]))) {
+          setAlert('msg-source-defs', (CONFIG_LABELS[key] || key) + ' must be between ' + bounds[0] + ' and ' + (bounds[1] === null ? '…' : bounds[1]) + '.', 'error');
+          return;
+        }
+        config[key] = n;
       } else config[key] = input.value;
     }
     if (bad.length) {
       setAlert('msg-source-defs', 'These fields must be whole numbers: ' + bad.join(', ') + '.', 'error');
+      return;
+    }
+    if (kind === 'SRT' && typeof config.flow_control_packets === 'number' && typeof config.buffer_bytes === 'number' &&
+        config.flow_control_packets * 1472 <= config.buffer_bytes) {
+      setAlert('msg-source-defs', 'SRT flow control × 1472 must exceed the buffer size (flow control × 1472 = ' + (config.flow_control_packets * 1472) + ' ≤ ' + config.buffer_bytes + ').', 'error');
       return;
     }
     const editingId = form.dataset.editingId;
@@ -1654,6 +2413,12 @@
     if (el.value !== value) el.value = value;
   }
 
+  function setCheckboxIdle(el, checked) {
+    if (!el) return;
+    if (document.activeElement === el || el.dataset.dirty === '1') return;
+    el.checked = Boolean(checked);
+  }
+
   function syncSettingsInputs() {
     const s = state.settings;
     if (!s) return;
@@ -1663,6 +2428,29 @@
     setIdleValue(els.settingsCritical, t.critical_pct === undefined ? '' : String(t.critical_pct));
     setIdleValue(els.settingsExpiry, t.job_expiry_hours === undefined ? '' : String(t.job_expiry_hours));
     setIdleValue(els.liveStreamUrl, s.live_stream_url || '');
+    const net = s.network && typeof s.network === 'object' ? s.network : {};
+    setIdleValue(els.settingsRtmpPort, net.rtmp_port === undefined ? '' : String(net.rtmp_port));
+    setIdleValue(els.settingsPreviewMin, net.preview_port_min === undefined ? '' : String(net.preview_port_min));
+    setIdleValue(els.settingsPreviewMax, net.preview_port_max === undefined ? '' : String(net.preview_port_max));
+    const p = s.preferences && typeof s.preferences === 'object' ? s.preferences : {};
+    setCheckboxIdle(els.prefConfirmStart, p.confirm_before_start === true);
+    setCheckboxIdle(els.prefConfirmStop, p.confirm_before_stop === true);
+    setCheckboxIdle(els.prefImmediateStart, p.immediate_ganged_start !== false);
+    setCheckboxIdle(els.prefImmediateStop, p.immediate_ganged_stop !== false);
+    const n = s.notifications && typeof s.notifications === 'object' ? s.notifications : {};
+    setCheckboxIdle(els.notifEnabled, n.enabled !== false);
+    setIdleValue(els.notifDrive, n.file_drive || '');
+    const setPair = (highEl, critEl, pair) => {
+      const pairObj = pair && typeof pair === 'object' ? pair : {};
+      setIdleValue(highEl, pairObj.high === undefined ? '' : String(pairObj.high));
+      setIdleValue(critEl, pairObj.critical === undefined ? '' : String(pairObj.critical));
+    };
+    setPair(els.notifDiskHigh, els.notifDiskCrit, n.disk);
+    setPair(els.notifCpuHigh, els.notifCpuCrit, n.cpu);
+    setPair(els.notifGpuUtilHigh, els.notifGpuUtilCrit, n.gpu_util);
+    setPair(els.notifGpuMemHigh, els.notifGpuMemCrit, n.gpu_memory);
+    setPair(els.notifMemHigh, els.notifMemCrit, n.memory);
+    setPair(els.notifNicHigh, els.notifNicCrit, n.nic);
   }
 
   function renderLiveStream() {
@@ -1696,23 +2484,36 @@
       hideAlert('load-settings');
       syncSettingsInputs();
       renderLiveStream();
+      applySettingsToControls();
+      renderResourceStatus();
     } catch (err) {
       setAlert('load-stream', 'Could not load settings — ' + err.message, 'error');
       setAlert('load-settings', 'Could not load settings — ' + err.message, 'error');
     }
   }
 
+  const DIRTY_SETTINGS_ELS = () => [
+    els.settingsLiveUrl, els.settingsWarn, els.settingsCritical, els.settingsExpiry,
+    els.liveStreamUrl, els.settingsRtmpPort, els.settingsPreviewMin, els.settingsPreviewMax,
+    els.prefConfirmStart, els.prefConfirmStop, els.prefImmediateStart, els.prefImmediateStop,
+    els.notifEnabled, els.notifDrive, els.notifDiskHigh, els.notifDiskCrit, els.notifCpuHigh,
+    els.notifCpuCrit, els.notifGpuUtilHigh, els.notifGpuUtilCrit, els.notifGpuMemHigh,
+    els.notifGpuMemCrit, els.notifMemHigh, els.notifMemCrit, els.notifNicHigh, els.notifNicCrit,
+  ];
+
   async function saveSettings(payload, msgId, okText) {
     try {
       const data = await api('POST', '/api/settings', payload);
       state.settings = data || null;
-      for (const el of [els.settingsLiveUrl, els.settingsWarn, els.settingsCritical, els.settingsExpiry, els.liveStreamUrl]) {
+      for (const el of DIRTY_SETTINGS_ELS()) {
         if (el) delete el.dataset.dirty;
       }
       syncSettingsInputs();
       renderLiveStream();
+      applySettingsToControls();
       setAlert(msgId, okText, 'ok');
       await loadStores();
+      await loadResourceStatus();
       return true;
     } catch (err) {
       setAlert(msgId, 'Save settings failed — ' + err.message, 'error');
@@ -1720,9 +2521,32 @@
     }
   }
 
+  function readThresholdInputs(highEl, critEl, label, max) {
+    const highRaw = highEl ? highEl.value.trim() : '';
+    const critRaw = critEl ? critEl.value.trim() : '';
+    const high = Number(highRaw);
+    const crit = Number(critRaw);
+    if (highRaw === '' || critRaw === '' || !Number.isFinite(high) || !Number.isFinite(crit)) {
+      return { error: label + ' thresholds must be numbers.' };
+    }
+    if (high < 1 || high > max || crit < 1 || crit > max) {
+      return { error: label + ' thresholds must be between 1 and ' + max + '%.' };
+    }
+    if (high >= crit) {
+      return { error: label + ' high threshold must be lower than the critical threshold.' };
+    }
+    return { pair: { high, critical: crit } };
+  }
+
   function bindLiveStream() {
-    for (const el of [els.settingsLiveUrl, els.settingsWarn, els.settingsCritical, els.settingsExpiry, els.liveStreamUrl]) {
+    for (const el of DIRTY_SETTINGS_ELS()) {
       if (el) el.addEventListener('input', () => { el.dataset.dirty = '1'; });
+    }
+    for (const el of [els.advancedModeToggle, els.settingsAdvancedMode]) {
+      if (el) el.addEventListener('change', () => {
+        state.advancedMode = el.checked;
+        applyAdvancedMode();
+      });
     }
     els.streamForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -1766,15 +2590,97 @@
         setAlert('msg-settings', 'Job expiry must be a whole number of hours (0 disables expiry).', 'error');
         return;
       }
+      const rtmpRaw = els.settingsRtmpPort.value.trim();
+      const pminRaw = els.settingsPreviewMin.value.trim();
+      const pmaxRaw = els.settingsPreviewMax.value.trim();
+      const rtmp = Number(rtmpRaw);
+      const pmin = Number(pminRaw);
+      const pmax = Number(pmaxRaw);
+      for (const [label, val] of [['RTMP listener port', rtmp], ['Preview range start', pmin], ['Preview range end', pmax]]) {
+        if (!Number.isInteger(val) || val < 1 || val > 65535) {
+          setAlert('msg-settings', label + ' must be a whole number between 1 and 65535.', 'error');
+          return;
+        }
+      }
+      if (pmin > pmax) {
+        setAlert('msg-settings', 'Preview port range start must not exceed the range end.', 'error');
+        return;
+      }
       const submit = els.settingsForm.querySelector('button[type="submit"]');
       if (submit) submit.disabled = true;
       await saveSettings(
-        { live_stream_url: live, warn_pct: warn, critical_pct: crit, job_expiry_hours: exp },
+        {
+          live_stream_url: live, warn_pct: warn, critical_pct: crit, job_expiry_hours: exp,
+          network: { rtmp_port: rtmp, preview_port_min: pmin, preview_port_max: pmax },
+        },
         'msg-settings',
-        'Settings saved: thresholds ' + warn + '% / ' + crit + '%, job expiry ' + (exp === 0 ? 'disabled' : exp + ' h') + '.'
+        'Settings saved: thresholds ' + warn + '% / ' + crit + '%, job expiry ' + (exp === 0 ? 'disabled' : exp + ' h') + ', RTMP ' + rtmp + '.'
       );
       if (submit) submit.disabled = false;
     });
+    if (els.preferencesForm) {
+      els.preferencesForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const submit = els.preferencesForm.querySelector('button[type="submit"]');
+        if (submit) submit.disabled = true;
+        const payload = {
+          preferences: {
+            confirm_before_start: els.prefConfirmStart.checked,
+            confirm_before_stop: els.prefConfirmStop.checked,
+            immediate_ganged_start: els.prefImmediateStart.checked,
+            immediate_ganged_stop: els.prefImmediateStop.checked,
+          },
+        };
+        await saveSettings(payload, 'msg-preferences', 'Preferences saved: start prompt ' + (payload.preferences.confirm_before_start ? 'on' : 'off') +
+          ', stop prompt ' + (payload.preferences.confirm_before_stop ? 'on' : 'off') +
+          ', immediate ganged start ' + (payload.preferences.immediate_ganged_start ? 'enabled' : 'disabled') +
+          ', immediate ganged stop ' + (payload.preferences.immediate_ganged_stop ? 'enabled' : 'disabled') + '.');
+        if (submit) submit.disabled = false;
+      });
+    }
+    if (els.notificationsForm) {
+      els.notificationsForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const drive = els.notifDrive.value.trim();
+        if (!drive) {
+          setAlert('msg-notifications', 'File Drive is required.', 'error');
+          return;
+        }
+        const pairs = [
+          ['Disk', readThresholdInputs(els.notifDiskHigh, els.notifDiskCrit, 'Disk', 100)],
+          ['CPU', readThresholdInputs(els.notifCpuHigh, els.notifCpuCrit, 'CPU', 112)],
+          ['GPU utilization', readThresholdInputs(els.notifGpuUtilHigh, els.notifGpuUtilCrit, 'GPU utilization', 100)],
+          ['GPU memory', readThresholdInputs(els.notifGpuMemHigh, els.notifGpuMemCrit, 'GPU memory', 100)],
+          ['Memory', readThresholdInputs(els.notifMemHigh, els.notifMemCrit, 'Memory', 100)],
+          ['NIC', readThresholdInputs(els.notifNicHigh, els.notifNicCrit, 'NIC', 100)],
+        ];
+        const bad = pairs.find(([, res]) => res.error);
+        if (bad) {
+          setAlert('msg-notifications', bad[1].error, 'error');
+          return;
+        }
+        const notifications = {
+          enabled: els.notifEnabled.checked,
+          file_drive: drive,
+          disk: pairs[0][1].pair,
+          cpu: pairs[1][1].pair,
+          gpu_util: pairs[2][1].pair,
+          gpu_memory: pairs[3][1].pair,
+          memory: pairs[4][1].pair,
+          nic: pairs[5][1].pair,
+        };
+        const submit = els.notificationsForm.querySelector('button[type="submit"]');
+        if (submit) submit.disabled = true;
+        await saveSettings(
+          { notifications },
+          'msg-notifications',
+          'Notification settings saved: ' + (notifications.enabled ? 'enabled' : 'disabled') +
+            ', disk ' + notifications.disk.high + '/' + notifications.disk.critical +
+            '%, CPU ' + notifications.cpu.high + '/' + notifications.cpu.critical + '% on ' + drive + '.'
+        );
+        if (submit) submit.disabled = false;
+      });
+    }
   }
 
   /* --------------------------- Tape Capture ------------------------- */
@@ -1811,6 +2717,331 @@
     els.tapeName.focus();
   }
 
+  function selectedTape() {
+    return state.tapes.find((t) => t.id === state.selectedTapeId) || null;
+  }
+
+  function clipsForTape() {
+    const tid = state.selectedTapeId;
+    return state.clips.filter((c) => c.tape_id === tid).slice().sort((a, b) => (a.order - b.order) || (a.id - b.id));
+  }
+
+  function parseKeyValueLines(text) {
+    const out = {};
+    for (const raw of String(text || '').split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      let idx = line.indexOf(':');
+      if (idx === -1) idx = line.indexOf('=');
+      if (idx === -1) { out[line] = ''; continue; }
+      const key = line.slice(0, idx).trim();
+      if (!key) continue;
+      out[key] = line.slice(idx + 1).trim();
+    }
+    return out;
+  }
+
+  function formatKeyValueLines(obj) {
+    return Object.entries(obj || {}).map(([k, v]) => k + ': ' + v).join('\n');
+  }
+
+  function resetClipForm() {
+    state.tapeClipEditingId = null;
+    if (els.clipForm) els.clipForm.reset();
+    if (els.clipPanelMode) els.clipPanelMode.textContent = 'new clip';
+    if (els.clipFormNote) els.clipFormNote.textContent = 'POST /api/tape/clips';
+    if (els.clipSaveBtn) els.clipSaveBtn.textContent = 'Save Clip';
+  }
+
+  function loadClipIntoForm(clip) {
+    state.tapeClipEditingId = clip.id;
+    els.clipName.value = clip.name || '';
+    els.clipMarkIn.value = clip.mark_in || '';
+    els.clipMarkOut.value = clip.mark_out || '';
+    els.clipDuration.value = clip.duration_secs === null || clip.duration_secs === undefined ? '' : String(clip.duration_secs);
+    els.clipDurationLock.checked = Boolean(clip.duration_locked);
+    els.clipMetadata.value = formatKeyValueLines(clip.metadata);
+    els.clipLog.value = formatKeyValueLines(clip.log);
+    els.clipPanelMode.textContent = 'editing #' + clip.id;
+    els.clipFormNote.textContent = 'PUT /api/tape/clips/' + clip.id;
+    els.clipSaveBtn.textContent = 'Update Clip';
+    els.clipName.focus();
+  }
+
+  function renderTapes() {
+    const list = state.tapes;
+    els.tapesCount.textContent = plural(list.length, 'tape');
+    els.tapesBody.replaceChildren();
+    if (!list.length) {
+      els.tapesBody.appendChild(emptyRow(3, 'No tapes yet. Configure a tape above.'));
+      return;
+    }
+    for (const t of list) {
+      const selected = t.id === state.selectedTapeId;
+      els.tapesBody.appendChild(h('tr', { class: selected ? 'selected-row' : null },
+        h('td', null,
+          h('span', { class: 'strong', text: t.name }),
+          t.trashed ? h('span', { class: 'tag', title: 'Tape is in the trash', text: ' Trashed' }) : null),
+        h('td', { class: 'mono', text: String(t.clip_count === undefined ? 0 : t.clip_count) }),
+        h('td', null, h('div', { class: 'row-actions' },
+          h('button', { class: 'btn sm', type: 'button', dataset: { tapeAction: 'select', id: String(t.id) }, title: 'Select tape ' + t.name }, selected ? 'Selected' : 'Select'),
+          h('button', { class: 'btn sm', type: 'button', dataset: { tapeAction: 'rename', id: String(t.id) }, title: 'Rename tape ' + t.name }, 'Rename'),
+          h('button', { class: 'btn sm', type: 'button', dataset: { tapeAction: 'trash', id: String(t.id) }, title: (t.trashed ? 'Restore' : 'Move to trash') + ' ' + t.name }, t.trashed ? 'Restore' : 'Trash'),
+          h('button', { class: 'btn sm danger', type: 'button', dataset: { tapeAction: 'delete', id: String(t.id) }, title: 'Delete tape ' + t.name + ' and its clips' }, 'Delete')))));
+    }
+  }
+
+  function renderClips() {
+    const tape = selectedTape();
+    const list = clipsForTape();
+    els.clipsTapeTitle.textContent = tape ? 'Clips On ' + tape.name : 'Clips On Tape';
+    els.clipLogTape.textContent = tape ? 'Tape: ' + tape.name + (tape.trashed ? ' (trashed)' : '') : 'No tape selected';
+    els.clipsCount.textContent = plural(list.filter((c) => !c.trashed).length, 'clip');
+    els.clipsBody.replaceChildren();
+    if (!list.length) {
+      els.clipsBody.appendChild(emptyRow(8, tape ? 'No clips yet for this tape. Add one in the Clip panel.' : 'Create or select a tape to manage clips.'));
+      return;
+    }
+    list.forEach((c, index) => {
+      const actions = h('div', { class: 'row-actions' },
+        h('button', { class: 'btn sm', type: 'button', dataset: { clipAction: 'edit', id: String(c.id) }, title: 'Edit clip ' + c.name }, 'Edit'),
+        h('button', { class: 'btn sm', type: 'button', dataset: { clipAction: 'up', id: String(c.id) }, title: 'Move clip up' }, '↑'),
+        h('button', { class: 'btn sm', type: 'button', dataset: { clipAction: 'down', id: String(c.id) }, title: 'Move clip down' }, '↓'),
+        h('button', { class: 'btn sm', type: 'button', dataset: { clipAction: 'trash', id: String(c.id) }, title: c.trashed ? 'Restore clip' : 'Move clip to trash' }, c.trashed ? 'Restore' : 'Trash'),
+        h('button', { class: 'btn sm danger', type: 'button', dataset: { clipAction: 'delete', id: String(c.id) }, title: 'Delete clip ' + c.name }, 'Delete'));
+      const row = h('tr', { class: c.id === state.tapeClipEditingId ? 'selected-row' : null, dataset: { clipId: String(c.id) } },
+        h('td', { class: 'mono', text: String(index + 1) }),
+        h('td', null, h('span', { class: 'strong', text: c.name }), c.trashed ? h('span', { class: 'tag', text: ' Trashed' }) : null),
+        h('td', { class: 'mono', text: c.mark_in || '—' }),
+        h('td', { class: 'mono', text: c.mark_out || '—' }),
+        h('td', { class: 'mono', text: c.duration_secs === null || c.duration_secs === undefined ? '—' : c.duration_secs + ' s' }),
+        h('td', null, c.duration_locked ? h('span', { class: 'tag', text: 'Locked' }) : h('span', { class: 'muted', text: '—' })),
+        h('td', null, c.captured ? h('span', { class: 'tag', text: 'Captured' }) : h('span', { class: 'muted', text: '—' })),
+        h('td', null, actions));
+      els.clipsBody.appendChild(row);
+    });
+  }
+
+  const DAY_FRAMES = 24 * 3600 * 30;
+
+  function fmtTc(frames) {
+    const f = ((Math.floor(Number(frames) || 0) % DAY_FRAMES) + DAY_FRAMES) % DAY_FRAMES;
+    const ff = f % 30;
+    const total = Math.floor(f / 30);
+    const hh = String(Math.floor(total / 3600)).padStart(2, '0');
+    const mm = String(Math.floor((total % 3600) / 60)).padStart(2, '0');
+    const ss = String(total % 60).padStart(2, '0');
+    return hh + ':' + mm + ':' + ss + ':' + String(ff).padStart(2, '0');
+  }
+
+  function setIndicator(el, text, cls) {
+    if (!el) return;
+    el.textContent = text;
+    el.classList.remove('on', 'warn', 'bad');
+    if (cls) el.classList.add(cls);
+  }
+
+  function renderTapePreview() {
+    if (!els.tapePreviewImg) return;
+    const c = findChannel(state.selectedChannelId) || state.channels[0] || null;
+    const p = state.preview && c && state.preview.channel_id === c.id ? state.preview : null;
+    if (c) {
+      els.tapePreviewImg.hidden = false;
+      els.tapePreviewImg.src = slateUrl(c);
+      els.tapePreviewImg.alt = 'Tape preview source ' + c.source + ' — ' + stateWord(c);
+      els.tapePreviewSource.textContent = 'Source Display · ' + c.source + ' · ' + c.name;
+      const v = p && p.video ? p.video : null;
+      const a = p && p.audio ? p.audio : null;
+      els.tapeMediaDetails.replaceChildren(
+        h('dt', { text: 'Video' }), h('dd', { text: v ? (v.resolution + ' · ' + v.frame_rate + ' fps · ' + v.bit_depth + '-bit · ' + v.codec) : 'No channel capture details' }),
+        h('dt', { text: 'Audio' }), h('dd', { text: a ? (a.channels + ' channels · ' + a.sample_rate + ' Hz · ' + a.pairs + ' pairs') : '—' }),
+        h('dt', { text: 'Source Lock' }), h('dd', { text: p && p.preview && p.preview.live ? 'Locked to live ingest worker' : 'Preview only (not locked)' }),
+        h('dt', { text: 'Clip Stitch Override' }), h('dd', { class: 'mono', text: state.tapeTimecodeOverride || '01:00:00;00' }));
+      renderAudioMeters(els.tapeAudioMeters, a ? a.levels : [], a ? Number(a.active_pair) : 1, Boolean(a && a.muted));
+    } else {
+      els.tapePreviewImg.hidden = true;
+      els.tapePreviewImg.removeAttribute('src');
+      els.tapePreviewSource.textContent = 'Source Display · no channel available';
+      els.tapeMediaDetails.replaceChildren(
+        h('dt', { text: 'Video / Audio details' }), h('dd', { text: 'Create a channel to bind a tape source preview.' }));
+      renderAudioMeters(els.tapeAudioMeters, [], 1, false);
+    }
+    els.tapePreviewState.textContent = state.tapePreview.playing
+      ? (state.tapePreview.fast ? 'VTR fast forward' : 'VTR playing')
+      : 'VTR stopped';
+    els.tapeCue.textContent = 'Cue ' + (state.tapeTimecodeOverride || '01:00:00;00');
+    els.tapeTimecode.textContent = fmtTc(state.tapePreview.frames);
+    const locked = Boolean(c && p && p.preview && p.preview.live);
+    setIndicator(els.indSourceLock, locked ? 'Source Lock: locked' : 'Source Lock: unlocked', locked ? 'on' : '');
+    setIndicator(els.indTapeIn, 'TAPE IN', 'on');
+    setIndicator(els.indRemote, 'LOCAL', 'warn');
+    setIndicator(els.indRs422, 'NO RS422', 'bad');
+    setIndicator(els.indAlarm, 'Alarm: clear', 'on');
+  }
+
+  function renderOrderList() {
+    els.orderClipList.replaceChildren();
+    state.tapeOrderIds.forEach((id, idx) => {
+      const clip = state.clips.find((c) => c.id === id);
+      if (!clip) return;
+      const range = (clip.mark_in || clip.mark_out) ? (' · ' + (clip.mark_in || '—') + ' → ' + (clip.mark_out || '—')) : '';
+      els.orderClipList.appendChild(h('div', { class: 'order-row' },
+        h('span', { class: 'order-index', text: String(idx + 1) }),
+        h('span', { class: 'order-name', text: clip.name + range }),
+        h('button', { class: 'btn sm', type: 'button', dataset: { orderMove: 'up', id: String(id) }, title: 'Move clip up', 'aria-label': 'Move ' + clip.name + ' up' }, '↑'),
+        h('button', { class: 'btn sm', type: 'button', dataset: { orderMove: 'down', id: String(id) }, title: 'Move clip down', 'aria-label': 'Move ' + clip.name + ' down' }, '↓')));
+    });
+  }
+
+  function openOrderDialog() {
+    const tape = selectedTape();
+    if (!tape) {
+      setAlert('msg-tape-clips', 'Select a tape before setting the clip order.', 'error');
+      return;
+    }
+    state.tapeOrderIds = clipsForTape().filter((c) => !c.trashed).map((c) => c.id);
+    if (!state.tapeOrderIds.length) {
+      setAlert('msg-tape-clips', 'No clips on this tape to order.', 'error');
+      return;
+    }
+    hideAlert('order-msg');
+    els.orderTcOverride.value = state.tapeTimecodeOverride || '01:00:00;00';
+    renderOrderList();
+    if (!els.orderDialog.open) els.orderDialog.showModal();
+  }
+
+  function closeOrderDialog() {
+    if (els.orderDialog.open) els.orderDialog.close();
+  }
+
+  function openTapeCaptureDialog(mode) {
+    const tape = selectedTape();
+    if (!tape) {
+      setAlert('msg-tape-clips', 'Select a tape first.', 'error');
+      return;
+    }
+    if (tape.trashed) {
+      setAlert('msg-tape-clips', 'Restore the tape from trash before capturing.', 'error');
+      return;
+    }
+    if (!state.tapeWorkflows.length) {
+      setAlert('msg-tape-clips', 'No Tape workflow yet. Create a Tape workflow above first.', 'error');
+      return;
+    }
+    state.tapeCapture.mode = mode;
+    hideAlert('tape-capture-msg');
+    els.tapeCaptureWorkflow.replaceChildren(...state.tapeWorkflows.map((w) => h('option', { value: String(w.id) }, '#' + w.id + ' ' + w.name + ' · ' + w.source)));
+    els.tapeBaseName.value = '';
+    els.tapeOutputLocation.value = '';
+    els.tapePrimaryConfig.value = '';
+    els.tapeSecondaryConfig.value = '';
+    els.tapeDisableSecondary.checked = false;
+    if (mode === 'whole') {
+      state.tapeCapture.clipIds = [];
+      els.tapeCaptureTitle.textContent = 'Whole Tape Capture';
+      els.tapeCaptureSub.textContent = 'Rewinds and records the whole tape through the selected Tape workflow.';
+      els.tapeClipNameField.hidden = false;
+      els.tapeClipName.value = 'Whole Tape Capture';
+      els.tapeCaptureNote.textContent = 'Tape: ' + tape.name + ' · Tape Name and Clip Name default to Whole Tape Capture. Abort on Discontinuity is ignored for whole tape capture.';
+      els.tapeCaptureSubmit.textContent = 'Capture Whole Tape';
+    } else {
+      const ids = clipsForTape().filter((c) => !c.trashed).map((c) => c.id);
+      if (!ids.length) {
+        setAlert('msg-tape-clips', 'No clips to capture on this tape.', 'error');
+        return;
+      }
+      state.tapeCapture.clipIds = ids;
+      els.tapeCaptureTitle.textContent = 'Capture Clips';
+      els.tapeCaptureSub.textContent = 'Capture the clips on the selected tape in stitch order through a Tape workflow.';
+      els.tapeClipNameField.hidden = true;
+      els.tapeCaptureNote.textContent = 'Tape: ' + tape.name + ' · ' + plural(ids.length, 'clip') + ' in stitch order (output starts ' +
+        (state.tapeTimecodeOverride || '01:00:00;00') + '). Output Location and configuration templates override the workflow defaults.';
+      els.tapeCaptureSubmit.textContent = 'Capture Clips';
+    }
+    if (!els.tapeCaptureDialog.open) els.tapeCaptureDialog.showModal();
+  }
+
+  function closeTapeCaptureDialog() {
+    if (els.tapeCaptureDialog.open) els.tapeCaptureDialog.close();
+  }
+
+  async function submitTapeCapture() {
+    const mode = state.tapeCapture.mode;
+    const tape = selectedTape();
+    if (!tape) {
+      setAlert('tape-capture-msg', 'No tape selected.', 'error');
+      return;
+    }
+    const wfId = Number(els.tapeCaptureWorkflow.value);
+    if (!wfId) {
+      setAlert('tape-capture-msg', 'Select a Tape workflow.', 'error');
+      return;
+    }
+    const body = { tape_id: tape.id, workflow_id: wfId };
+    const base = els.tapeBaseName.value.trim();
+    if (base) body.base_name = base;
+    const loc = els.tapeOutputLocation.value.trim();
+    if (loc) body.output_location = loc;
+    const primaryCfg = els.tapePrimaryConfig.value.trim();
+    if (primaryCfg) body.primary_configuration = primaryCfg;
+    const secondaryCfg = els.tapeSecondaryConfig.value.trim();
+    if (secondaryCfg) body.secondary_configuration = secondaryCfg;
+    if (els.tapeDisableSecondary.checked) body.disable_secondary = true;
+    if (mode === 'whole') {
+      body.clip_name = els.tapeClipName.value.trim() || 'Whole Tape Capture';
+    } else {
+      body.clip_ids = state.tapeCapture.clipIds.slice();
+    }
+    const url = mode === 'whole' ? '/api/tape/capture/whole' : '/api/tape/capture/clips';
+    const submit = els.tapeCaptureSubmit;
+    submit.disabled = true;
+    try {
+      const res = await api('POST', url, body);
+      closeTapeCaptureDialog();
+      setAlert('msg-tape-clips', (mode === 'whole' ? 'Whole Tape Capture' : 'Capture Clips') + ': job #' + res.job_id +
+        ' → channel #' + res.channel_id + ' (' + res.state + ', base "' + res.base_name + '").', 'ok');
+      await loadChannels();
+      await loadTape();
+      renderTape();
+    } catch (err) {
+      setAlert('tape-capture-msg', (mode === 'whole' ? 'Whole Tape Capture' : 'Capture Clips') + ' failed — ' + err.message, 'error');
+    } finally {
+      submit.disabled = false;
+    }
+  }
+
+  async function exportEdl() {
+    const tape = selectedTape();
+    const wf = state.tapeWorkflows[0];
+    const params = new URLSearchParams();
+    if (tape) params.set('tape_id', String(tape.id));
+    if (wf) params.set('workflow', wf.name || 'tape');
+    try {
+      const data = await api('GET', '/api/tape/edl' + (params.toString() ? '?' + params.toString() : ''));
+      const blob = new Blob([data.csv || ''], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = h('a', { href: url, download: data.filename || 'tape.csv' });
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setAlert('msg-tape-clips', 'EDL exported: ' + (data.filename || 'tape.csv') + ' (' + plural(Number(data.rows || 0), 'clip') + ').', 'ok');
+    } catch (err) {
+      setAlert('msg-tape-clips', 'EDL export failed — ' + err.message, 'error');
+    }
+  }
+
+  function openEdlImport() {
+    hideAlert('edl-msg');
+    els.edlImportText.value = '';
+    if (!els.edlDialog.open) els.edlDialog.showModal();
+    els.edlImportText.focus();
+  }
+
+  function closeEdlImport() {
+    if (els.edlDialog.open) els.edlDialog.close();
+  }
+
   function renderTape() {
     els.tapeCount.textContent = plural(state.tapeWorkflows.length, 'tape workflow');
     els.tapeWorkflowsCount.textContent = plural(state.tapeWorkflows.length, 'workflow');
@@ -1824,33 +3055,49 @@
     els.tapeJobsCount.textContent = plural(state.tapeJobs.length, 'job');
     els.tapeJobsBody.replaceChildren();
     if (state.tapeJobs.length === 0) {
-      els.tapeJobsBody.appendChild(emptyRow(6, 'No Tape jobs yet. Run a Tape workflow above.'));
-      return;
+      els.tapeJobsBody.appendChild(emptyRow(6, 'No Tape jobs yet. Run a Tape workflow or use Whole Tape Capture / Capture Clips below.'));
+    } else {
+      append(els.tapeJobsBody, state.tapeJobs.map((job) => {
+        const channelName = names.has(job.channel_id) ? names.get(job.channel_id) : '';
+        return h('tr', null,
+          h('td', { class: 'mono', text: '#' + job.id }),
+          h('td', null, h('span', { class: 'mono', text: '#' + job.channel_id }), channelName ? ' ' + channelName : ''),
+          h('td', { class: 'strong', text: channelName || '—' }),
+          h('td', { class: 'mono', text: job.base_name ? job.base_name : '—' }),
+          h('td', { class: 'job-timing', text: jobTimingText(job) }),
+          h('td', null, badge(job.state)));
+      }));
     }
-    append(els.tapeJobsBody, state.tapeJobs.map((job) => {
-      const channelName = names.has(job.channel_id) ? names.get(job.channel_id) : '';
-      return h('tr', null,
-        h('td', { class: 'mono', text: '#' + job.id }),
-        h('td', null, h('span', { class: 'mono', text: '#' + job.channel_id }), channelName ? ' ' + channelName : ''),
-        h('td', { class: 'strong', text: channelName || '—' }),
-        h('td', { class: 'mono', text: job.base_name ? job.base_name : '—' }),
-        h('td', { class: 'job-timing', text: jobTimingText(job) }),
-        h('td', null, badge(job.state)));
-    }));
+    renderTapes();
+    renderClips();
+    renderTapePreview();
   }
 
   async function loadTape() {
     try {
-      const [wfData, jobData] = await Promise.all([
+      const [wfData, jobData, tapesData, clipsData] = await Promise.all([
         api('GET', '/api/workflows?action=Tape'),
         api('GET', '/api/jobs?action=Tape'),
+        api('GET', '/api/tape/tapes'),
+        api('GET', '/api/tape/clips'),
       ]);
       state.tapeWorkflows = wfData && Array.isArray(wfData.workflows) ? wfData.workflows : [];
       state.tapeJobs = jobData && Array.isArray(jobData.jobs) ? jobData.jobs : [];
+      state.tapes = tapesData && Array.isArray(tapesData.tapes) ? tapesData.tapes : [];
+      state.clips = clipsData && Array.isArray(clipsData.clips) ? clipsData.clips : [];
+      state.tapeTimecodeOverride = clipsData && clipsData.timecode_override ? clipsData.timecode_override : '01:00:00;00';
+      if (state.selectedTapeId === null || !state.tapes.some((t) => t.id === state.selectedTapeId)) {
+        const first = state.tapes.find((t) => !t.trashed) || state.tapes[0];
+        state.selectedTapeId = first ? first.id : null;
+      }
+      if (state.tapeClipEditingId !== null && !state.clips.some((c) => c.id === state.tapeClipEditingId)) {
+        resetClipForm();
+      }
       if (state.tapeEditingId !== null && !state.tapeWorkflows.some((w) => w.id === state.tapeEditingId)) {
         resetTapeForm();
       }
       hideAlert('load-tape');
+      hideAlert('load-tape-clips');
     } catch (err) {
       setAlert('load-tape', 'Could not load Tape Capture data — ' + err.message, 'error');
     }
@@ -1949,6 +3196,328 @@
       await loadJobs();
       await loadWorkflows();
     });
+    bindTapeExtra();
+  }
+
+  function bindTapeExtra() {
+    if (!els.tapeNewForm) return;
+
+    els.tapeNewForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const name = els.tapeNewName.value.trim();
+      if (!name) {
+        setAlert('msg-tape-clips', 'Tape name is required.', 'error');
+        return;
+      }
+      try {
+        const res = await api('POST', '/api/tape/tapes', { name });
+        els.tapeNewForm.reset();
+        state.selectedTapeId = res.id;
+        setAlert('msg-tape-clips', 'Tape #' + res.id + ' "' + res.tape.name + '" created.', 'ok');
+        await loadTape();
+      } catch (err) {
+        setAlert('msg-tape-clips', 'Create tape failed — ' + err.message, 'error');
+      }
+    });
+
+    els.tapesBody.addEventListener('click', async (ev) => {
+      const btn = closestFromEvent(ev, '[data-tape-action]');
+      if (!btn || btn.disabled) return;
+      const id = Number(btn.dataset.id);
+      const tape = state.tapes.find((t) => t.id === id);
+      if (!tape) return;
+      const action = btn.dataset.tapeAction;
+      if (action === 'select') {
+        state.selectedTapeId = id;
+        renderTape();
+        return;
+      }
+      if (action === 'rename') {
+        const name = window.prompt('Tape Name', tape.name);
+        if (name === null) return;
+        if (!name.trim()) {
+          setAlert('msg-tape-clips', 'Tape name is required.', 'error');
+          return;
+        }
+        try {
+          await api('PUT', '/api/tape/tapes/' + encodeURIComponent(id), { name: name.trim() });
+          setAlert('msg-tape-clips', 'Tape #' + id + ' renamed to "' + name.trim() + '".', 'ok');
+        } catch (err) {
+          setAlert('msg-tape-clips', 'Rename tape failed — ' + err.message, 'error');
+        }
+        await loadTape();
+        return;
+      }
+      if (action === 'trash') {
+        try {
+          const res = await api('PUT', '/api/tape/tapes/' + encodeURIComponent(id), { trashed: !tape.trashed });
+          setAlert('msg-tape-clips', 'Tape "' + tape.name + '" ' + (res.tape.trashed ? 'moved to trash.' : 'restored.'), 'ok');
+        } catch (err) {
+          setAlert('msg-tape-clips', 'Tape trash update failed — ' + err.message, 'error');
+        }
+        await loadTape();
+        return;
+      }
+      if (action === 'delete') {
+        showConfirm('Delete tape?', 'Delete tape "' + tape.name + '"? Deleting a tape deletes its clips.', 'Delete', async () => {
+          try {
+            const res = await api('DELETE', '/api/tape/tapes/' + encodeURIComponent(id));
+            setAlert('msg-tape-clips', 'Tape "' + tape.name + '" deleted (' + plural(Number(res.clips_deleted || 0), 'clip') + ' removed).', 'ok');
+          } catch (err) {
+            setAlert('msg-tape-clips', 'Delete tape failed — ' + err.message, 'error');
+          }
+          await loadTape();
+        });
+      }
+    });
+
+    els.clipForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (!state.selectedTapeId) {
+        setAlert('msg-tape-clips', 'Create or select a tape first.', 'error');
+        return;
+      }
+      const name = els.clipName.value.trim();
+      if (!name) {
+        setAlert('msg-tape-clips', 'Clip Name is required.', 'error');
+        return;
+      }
+      const payload = {
+        name,
+        tape_id: state.selectedTapeId,
+        mark_in: els.clipMarkIn.value.trim() || null,
+        mark_out: els.clipMarkOut.value.trim() || null,
+        duration_locked: els.clipDurationLock.checked,
+        metadata: parseKeyValueLines(els.clipMetadata.value),
+        log: parseKeyValueLines(els.clipLog.value),
+      };
+      const durRaw = els.clipDuration.value.trim();
+      if (durRaw !== '') {
+        const dur = Number(durRaw);
+        if (!Number.isInteger(dur) || dur <= 0) {
+          setAlert('msg-tape-clips', 'Duration must be a positive whole number of seconds.', 'error');
+          return;
+        }
+        payload.duration_secs = dur;
+      }
+      const editingId = state.tapeClipEditingId;
+      els.clipSaveBtn.disabled = true;
+      try {
+        if (editingId === null) {
+          const res = await api('POST', '/api/tape/clips', payload);
+          setAlert('msg-tape-clips', 'Clip #' + res.id + ' "' + res.clip.name + '" saved' +
+            (res.clip.duration_secs !== null && res.clip.duration_secs !== undefined ? ' · ' + res.clip.duration_secs + ' s' : '') +
+            (res.clip.mark_in ? ' · ' + res.clip.mark_in + ' → ' + (res.clip.mark_out || '—') : '') + '.', 'ok');
+        } else {
+          const res = await api('PUT', '/api/tape/clips/' + encodeURIComponent(editingId), payload);
+          setAlert('msg-tape-clips', 'Clip #' + res.id + ' "' + res.clip.name + '" updated' +
+            (res.clip.duration_secs !== null && res.clip.duration_secs !== undefined ? ' · ' + res.clip.duration_secs + ' s' : '') + '.', 'ok');
+        }
+        resetClipForm();
+        await loadTape();
+      } catch (err) {
+        setAlert('msg-tape-clips', (editingId === null ? 'Save clip' : 'Update clip') + ' failed — ' + err.message, 'error');
+      } finally {
+        els.clipSaveBtn.disabled = false;
+      }
+    });
+    els.clipResetBtn.addEventListener('click', () => {
+      resetClipForm();
+      setAlert('msg-tape-clips', 'Clip panel reset for a new clip.', 'ok');
+    });
+
+    const moveClipOrder = async (id, dir) => {
+      const ids = clipsForTape().filter((c) => !c.trashed).map((c) => c.id);
+      const idx = ids.indexOf(id);
+      const swap = idx + dir;
+      if (idx === -1 || swap < 0 || swap >= ids.length) return;
+      const tmp = ids[idx];
+      ids[idx] = ids[swap];
+      ids[swap] = tmp;
+      try {
+        await api('POST', '/api/tape/order', { tape_id: state.selectedTapeId, clip_ids: ids });
+        setAlert('msg-tape-clips', 'Clip order updated.', 'ok');
+      } catch (err) {
+        setAlert('msg-tape-clips', 'Set clip order failed — ' + err.message, 'error');
+      }
+      await loadTape();
+    };
+
+    els.clipsBody.addEventListener('click', async (ev) => {
+      const btn = closestFromEvent(ev, '[data-clip-action]');
+      if (!btn || btn.disabled) return;
+      const id = Number(btn.dataset.id);
+      const clip = state.clips.find((c) => c.id === id);
+      if (!clip) return;
+      const action = btn.dataset.clipAction;
+      if (action === 'edit') {
+        loadClipIntoForm(clip);
+        return;
+      }
+      if (action === 'up' || action === 'down') {
+        await moveClipOrder(id, action === 'up' ? -1 : 1);
+        return;
+      }
+      if (action === 'trash') {
+        try {
+          const res = await api('PUT', '/api/tape/clips/' + encodeURIComponent(id), { trashed: !clip.trashed });
+          setAlert('msg-tape-clips', 'Clip "' + clip.name + '" ' + (res.clip.trashed ? 'moved to trash.' : 'restored.'), 'ok');
+        } catch (err) {
+          setAlert('msg-tape-clips', 'Trash clip failed — ' + err.message, 'error');
+        }
+        await loadTape();
+        return;
+      }
+      if (action === 'delete') {
+        showConfirm('Delete clip?', 'Delete clip "' + clip.name + '" permanently?', 'Delete', async () => {
+          try {
+            await api('DELETE', '/api/tape/clips/' + encodeURIComponent(id));
+            if (state.tapeClipEditingId === id) resetClipForm();
+            setAlert('msg-tape-clips', 'Clip "' + clip.name + '" deleted.', 'ok');
+          } catch (err) {
+            setAlert('msg-tape-clips', 'Delete clip failed — ' + err.message, 'error');
+          }
+          await loadTape();
+        });
+      }
+    });
+
+    els.btnClipOrder.addEventListener('click', openOrderDialog);
+    els.orderX.addEventListener('click', closeOrderDialog);
+    els.orderCancel.addEventListener('click', closeOrderDialog);
+    els.orderDialog.addEventListener('click', (ev) => {
+      if (ev.target === els.orderDialog) closeOrderDialog();
+    });
+    els.orderClipList.addEventListener('click', (ev) => {
+      const btn = closestFromEvent(ev, '[data-order-move]');
+      if (!btn) return;
+      const id = Number(btn.dataset.id);
+      const idx = state.tapeOrderIds.indexOf(id);
+      const swap = idx + (btn.dataset.orderMove === 'up' ? -1 : 1);
+      if (idx === -1 || swap < 0 || swap >= state.tapeOrderIds.length) return;
+      const tmp = state.tapeOrderIds[idx];
+      state.tapeOrderIds[idx] = state.tapeOrderIds[swap];
+      state.tapeOrderIds[swap] = tmp;
+      renderOrderList();
+    });
+    els.orderForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const override = els.orderTcOverride.value.trim();
+      try {
+        const res = await api('POST', '/api/tape/order', {
+          tape_id: state.selectedTapeId,
+          clip_ids: state.tapeOrderIds,
+          timecode_override: override || null,
+        });
+        closeOrderDialog();
+        setAlert('msg-tape-clips', 'Clip stitch order saved · timecode override ' + res.timecode_override + '.', 'ok');
+        await loadTape();
+      } catch (err) {
+        setAlert('order-msg', 'Save clip order failed — ' + err.message, 'error');
+      }
+    });
+
+    els.btnCaptureClips.addEventListener('click', () => openTapeCaptureDialog('clips'));
+    els.btnWholeTape.addEventListener('click', () => openTapeCaptureDialog('whole'));
+    els.tapeCaptureX.addEventListener('click', closeTapeCaptureDialog);
+    els.tapeCaptureCancel.addEventListener('click', closeTapeCaptureDialog);
+    els.tapeCaptureDialog.addEventListener('click', (ev) => {
+      if (ev.target === els.tapeCaptureDialog) closeTapeCaptureDialog();
+    });
+    els.tapeCaptureForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      submitTapeCapture();
+    });
+
+    els.btnEdlExport.addEventListener('click', exportEdl);
+    els.btnEdlImport.addEventListener('click', openEdlImport);
+    els.edlX.addEventListener('click', closeEdlImport);
+    els.edlCancel.addEventListener('click', closeEdlImport);
+    els.edlDialog.addEventListener('click', (ev) => {
+      if (ev.target === els.edlDialog) closeEdlImport();
+    });
+    els.edlImportForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const csv = els.edlImportText.value;
+      if (!csv.trim()) {
+        setAlert('edl-msg', 'Paste EDL CSV rows first.', 'error');
+        return;
+      }
+      els.edlImportSubmit.disabled = true;
+      try {
+        const res = await api('POST', '/api/tape/edl/import', { csv });
+        closeEdlImport();
+        setAlert('msg-tape-clips', 'EDL imported: ' + plural(Number(res.imported || 0), 'clip') + ' · ' +
+          plural(Number(res.tapes_created || 0), 'new tape') + '.', 'ok');
+        await loadTape();
+      } catch (err) {
+        setAlert('edl-msg', 'EDL import failed — ' + err.message, 'error');
+      } finally {
+        els.edlImportSubmit.disabled = false;
+      }
+    });
+
+    for (const el of [els.clipMarkIn, els.clipMarkOut]) {
+      if (!el) continue;
+      el.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          if (typeof els.clipForm.requestSubmit === 'function') els.clipForm.requestSubmit();
+        } else if (ev.key === 'Escape') {
+          ev.preventDefault();
+          el.blur();
+        }
+      });
+    }
+
+    // Preview Player VTR controls.
+    const vtr = (action) => {
+      const p = state.tapePreview;
+      if (action === 'play') { p.playing = !p.playing; p.fast = false; }
+      else if (action === 'stop') { p.playing = false; p.fast = false; }
+      else if (action === 'rew') { p.frames = (p.frames - 30 * 30 + DAY_FRAMES) % DAY_FRAMES; }
+      else if (action === 'ff') { p.frames = (p.frames + 30 * 30) % DAY_FRAMES; }
+      else if (action === 'step-back') { p.frames = (p.frames - 1 + DAY_FRAMES) % DAY_FRAMES; }
+      else if (action === 'step-fwd') { p.frames = (p.frames + 1) % DAY_FRAMES; }
+      else if (action === 'mark-in') { els.clipMarkIn.value = fmtTc(p.frames); els.clipMarkIn.focus(); }
+      else if (action === 'mark-out') { els.clipMarkOut.value = fmtTc(p.frames); els.clipMarkOut.focus(); }
+      else if (action === 'log-clip') {
+        if (!els.clipName.value.trim()) els.clipName.value = 'Clip ' + (state.clips.length + 1);
+        if (!els.clipMarkIn.value.trim()) els.clipMarkIn.value = fmtTc(p.frames);
+        if (!els.clipMarkOut.value.trim()) els.clipMarkOut.value = fmtTc(p.frames + 30 * 5);
+        if (typeof els.clipForm.requestSubmit === 'function') els.clipForm.requestSubmit();
+      } else if (action === 'shortcuts') {
+        els.vtrShortcuts.hidden = !els.vtrShortcuts.hidden;
+      }
+      if (els.tapePreviewState) {
+        els.tapePreviewState.textContent = p.playing ? (p.fast ? 'VTR fast forward' : 'VTR playing') : 'VTR stopped';
+      }
+      if (els.tapeTimecode) els.tapeTimecode.textContent = fmtTc(p.frames);
+    };
+    for (const btn of document.querySelectorAll('#tape-preview [data-vtr]')) {
+      btn.addEventListener('click', () => vtr(btn.dataset.vtr));
+    }
+    document.addEventListener('keydown', (ev) => {
+      if (state.app !== 'tape-capture') return;
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (target && (target.matches('input, textarea, select') || target.closest('dialog[open]'))) return;
+      if (document.querySelector('dialog[open]')) return;
+      const key = ev.key;
+      const map = { i: 'mark-in', o: 'mark-out', p: 'log-clip', j: 'rew', '[': 'step-back', k: 'stop', ']': 'step-fwd', ' ': 'play', l: 'ff' };
+      if (Object.prototype.hasOwnProperty.call(map, key)) {
+        ev.preventDefault();
+        vtr(map[key]);
+      } else if (key === '?') {
+        ev.preventDefault();
+        vtr('shortcuts');
+      }
+    });
+    window.setInterval(() => {
+      if (state.app !== 'tape-capture' || !state.tapePreview.playing) return;
+      const p = state.tapePreview;
+      p.frames = (p.frames + (p.fast ? 24 : 8)) % DAY_FRAMES;
+      if (els.tapeTimecode) els.tapeTimecode.textContent = fmtTc(p.frames);
+    }, 250);
   }
 
   /* ---------------------------- Group Portal ------------------------ */
@@ -2003,7 +3572,7 @@
     append(els.groupsBody, groups.map((g) => {
       const users = Array.isArray(g.users) ? g.users : [];
       const id = String(g.id);
-      return h('tr', null,
+      return h('tr', { class: g.id === state.selectedGroupId ? 'selected-row' : null },
         h('td', { class: 'mono', text: '#' + id }),
         h('td', { class: 'strong', text: g.name }),
         h('td', { class: 'mono', text: g.address }),
@@ -2012,9 +3581,110 @@
           ? h('div', { class: 'tag-list' }, users.map((u) => h('span', { class: 'tag', title: u.role, text: u.name + ' · ' + u.role })))
           : h('span', { class: 'muted', text: '—' })),
         h('td', null, h('div', { class: 'row-actions' },
+          h('button', { class: 'btn sm', type: 'button', dataset: { action: 'details', id }, title: 'Show Group Details for #' + id }, 'Details'),
           h('button', { class: 'btn sm action-edit', type: 'button', dataset: { action: 'edit', id }, title: 'Edit group #' + id }, 'Edit'),
           h('button', { class: 'btn sm danger action-delete', type: 'button', dataset: { action: 'delete', id }, title: 'Delete group #' + id }, 'Delete'))));
     }));
+  }
+
+  function renderGroupDetail() {
+    if (!els.groupDetail) return;
+    if (els.groupDetail.contains(document.activeElement)) return;
+    const data = state.groupDetail;
+    if (!data || !data.group) {
+      els.groupDetailCount.textContent = 'no group selected';
+      els.groupDetail.replaceChildren(h('p', { class: 'muted', text: 'No group selected.' }));
+      return;
+    }
+    const g = data.group;
+    const d = data.details || {};
+    els.groupDetailCount.textContent = g.name + ' (#' + g.id + ')';
+    const chiclet = (label, value, extra, cls) => h('span', { class: 'chiclet ' + (cls || '') },
+      h('span', { class: 'muted', text: label }),
+      h('strong', { text: value }),
+      extra ? h('span', { class: 'muted', text: extra }) : null);
+    const conn = d.connection || {};
+    const auth = d.auth || {};
+    const red = d.redundancy || {};
+    const users = Array.isArray(g.users) ? g.users : [];
+    const extraServers = Array.isArray(g.extra_servers) ? g.extra_servers : [];
+    const inactive = Array.isArray(g.inactive_specifications) ? g.inactive_specifications : [];
+    const chipRow = h('div', { class: 'chiclet-row' },
+      chiclet('Connection', conn.chiclet || 'Configured', (conn.address || g.address) + ':' + (conn.port || g.port), 'ok'),
+      chiclet('Authentication', auth.chiclet || 'Local Users', (auth.mode || 'Local Users') + ' · ' + plural(users.length, 'user'), users.length ? 'ok' : 'warn'),
+      chiclet('Redundancy', red.chiclet || 'Standalone', red.mode || 'Standalone', extraServers.length ? 'ok' : ''),
+      chiclet('Licensing', 'Open Source', (d.licensing && d.licensing.note) || 'Not applicable in this build', 'ok'));
+
+    const systems = Array.isArray(d.systems) ? d.systems : [];
+    const systemRows = systems.map((s) => h('tr', null,
+      h('td', { class: 'strong', text: s.name }),
+      h('td', { text: s.source }),
+      h('td', { class: 'mono', text: s.role }),
+      h('td', null, h('span', { class: 'tag', text: s.status + ' · ' + s.state }))));
+    const systemsPane = h('div', { class: 'tape-pane' },
+      h('div', { class: 'pane-head' }, h('h4', { text: 'Systems' }), h('span', { class: 'chip', text: plural(systems.length, 'system') })),
+      h('div', { class: 'table-wrap flush' }, h('table', { class: 'compact' },
+        h('thead', null, h('tr', null, ['Name', 'Source', 'Role', 'Status'].map((label) => h('th', { scope: 'col', text: label })))),
+        h('tbody', null, systemRows.length ? systemRows : emptyRow(4, 'No systems yet. Create channels to register capture systems in this group.')))),
+      h('p', { class: 'hint', text: 'Connect System peer: ' + (d.peer_address || g.address) + ' · ' + ((d.connect_system && d.connect_system.connected) ? 'connected' : 'no systems connected') + '.' }));
+
+    const splitList = (value) => String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
+    const serversPane = h('div', { class: 'tape-pane' },
+      h('div', { class: 'pane-head' }, h('h4', { text: 'Extra Servers' }), h('span', { class: 'chip', text: plural(extraServers.length, 'server') })),
+      h('p', { class: 'hint', text: 'Comma-separated server addresses added to this group for redundancy.' }),
+      h('div', { class: 'inline-form' },
+        h('input', { type: 'text', id: 'group-extra-input', value: extraServers.join(', '), placeholder: '10.0.0.21, 10.0.0.22', 'aria-label': 'Extra servers' }),
+        h('button', { class: 'btn sm primary', type: 'button', id: 'group-extra-save' }, 'Save Extra Servers')),
+      h('h4', { text: 'Inactive Specifications' }),
+      h('p', { class: 'hint', text: 'Comma-separated inactive specifications recorded for this group.' }),
+      h('div', { class: 'inline-form' },
+        h('input', { type: 'text', id: 'group-inactive-input', value: inactive.join(', '), placeholder: 'legacy-encoder', 'aria-label': 'Inactive specifications' }),
+        h('button', { class: 'btn sm primary', type: 'button', id: 'group-inactive-save' }, 'Save Inactive Specifications')),
+      h('h4', { text: 'Group Settings · Peer Address' }),
+      h('div', { class: 'inline-form' },
+        h('input', { type: 'text', id: 'group-peer-input', value: g.address || '', placeholder: '10.0.0.20', 'aria-label': 'Peer address' }),
+        h('button', { class: 'btn sm primary', type: 'button', id: 'group-peer-save' }, 'Update Peer Address')));
+
+    const userRows = users.map((u) => h('tr', null,
+      h('td', { class: 'strong', text: u.name }),
+      h('td', null, h('select', { dataset: { guserRole: u.name }, 'aria-label': 'Role for ' + u.name },
+        ROLE_OPTIONS.map((r) => h('option', { value: r, selected: r === u.role }, r)))),
+      h('td', null, h('div', { class: 'row-actions' },
+        h('button', { class: 'btn sm primary', type: 'button', dataset: { guserAction: 'save', name: u.name }, title: 'Save role for ' + u.name }, 'Save role'),
+        h('button', { class: 'btn sm danger', type: 'button', dataset: { guserAction: 'remove', name: u.name }, title: 'Remove user ' + u.name }, 'Remove')))));
+    const usersPane = h('div', { class: 'tape-pane' },
+      h('div', { class: 'pane-head' }, h('h4', { text: 'Manage Users' }), h('span', { class: 'chip', text: plural(users.length, 'user') })),
+      h('div', { class: 'table-wrap flush' }, h('table', { class: 'compact' },
+        h('thead', null, h('tr', null, ['User', 'Role', 'Manage'].map((label) => h('th', { scope: 'col', text: label })))),
+        h('tbody', { id: 'group-users-body' }, userRows.length ? userRows : emptyRow(3, 'No users in this group.')))),
+      h('form', { class: 'inline-form', id: 'group-user-form', autocomplete: 'off', novalidate: true },
+        h('label', { class: 'cfg-field' }, h('span', { class: 'cfg-label', text: 'User Name' }),
+          h('input', { type: 'text', id: 'group-user-name', maxlength: '120', placeholder: 'alice', autocomplete: 'off' })),
+        h('label', { class: 'cfg-field' }, h('span', { class: 'cfg-label', text: 'Role' }),
+          h('select', { id: 'group-user-role' }, ROLE_OPTIONS.map((r) => h('option', { value: r, selected: r === 'Operator' }, r)))),
+        h('button', { class: 'btn sm primary', type: 'submit', id: 'group-user-add' }, 'Add User')));
+
+    els.groupDetail.replaceChildren(
+      h('div', { class: 'pane-head' },
+        h('h3', { text: g.name + ' · Group Details' }),
+        h('span', { class: 'chip', text: '#' + g.id + ' · ' + g.address + ':' + g.port })),
+      chipRow,
+      h('div', { class: 'detail-columns' }, systemsPane, h('div', null, serversPane, usersPane)));
+  }
+
+  async function loadGroupDetail(id) {
+    try {
+      const data = await api('GET', '/api/groups/' + encodeURIComponent(id));
+      if (state.selectedGroupId === id) {
+        state.groupDetail = data;
+        renderGroupDetail();
+      }
+    } catch (_) {
+      if (state.selectedGroupId === id) {
+        state.groupDetail = null;
+        renderGroupDetail();
+      }
+    }
   }
 
   async function loadGroups() {
@@ -2024,11 +3694,31 @@
       if (state.groupEditingId !== null && !state.groups.some((g) => g.id === state.groupEditingId)) {
         resetGroupForm();
       }
+      if (state.selectedGroupId !== null && !state.groups.some((g) => g.id === state.selectedGroupId)) {
+        state.selectedGroupId = null;
+        state.groupDetail = null;
+      }
+      if (state.selectedGroupId === null && state.groups.length) {
+        state.selectedGroupId = state.groups[0].id;
+      }
       hideAlert('load-groups');
       renderGroups();
+      if (state.selectedGroupId !== null) {
+        await loadGroupDetail(state.selectedGroupId);
+      } else {
+        renderGroupDetail();
+      }
     } catch (err) {
       setAlert('load-groups', 'Could not load groups — ' + err.message, 'error');
     }
+  }
+
+  function closeGroupImport() {
+    if (els.groupImportDialog.open) els.groupImportDialog.close();
+  }
+
+  async function refreshGroupsAfterChange() {
+    await loadGroups();
   }
 
   function bindGroups() {
@@ -2064,6 +3754,7 @@
         const res = editingId
           ? await api('PUT', '/api/groups/' + encodeURIComponent(editingId), payload)
           : await api('POST', '/api/groups', payload);
+        state.selectedGroupId = res.id;
         setAlert('msg-groups', 'Group #' + res.id + ' "' + res.group.name + '" (' + res.group.address + ':' + res.group.port + ', ' + plural((res.group.users || []).length, 'user') + ') ' + (editingId ? 'updated' : 'created') + '.', 'ok');
         resetGroupForm();
       } catch (err) {
@@ -2080,6 +3771,14 @@
       const id = Number(btn.dataset.id);
       const group = state.groups.find((g) => g.id === id);
       if (!group) return;
+      if (btn.dataset.action === 'details') {
+        state.selectedGroupId = id;
+        state.groupDetail = null;
+        renderGroups();
+        await loadGroupDetail(id);
+        if (typeof els.groupDetail.scrollIntoView === 'function') els.groupDetail.scrollIntoView({ block: 'nearest' });
+        return;
+      }
       if (btn.dataset.action === 'edit') {
         startGroupEdit(group);
         return;
@@ -2089,11 +3788,172 @@
         try {
           await api('DELETE', '/api/groups/' + encodeURIComponent(id));
           if (state.groupEditingId === id) resetGroupForm();
+          if (state.selectedGroupId === id) {
+            state.selectedGroupId = null;
+            state.groupDetail = null;
+          }
           setAlert('msg-groups', 'Group #' + id + ' "' + group.name + '" deleted.', 'ok');
         } catch (err) {
           setAlert('msg-groups', 'Delete group failed — ' + err.message, 'error');
         }
         await loadGroups();
+      }
+    });
+
+    // Group Details: users CRUD, extra servers, inactive specifications, peer address.
+    els.groupDetail.addEventListener('click', async (ev) => {
+      const data = state.groupDetail;
+      const g = data && data.group;
+      if (!g) return;
+      const userBtn = closestFromEvent(ev, '[data-guser-action]');
+      if (userBtn) {
+        const name = userBtn.dataset.name || '';
+        if (userBtn.dataset.guserAction === 'save') {
+          const row = userBtn.closest('tr');
+          const select = row ? row.querySelector('select') : null;
+          if (!select) return;
+          try {
+            await api('PUT', '/api/groups/' + encodeURIComponent(g.id) + '/users/' + encodeURIComponent(name), { role: select.value });
+            setAlert('msg-groups', 'User "' + name + '" role set to ' + select.value + '.', 'ok');
+          } catch (err) {
+            setAlert('msg-groups', 'Update user failed — ' + err.message, 'error');
+          }
+          await loadGroupDetail(g.id);
+        } else if (userBtn.dataset.guserAction === 'remove') {
+          showConfirm('Remove user?', 'Remove user "' + name + '" from group "' + g.name + '"?', 'Remove', async () => {
+            try {
+              await api('DELETE', '/api/groups/' + encodeURIComponent(g.id) + '/users/' + encodeURIComponent(name));
+              setAlert('msg-groups', 'User "' + name + '" removed from "' + g.name + '".', 'ok');
+            } catch (err) {
+              setAlert('msg-groups', 'Remove user failed — ' + err.message, 'error');
+            }
+            await loadGroupDetail(g.id);
+          });
+        }
+        return;
+      }
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (!target) return;
+      const listFrom = (id) => {
+        const input = $(id);
+        return String(input ? input.value : '').split(',').map((s) => s.trim()).filter(Boolean);
+      };
+      if (target.closest('#group-extra-save')) {
+        try {
+          await api('PUT', '/api/groups/' + encodeURIComponent(g.id), { extra_servers: listFrom('group-extra-input') });
+          setAlert('msg-groups', 'Extra servers saved for "' + g.name + '".', 'ok');
+        } catch (err) {
+          setAlert('msg-groups', 'Save extra servers failed — ' + err.message, 'error');
+        }
+        await loadGroupDetail(g.id);
+      } else if (target.closest('#group-inactive-save')) {
+        try {
+          await api('PUT', '/api/groups/' + encodeURIComponent(g.id), { inactive_specifications: listFrom('group-inactive-input') });
+          setAlert('msg-groups', 'Inactive specifications saved for "' + g.name + '".', 'ok');
+        } catch (err) {
+          setAlert('msg-groups', 'Save inactive specifications failed — ' + err.message, 'error');
+        }
+        await loadGroupDetail(g.id);
+      } else if (target.closest('#group-peer-save')) {
+        const input = $('group-peer-input');
+        const address = input ? input.value.trim() : '';
+        if (!address) {
+          setAlert('msg-groups', 'Peer address is required.', 'error');
+          return;
+        }
+        try {
+          await api('PUT', '/api/groups/' + encodeURIComponent(g.id), { address });
+          setAlert('msg-groups', 'Peer address updated to "' + address + '".', 'ok');
+        } catch (err) {
+          setAlert('msg-groups', 'Update peer address failed — ' + err.message, 'error');
+        }
+        await refreshGroupsAfterChange();
+        await loadGroupDetail(g.id);
+      }
+    });
+    els.groupDetail.addEventListener('submit', async (ev) => {
+      const form = ev.target instanceof Element ? ev.target.closest('#group-user-form') : null;
+      if (!form) return;
+      ev.preventDefault();
+      const data = state.groupDetail;
+      const g = data && data.group;
+      if (!g) return;
+      const nameInput = $('group-user-name');
+      const roleSelect = $('group-user-role');
+      const name = nameInput ? nameInput.value.trim() : '';
+      const role = roleSelect ? roleSelect.value : 'Operator';
+      if (!name) {
+        setAlert('msg-groups', 'User name is required.', 'error');
+        return;
+      }
+      try {
+        await api('POST', '/api/groups/' + encodeURIComponent(g.id) + '/users', { name, role });
+        if (nameInput) nameInput.value = '';
+        setAlert('msg-groups', 'User "' + name + '" (' + role + ') added to "' + g.name + '".', 'ok');
+      } catch (err) {
+        setAlert('msg-groups', 'Add user failed — ' + err.message, 'error');
+      }
+      await loadGroupDetail(g.id);
+    });
+
+    // Group export / import.
+    els.groupsExportBtn.addEventListener('click', async () => {
+      try {
+        const data = await api('GET', '/api/groups/export');
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = h('a', { href: url, download: 'groups.json' });
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setAlert('msg-groups-io', 'Exported ' + plural(Number(data.count || 0), 'group') + ' to groups.json.', 'ok');
+      } catch (err) {
+        setAlert('msg-groups-io', 'Export groups failed — ' + err.message, 'error');
+      }
+    });
+    els.groupsImportBtn.addEventListener('click', () => {
+      hideAlert('group-import-msg');
+      els.groupImportText.value = '';
+      els.groupImportReplace.checked = false;
+      if (!els.groupImportDialog.open) els.groupImportDialog.showModal();
+      els.groupImportText.focus();
+    });
+    els.groupImportX.addEventListener('click', closeGroupImport);
+    els.groupImportCancel.addEventListener('click', closeGroupImport);
+    els.groupImportDialog.addEventListener('click', (ev) => {
+      if (ev.target === els.groupImportDialog) closeGroupImport();
+    });
+    els.groupImportForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const text = els.groupImportText.value.trim();
+      if (!text) {
+        setAlert('group-import-msg', 'Paste a groups.json export first.', 'error');
+        return;
+      }
+      let parsed;
+      try { parsed = JSON.parse(text); } catch (err) {
+        setAlert('group-import-msg', 'groups.json is invalid — ' + err.message, 'error');
+        return;
+      }
+      const groups = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.groups) ? parsed.groups : null;
+      if (!groups) {
+        setAlert('group-import-msg', 'Import must be a groups array or an object with a groups array.', 'error');
+        return;
+      }
+      els.groupImportSubmit.disabled = true;
+      try {
+        const res = await api('POST', '/api/groups/import', {
+          groups,
+          mode: els.groupImportReplace.checked ? 'replace' : 'merge',
+        });
+        closeGroupImport();
+        setAlert('msg-groups-io', 'Groups imported: ' + plural(Number(res.imported || 0), 'group') + ' (' + Number(res.added || 0) + ' added, ' + Number(res.updated || 0) + ' updated).', 'ok');
+        await loadGroups();
+      } catch (err) {
+        setAlert('group-import-msg', 'Import groups failed — ' + err.message, 'error');
+      } finally {
+        els.groupImportSubmit.disabled = false;
       }
     });
   }
@@ -2378,15 +4238,22 @@
     state.refreshing = true;
     try {
       await refreshHealth();
+      await loadResourceStatus();
       const app = state.app;
       if (app === 'live-capture') {
         await loadChannels();
         await loadChannelGroups();
+        await loadSettings();
+        await loadPreview();
         renderChannels();
-        await Promise.all([loadWorkflows(), loadJobs()]);
+        applySettingsToControls();
+        await Promise.all([loadWorkflows(), loadJobs(), loadStores()]);
       } else if (app === 'tape-capture') {
         await loadChannels();
+        await loadSettings();
+        await loadPreview();
         await loadTape();
+        await Promise.all([loadWorkflows(), loadJobs(), loadStores()]);
       } else if (app === 'group-portal') {
         await loadGroups();
       } else if (app === 'live-stream') {
@@ -2429,6 +4296,9 @@
   syncWfMode();
   resetTapeForm();
   resetGroupForm();
+  resetClipForm();
+  applyAdvancedMode();
+  applySettingsToControls();
   syncRecordTimed();
   selectSelectionTab('channels');
 
