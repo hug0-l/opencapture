@@ -406,12 +406,32 @@ pub fn host_metrics(file_drive: &str) -> ResourceMetrics {
     host::metrics(file_drive)
 }
 
-/// GPU memory percentage from used bytes over dedicated capacity (0..=100).
+/// GPU memory percentage from used bytes over a memory pool's capacity (0..=100).
 pub fn gpu_memory_percent(used_bytes: f64, capacity_bytes: u64) -> Option<f64> {
     if !used_bytes.is_finite() || used_bytes < 0.0 || capacity_bytes == 0 {
         return None;
     }
     Some(((used_bytes / capacity_bytes as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+/// Combine dedicated VRAM and shared GPU memory readings into one GPU memory pressure
+/// percentage for threshold evaluation. The busier pool wins, so shared-memory spillover on
+/// a discrete adapter raises usage without diluting a nearly full dedicated pool, and
+/// adapters that expose shared memory only (no dedicated capacity) still report a value.
+pub fn combine_gpu_memory_percent(
+    dedicated_used_bytes: f64,
+    dedicated_capacity_bytes: u64,
+    shared_used_bytes: f64,
+    shared_capacity_bytes: u64,
+) -> Option<f64> {
+    let dedicated = gpu_memory_percent(dedicated_used_bytes, dedicated_capacity_bytes);
+    let shared = gpu_memory_percent(shared_used_bytes, shared_capacity_bytes);
+    match (dedicated, shared) {
+        (Some(d), Some(s)) => Some(d.max(s)),
+        (Some(d), None) => Some(d),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
 }
 
 /// NIC utilization percentage from `(bytes_per_sec, bandwidth_bps)` interface readings. Returns
@@ -430,7 +450,7 @@ pub fn nic_utilization_percent(interfaces: &[(f64, f64)]) -> Option<f64> {
 
 #[cfg(windows)]
 mod host {
-    use super::{gpu_memory_percent, nic_utilization_percent, ResourceMetrics};
+    use super::{combine_gpu_memory_percent, nic_utilization_percent, ResourceMetrics};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -756,9 +776,27 @@ mod host {
         })
     }
 
-    /// GPU memory usage from PDH `GPU Adapter Memory(*)\Dedicated Usage` (falling back to
-    /// `GPU Process Memory(*)\Dedicated Usage`) relative to the adapter capacity from the
-    /// display-class registry. Cached briefly; `None` when counters/capacity are unavailable.
+    fn total_phys_bytes() -> u64 {
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok == 0 { 0 } else { status.ull_total_phys }
+    }
+
+    /// GPU memory usage from PDH `GPU Adapter Memory(*)\Dedicated Usage` and
+    /// `Shared Usage` (falling back to `GPU Process Memory(*)\Dedicated Usage`/`Shared Usage`),
+    /// combining dedicated VRAM against the display-class registry capacity with shared GPU
+    /// memory against the Windows shared GPU budget (half of physical RAM). Cached briefly;
+    /// `None` when counters/capacity are unavailable.
     fn gpu_mem_pct() -> Option<f64> {
         let mut guard = GPU_MEM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, value)) = *guard {
@@ -767,8 +805,9 @@ mod host {
             }
         }
         let value = (|| -> Option<f64> {
-            let capacity = gpu_capacity_bytes();
-            if capacity == 0 {
+            let dedicated_capacity = gpu_capacity_bytes();
+            let shared_capacity = total_phys_bytes() / 2;
+            if dedicated_capacity == 0 && shared_capacity == 0 {
                 return None;
             }
             let sum_items = |items: Vec<(String, f64)>| -> f64 {
@@ -777,16 +816,32 @@ mod host {
                     .map(|(_, v)| v)
                     .sum::<f64>()
             };
-            let adapter = sample_pdh(&[r"\GPU Adapter Memory(*)\Dedicated Usage"])
-                .and_then(|mut arrays| arrays.pop())
-                .map(sum_items);
-            let used = match adapter {
-                Some(v) => v,
-                None => sample_pdh(&[r"\GPU Process Memory(*)\Dedicated Usage"])
-                    .and_then(|mut arrays| arrays.pop())
-                    .map(sum_items)?,
+            let sample_pair = |dedicated_path: &str, shared_path: &str| -> Option<(f64, f64)> {
+                let arrays = sample_pdh(&[dedicated_path, shared_path])?;
+                let mut arrays = arrays.into_iter();
+                let dedicated = sum_items(arrays.next()?);
+                let shared = sum_items(arrays.next()?);
+                Some((dedicated, shared))
             };
-            gpu_memory_percent(used, capacity)
+            let (dedicated_used, shared_used) = match sample_pair(
+                r"\GPU Adapter Memory(*)\Dedicated Usage",
+                r"\GPU Adapter Memory(*)\Shared Usage",
+            )
+            .or_else(|| sample_pair(
+                r"\GPU Process Memory(*)\Dedicated Usage",
+                r"\GPU Process Memory(*)\Shared Usage",
+            )) {
+                Some(pair) => pair,
+                None => {
+                    // Older counter sets may expose only dedicated usage; still use it.
+                    let dedicated = sample_pdh(&[r"\GPU Adapter Memory(*)\Dedicated Usage"])
+                        .or_else(|| sample_pdh(&[r"\GPU Process Memory(*)\Dedicated Usage"]))
+                        .and_then(|mut arrays| arrays.pop())
+                        .map(sum_items)?;
+                    (dedicated, 0.0)
+                }
+            };
+            combine_gpu_memory_percent(dedicated_used, dedicated_capacity, shared_used, shared_capacity)
         })();
         *guard = Some((Instant::now(), value));
         value
@@ -1401,6 +1456,16 @@ mod tests {
         assert_eq!(gpu_memory_percent(f64::NAN, 100), None);
         assert_eq!(gpu_memory_percent(512.0, 1024), Some(50.0));
         assert_eq!(gpu_memory_percent(2048.0, 1024), Some(100.0));
+        // Shared GPU memory is combined with dedicated memory by taking the busier pool.
+        assert_eq!(combine_gpu_memory_percent(0.0, 0, 0.0, 0), None);
+        assert_eq!(combine_gpu_memory_percent(512.0, 1024, 0.0, 0), Some(50.0));
+        assert_eq!(combine_gpu_memory_percent(256.0, 1024, 0.0, 8192), Some(25.0));
+        assert_eq!(combine_gpu_memory_percent(256.0, 1024, 6144.0, 8192), Some(75.0));
+        assert_eq!(combine_gpu_memory_percent(512.0, 1024, 2048.0, 8192), Some(50.0));
+        assert_eq!(combine_gpu_memory_percent(0.0, 0, 2048.0, 8192), Some(25.0));
+        assert_eq!(combine_gpu_memory_percent(f64::NAN, 1024, 2048.0, 8192), Some(25.0));
+        assert_eq!(combine_gpu_memory_percent(-1.0, 1024, 1024.0, 8192), Some(12.5));
+        assert_eq!(combine_gpu_memory_percent(512.0, 1024, 16384.0, 8192), Some(100.0));
         assert_eq!(nic_utilization_percent(&[]), None);
         assert_eq!(nic_utilization_percent(&[(0.0, 1_000_000_000.0)]), None);
         assert_eq!(nic_utilization_percent(&[(1_000_000.0, 0.0)]), None);

@@ -875,6 +875,10 @@ fn audio_near_live_ts_tail_tracks_growing_transport_stream() {
     assert!(tone_bytes.len() > 524_288, "tone TS must exceed the 512 KiB tail window: {}", tone_bytes.len());
     assert!(silence_bytes.len() > 524_288, "silence TS must exceed the 512 KiB tail window: {}", silence_bytes.len());
 
+    let count_tail_temps = || std::fs::read_dir(std::env::temp_dir())
+        .map(|rd| rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("oc-audio-tail-")).count())
+        .unwrap_or(0);
+    let temp_before = count_tail_temps();
     let mut e = CaptureEngine::new();
     let cid = e.add_channel("Growing TS", "SDI 1", opencapture_core::TriggerKind::Manual, 0).unwrap();
     put(&mut e, &format!("/api/channels/{cid}"), json!({"capture_out": tone_ts.to_string_lossy()})).0;
@@ -893,10 +897,15 @@ fn audio_near_live_ts_tail_tracks_growing_transport_stream() {
 
     // Append a tone segment again; the tail becomes non-silent once more.
     grown.extend_from_slice(&tone_bytes);
+    // Also append an incomplete trailing packet (in-progress writer); it must be dropped
+    // while the complete aligned packets still decode through ffmpeg stdin.
+    grown.extend_from_slice(&[0x47u8; 97]);
     std::fs::write(&tone_ts, &grown).unwrap();
     let (_, p3) = get(&mut e, &format!("/api/channels/{cid}/preview?now=102"));
     assert_eq!(p3["audio"]["source"], "media");
     assert!(p3["audio"]["levels"].as_array().unwrap().iter().all(|l| l["left"].as_u64().unwrap() > 20), "TS tail should be tone again: {p3}");
+    // The tracked temp dir must not gain `oc-audio-tail-*` sample files: the tail is piped.
+    assert_eq!(count_tail_temps(), temp_before, "TS tail analysis must not write temp files");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -1963,4 +1972,517 @@ fn action_editor_workflow_docs_filename_preview_and_tertiary_outputs() {
         let (st, out) = post(&mut e, "/api/filename/preview", bad.clone());
         assert_eq!(st, 400, "{bad} -> {out}");
     }
+}
+
+fn spawn_delayed_http_mock(delay_ms: u64, accepts: usize) -> (u16, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut accepted = 0usize;
+        while accepted < accepts && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    accepted += 1;
+                    std::thread::spawn(move || {
+                        let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(400)));
+                        let mut buf = [0u8; 1024];
+                        let _ = s.read(&mut buf);
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                        let _ = s.flush();
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn discontinuity_splitting_honors_policy_cooldown_abort_precedence_and_whole_tape() {
+    let tmp = std::env::temp_dir().join(format!("oc-disc-split-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut e = CaptureEngine::new();
+    let dir1 = tmp.join("split");
+    let (st, wf) = post(&mut e, "/api/workflows", json!({
+        "name": "Disc Flow", "source": "VTR 1", "trigger": "Manual", "actions": ["Tape"],
+        "outputs": [{"name": "Primary", "kind": "File", "template": "{base}.ts", "location": dir1.to_string_lossy()}],
+        "tape_action": {
+            "create_new_file_on_discontinuity": true, "abort_on_discontinuity": false,
+            "discontinuity_threshold": 2, "discontinuity_cooldown_enabled": true,
+            "discontinuity_cooldown_secs": 5, "ignore_discontinuity": false
+        }
+    }));
+    assert_eq!(st, 201, "{wf}");
+    let wid = wf["id"].as_u64().unwrap();
+    let (st, tape) = post(&mut e, "/api/tape/tapes", json!({"name": "Disc Reel"}));
+    assert_eq!(st, 201, "{tape}");
+    let tid = tape["id"].as_u64().unwrap();
+    let (st, clip) = post(&mut e, "/api/tape/clips", json!({
+        "tape_id": tid, "name": "Disc Clip", "mark_in": "01:00:00:00", "mark_out": "01:00:10:00"
+    }));
+    assert_eq!(st, 201, "{clip}");
+    let (st, cap) = post(&mut e, "/api/tape/capture/whole", json!({
+        "tape_id": tid, "workflow_id": wid, "clip_name": "Run"
+    }));
+    assert_eq!(st, 200, "{cap}");
+    assert_eq!(cap["state"], "Recording");
+    assert_eq!(cap["output_filename"], "Run.ts");
+    assert_eq!(cap["discontinuity_session"]["whole_tape"], true);
+    assert_eq!(cap["discontinuity_session"]["current_part"], 1);
+    assert_eq!(cap["clip"]["metadata"]["burn_in_enable"], "false");
+    let cid = cap["channel_id"].as_u64().unwrap();
+    let base = dir1.join("Run.ts");
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::write(&base, b"segment-one-bytes").unwrap();
+
+    // 1) Explicit discontinuity -> current output closes into part001 and part002 opens.
+    let (st, ev1) = post(&mut e, &format!("/api/channels/{cid}/discontinuity"), json!({"kind": "explicit", "at_epoch": 1000}));
+    assert_eq!(st, 200, "{ev1}");
+    assert_eq!(ev1["action"], "split");
+    assert_eq!(ev1["part"], 2);
+    assert_eq!(ev1["counters"]["splits"], 1);
+    assert_eq!(ev1["counters"]["events"], 1);
+    let part1 = dir1.join("Run_part001.ts");
+    let part2 = dir1.join("Run_part002.ts");
+    assert!(ev1["output_path"].as_str().unwrap().ends_with("Run_part002.ts"), "{ev1}");
+    assert_eq!(ev1["session"]["parts"].as_array().unwrap().len(), 2);
+    assert_eq!(ev1["session"]["parts"][0]["path"].as_str().unwrap(), part1.to_string_lossy());
+    assert_eq!(std::fs::read(&part1).unwrap(), b"segment-one-bytes", "closed part preserves captured bytes");
+    assert!(part2.is_file());
+    assert!(!base.exists(), "base path was rotated into part001");
+
+    // 2) Cooldown ignores a second qualifying event within 5 s.
+    let (st, ev2) = post(&mut e, &format!("/api/channels/{cid}/discontinuity"), json!({"kind": "explicit", "at_epoch": 1003}));
+    assert_eq!(st, 200, "{ev2}");
+    assert_eq!(ev2["action"], "cooldown_ignore");
+    assert_eq!(ev2["counters"]["cooldown_ignored"], 1);
+    assert_eq!(ev2["counters"]["splits"], 1);
+    assert!(!dir1.join("Run_part003.ts").exists());
+
+    // 3) Timecode advancing one frame -> zero skipped frames, below threshold 2, ignored.
+    let (st, ev3) = post(&mut e, &format!("/api/channels/{cid}/discontinuity"), json!({
+        "previous_timecode": "01:00:00:00", "timecode": "01:00:00:01", "at_epoch": 1010
+    }));
+    assert_eq!(st, 200, "{ev3}");
+    assert_eq!(ev3["action"], "ignore");
+    assert_eq!(ev3["reason"], "below_discontinuity_threshold");
+    assert_eq!(ev3["counters"]["ignored"], 1);
+
+    // 4) Timecode jump over 29 frames after cooldown -> next split part003.
+    let (st, ev4) = post(&mut e, &format!("/api/channels/{cid}/discontinuity"), json!({
+        "previous_timecode": "01:00:00:00", "timecode": "01:00:01:00", "at_epoch": 1020
+    }));
+    assert_eq!(st, 200, "{ev4}");
+    assert_eq!(ev4["action"], "split");
+    assert_eq!(ev4["part"], 3);
+    let part3 = dir1.join("Run_part003.ts");
+    assert!(part3.is_file(), "{ev4}");
+    let (st, sess) = get(&mut e, &format!("/api/channels/{cid}/discontinuity"));
+    assert_eq!(st, 200, "{sess}");
+    assert_eq!(sess["session"]["current_part"], 3);
+    assert_eq!(sess["session"]["parts"].as_array().unwrap().len(), 3);
+    assert_eq!(sess["counters"], json!({"events": 4, "splits": 2, "aborted": 0, "ignored": 1, "cooldown_ignored": 1}));
+    assert!(sess["session"]["current_path"].as_str().unwrap().ends_with("Run_part003.ts"));
+
+    // Split session survives snapshot save/restore.
+    let snap = e.snapshot_state();
+    let mut restored = CaptureEngine::new();
+    restored.restore_state(&snap).unwrap();
+    let rs = restored.console.discontinuity_session(cid as u32).unwrap();
+    assert_eq!((rs.current_part, rs.splits, rs.parts.len()), (3, 2, 3));
+
+    // 5) Abort takes precedence over Create New File for clip captures.
+    let dir2 = tmp.join("abort");
+    let (st, wf_abort) = post(&mut e, "/api/workflows", json!({
+        "name": "Abort Flow", "source": "VTR 2", "trigger": "Manual", "actions": ["Tape"],
+        "outputs": [{"name": "Primary", "kind": "File", "template": "{base}.ts", "location": dir2.to_string_lossy()}],
+        "tape_action": {"create_new_file_on_discontinuity": true, "abort_on_discontinuity": true, "discontinuity_threshold": 2}
+    }));
+    assert_eq!(st, 201, "{wf_abort}");
+    let wid_abort = wf_abort["id"].as_u64().unwrap();
+    let (_, tape2) = post(&mut e, "/api/tape/tapes", json!({"name": "Abort Reel"}));
+    let tid2 = tape2["id"].as_u64().unwrap();
+    let (_, clip2) = post(&mut e, "/api/tape/clips", json!({
+        "tape_id": tid2, "name": "Abort Clip", "mark_in": "02:00:00:00", "mark_out": "02:00:05:00"
+    }));
+    let (st, cap2) = post(&mut e, "/api/tape/capture/clips", json!({
+        "tape_id": tid2, "clip_ids": [clip2["id"]], "workflow_id": wid_abort, "base_name": "Aborted"
+    }));
+    assert_eq!(st, 200, "{cap2}");
+    let cid2 = cap2["channel_id"].as_u64().unwrap();
+    let base2 = dir2.join("Aborted.ts");
+    std::fs::create_dir_all(&dir2).unwrap();
+    std::fs::write(&base2, b"abort-base-bytes").unwrap();
+    let (st, ab) = post(&mut e, &format!("/api/channels/{cid2}/discontinuity"), json!({"kind": "explicit", "at_epoch": 2000}));
+    assert_eq!(st, 200, "{ab}");
+    assert_eq!(ab["action"], "abort");
+    assert_eq!(ab["state"], "Failed");
+    assert_eq!(ab["counters"]["aborted"], 1);
+    assert_eq!(ab["counters"]["splits"], 0);
+    assert!(base2.is_file() && !dir2.join("Aborted_part001.ts").exists(), "abort must not split");
+    assert_eq!(get(&mut e, &format!("/api/channels/{cid2}")).1["state"], "Failed");
+    assert_eq!(post(&mut e, &format!("/api/channels/{cid2}/discontinuity"), json!({})).0, 409);
+
+    // 6) Whole tape ignores Abort on Discontinuity, so Create New File still applies.
+    let dir3 = tmp.join("whole");
+    let (st, wf_whole) = post(&mut e, "/api/workflows", json!({
+        "name": "Whole Abort Flow", "source": "VTR 3", "trigger": "Manual", "actions": ["Tape"],
+        "outputs": [{"name": "Primary", "kind": "File", "template": "{base}.ts", "location": dir3.to_string_lossy()}],
+        "tape_action": {"create_new_file_on_discontinuity": true, "abort_on_discontinuity": true, "discontinuity_threshold": 2}
+    }));
+    assert_eq!(st, 201, "{wf_whole}");
+    let (st, cap3) = post(&mut e, "/api/tape/capture/whole", json!({
+        "tape_id": tid2, "workflow_id": wf_whole["id"], "clip_name": "WholeRun"
+    }));
+    assert_eq!(st, 200, "{cap3}");
+    let cid3 = cap3["channel_id"].as_u64().unwrap();
+    let base3 = dir3.join("WholeRun.ts");
+    std::fs::create_dir_all(&dir3).unwrap();
+    std::fs::write(&base3, b"whole-base").unwrap();
+    let (st, evw) = post(&mut e, &format!("/api/channels/{cid3}/discontinuity"), json!({"kind": "explicit", "at_epoch": 3000}));
+    assert_eq!(st, 200, "{evw}");
+    assert_eq!(evw["action"], "split");
+    assert_eq!(evw["whole_tape_abort_ignored"], true);
+    assert_eq!(std::fs::read(dir3.join("WholeRun_part001.ts")).unwrap(), b"whole-base");
+    assert_eq!(get(&mut e, &format!("/api/channels/{cid3}")).1["state"], "Recording");
+
+    // 7) Ignore Discontinuity suppresses splitting and counts the ignored event.
+    let dir4 = tmp.join("ignore");
+    let (st, wf_ignore) = post(&mut e, "/api/workflows", json!({
+        "name": "Ignore Flow", "source": "VTR 4", "trigger": "Manual", "actions": ["Tape"],
+        "outputs": [{"name": "Primary", "kind": "File", "template": "{base}.ts", "location": dir4.to_string_lossy()}],
+        "tape_action": {"create_new_file_on_discontinuity": true, "ignore_discontinuity": true, "discontinuity_threshold": 2}
+    }));
+    assert_eq!(st, 201, "{wf_ignore}");
+    let (st, cap4) = post(&mut e, "/api/tape/capture/whole", json!({
+        "tape_id": tid2, "workflow_id": wf_ignore["id"], "clip_name": "IgnoredRun"
+    }));
+    assert_eq!(st, 200, "{cap4}");
+    let cid4 = cap4["channel_id"].as_u64().unwrap();
+    let (st, evi) = post(&mut e, &format!("/api/channels/{cid4}/discontinuity"), json!({"kind": "explicit", "at_epoch": 4000}));
+    assert_eq!(st, 200, "{evi}");
+    assert_eq!(evi["action"], "ignore");
+    assert_eq!(evi["reason"], "ignore_discontinuity");
+    assert_eq!(evi["counters"]["ignored"], 1);
+    assert_eq!(evi["counters"]["splits"], 0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn burn_in_renders_via_drawtext_tape_media_and_reports_availability_errors() {
+    use std::process::Command;
+    let tmp = std::env::temp_dir().join(format!("oc-burnin-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let ffmpeg = std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
+    let input = tmp.join("input.mp4");
+    let st = Command::new(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=1",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1",
+            "-t", "1", "-c:v", "mpeg4", "-q:v", "5", "-c:a", "aac"])
+        .arg(&input)
+        .status()
+        .expect("ffmpeg available");
+    assert!(st.success(), "generate burn-in input media");
+
+    let mut e = CaptureEngine::new();
+    let (st, wf) = post(&mut e, "/api/workflows", json!({
+        "name": "Burn Flow", "source": "VTR 9", "trigger": "Manual", "actions": ["Tape"],
+        "outputs": [{"name": "Primary", "kind": "File", "template": "{base}.ts", "location": tmp.to_string_lossy()}],
+        "burn_in": {
+            "enable": true, "x_position": 12, "y_position": 18, "font_size": 28,
+            "text_color": "Yellow", "background_color": "Black", "transparency": 0.75
+        }
+    }));
+    assert_eq!(st, 201, "{wf}");
+    let wid = wf["id"].as_u64().unwrap();
+    let font_ok = opencapture_core::burn_in::find_burn_in_font().is_some()
+        && opencapture_core::burn_in::ffmpeg_has_drawtext().unwrap_or(false);
+    let output = tmp.join("burn.mp4");
+    let (st, res) = post(&mut e, "/api/burn-in/render", json!({
+        "input": input.to_string_lossy(), "output": output.to_string_lossy(),
+        "workflow_id": wid, "text": "01:23:45:12", "duration_secs": 0.6
+    }));
+    if font_ok {
+        assert_eq!(st, 200, "{res}");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["applied"], true);
+        assert!(output.is_file() && res["size_bytes"].as_u64().unwrap() > 0);
+        let filter = res["filter"].as_str().unwrap();
+        assert!(filter.contains("drawtext"), "{filter}");
+        assert!(filter.contains("fontsize=28"), "{filter}");
+        assert!(filter.contains("x=12:y=18"), "{filter}");
+        assert!(filter.contains("fontcolor=yellow@0.750"), "{filter}");
+        assert!(filter.contains("boxcolor=black@0.750"), "{filter}");
+        assert!(filter.contains("text='01\\:23\\:45\\:12'"), "{filter}");
+        // Rendered frame pixels differ from the source frame (burn-in is actually painted).
+        let frame_md5 = |path: &std::path::Path| -> String {
+            let out = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-loglevel", "error", "-i"]).arg(path)
+                .args(["-frames:v", "1", "-f", "framemd5", "-"])
+                .output().expect("ffmpeg framemd5");
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let in_md5 = frame_md5(&input);
+        let out_md5 = frame_md5(&output);
+        assert!(!in_md5.trim().is_empty() && !out_md5.trim().is_empty());
+        assert_ne!(in_md5, out_md5, "burned-in frame must differ from the unmodified frame");
+
+        // Tape capture applies burn-in when media_input exists and keeps the metadata plan.
+        let (st, tape) = post(&mut e, "/api/tape/tapes", json!({"name": "Burn Reel"}));
+        assert_eq!(st, 201, "{tape}");
+        let tid = tape["id"].as_u64().unwrap();
+        let (st, clip) = post(&mut e, "/api/tape/clips", json!({
+            "tape_id": tid, "name": "Burn Clip", "mark_in": "00:00:00:00", "mark_out": "00:00:05:00"
+        }));
+        assert_eq!(st, 201, "{clip}");
+        let burn_ts = tmp.join("tape_burn.ts");
+        let (st, cap) = post(&mut e, "/api/tape/capture/whole", json!({
+            "tape_id": tid, "workflow_id": wid, "clip_name": "BurnTake",
+            "media_input": input.to_string_lossy(), "burn_in_output": burn_ts.to_string_lossy(),
+            "burn_in_text": "00:00:10:00", "burn_in_duration_secs": 0.5
+        }));
+        assert_eq!(st, 200, "{cap}");
+        assert_eq!(cap["burn_in_plan"]["applied"], true, "{cap}");
+        assert_eq!(cap["burn_in_render"]["applied"], true, "{cap}");
+        assert_eq!(cap["burn_in_render"]["output"].as_str().unwrap(), burn_ts.to_string_lossy());
+        assert!(burn_ts.is_file() && burn_ts.metadata().unwrap().len() > 0);
+        assert_eq!(cap["clip"]["metadata"]["burn_in_enable"], "true");
+        assert_eq!(cap["clip"]["metadata"]["burn_in_font_size"], "28");
+        // Finish the first take so the workflow channel can start a second whole tape capture.
+        let cid1 = cap["channel_id"].as_u64().unwrap();
+        assert_eq!(post(&mut e, &format!("/api/channels/{cid1}/stop"), json!({})).0, 200);
+        assert_eq!(post(&mut e, &format!("/api/channels/{cid1}/complete"), json!({})).0, 200);
+        assert_eq!(post(&mut e, &format!("/api/channels/{cid1}/reset"), json!({})).0, 200);
+        // A run without media input keeps a metadata-only burn-in plan.
+        let (st, cap_plain) = post(&mut e, "/api/tape/capture/whole", json!({
+            "tape_id": tid, "workflow_id": wid, "clip_name": "NoMediaTake"
+        }));
+        assert_eq!(st, 200, "{cap_plain}");
+        assert_eq!(cap_plain["burn_in_plan"]["applied"], false);
+        assert_eq!(cap_plain["burn_in_plan"]["reason"], "no media input supplied");
+        assert!(cap_plain.get("burn_in_render").is_none());
+        assert_eq!(cap_plain["clip"]["metadata"]["burn_in_enable"], "true");
+        // Preview carries the metadata plan even with no media input.
+        let pcid = cap_plain["channel_id"].as_u64().unwrap();
+        let (_, prev) = get(&mut e, &format!("/api/channels/{pcid}/preview?now=100"));
+        assert_eq!(prev["burn_in"]["enable"], true);
+        assert_eq!(prev["burn_in_plan"]["applied"], false);
+    } else {
+        assert_eq!(st, 400, "{res}");
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["skipped"], true);
+        assert!(res["error"].as_str().unwrap().contains("burn-in unavailable"), "{res}");
+    }
+
+    // Explicit errors independent of font availability.
+    let (st, r404) = post(&mut e, "/api/burn-in/render", json!({
+        "input": input.to_string_lossy(), "workflow_id": 999
+    }));
+    assert_eq!(st, 404, "{r404}");
+    let (st, rdis) = post(&mut e, "/api/burn-in/render", json!({
+        "input": input.to_string_lossy(), "burn_in": {"enable": false}
+    }));
+    assert_eq!(st, 400, "{rdis}");
+    assert_eq!(rdis["skipped"], true);
+    assert!(rdis["error"].as_str().unwrap().contains("disabled"));
+    let (st, _) = post(&mut e, "/api/burn-in/render", json!({"workflow_id": wid}));
+    assert_eq!(st, 400);
+    let (st, _) = post(&mut e, "/api/burn-in/render", json!({"input": tmp.join("missing.mp4").to_string_lossy(), "workflow_id": wid}));
+    assert_eq!(st, 400);
+    assert_eq!(post(&mut e, "/api/burn-in/render", json!({"input": input.to_string_lossy()})).0, 400);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn group_probe_scheduler_runs_concurrently_and_bounds_parallelism() {
+    use opencapture_core::http::GroupProbeScheduler;
+    use std::time::{Duration, Instant};
+
+    // 4 delayed HTTP peers: serial probing would take ~4*250 ms; concurrent probing ~250 ms.
+    let (port, handle) = spawn_delayed_http_mock(250, 4);
+    let mut e = CaptureEngine::new();
+    for i in 0..4 {
+        let (st, g) = post(&mut e, "/api/groups", json!({
+            "name": format!("BG {i}"), "address": "127.0.0.1", "port": port,
+            "probe_mode": "http", "probe_interval_secs": 5
+        }));
+        assert_eq!(st, 201, "{g}");
+    }
+    let mut sched = GroupProbeScheduler::new(4);
+    let started = Instant::now();
+    let dispatched = sched.dispatch_due(&e, 1_000, 1_500);
+    assert_eq!(dispatched.len(), 4, "all due groups dispatched together");
+    assert!(started.elapsed() < Duration::from_millis(150), "dispatch must not block on network I/O");
+    assert_eq!(sched.in_flight(), 4);
+    // In-flight groups are not dispatched twice while probes are running.
+    assert!(sched.dispatch_due(&e, 1_000, 1_500).is_empty());
+    assert!(e.console.group_probes.is_empty(), "results arrive asynchronously");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut updated: Vec<u32> = Vec::new();
+    while updated.len() < 4 && Instant::now() < deadline {
+        updated.extend(sched.drain_results(&mut e));
+        if updated.len() < 4 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(updated.len(), 4, "all four background probes completed");
+    assert_eq!(sched.in_flight(), 0);
+    assert!(elapsed < Duration::from_millis(750), "probes must overlap: elapsed {elapsed:?}");
+    for g in &e.groups {
+        let p = e.console.group_probes.get(&g.id).expect("probe cached");
+        assert!(p.reachable);
+        assert_eq!(p.method, "http");
+        assert_eq!(p.mode, "http");
+    }
+    let last = e.console.group_probes.values().next().unwrap().probed_at_epoch;
+    assert!(sched.dispatch_due(&e, last + 4, 1_500).is_empty(), "poll interval not yet elapsed");
+    handle.join().unwrap();
+
+    // max_parallel bounds how many workers run at once; remaining due groups follow after drain.
+    let (port2, handle2) = spawn_delayed_http_mock(80, 5);
+    let mut e2 = CaptureEngine::new();
+    for i in 0..5 {
+        let (st, g) = post(&mut e2, "/api/groups", json!({
+            "name": format!("Bounded {i}"), "address": "127.0.0.1", "port": port2,
+            "probe_mode": "http", "probe_interval_secs": 5
+        }));
+        assert_eq!(st, 201, "{g}");
+    }
+    let mut s2 = GroupProbeScheduler::new(2);
+    let first = s2.dispatch_due(&e2, 1_000, 1_000);
+    assert_eq!(first.len(), 2, "bounded to max_parallel");
+    assert_eq!(s2.in_flight(), 2);
+    assert!(s2.dispatch_due(&e2, 1_000, 1_000).is_empty(), "still at max_parallel");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = 0usize;
+    while seen < 5 && Instant::now() < deadline {
+        let u = s2.drain_results(&mut e2);
+        if !u.is_empty() {
+            seen += u.len();
+            if seen < 5 {
+                let more = s2.dispatch_due(&e2, 1_000, 1_000);
+                assert!(more.len() <= 2);
+                assert!(s2.in_flight() <= 2);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert_eq!(seen, 5, "all bounded batches completed");
+    assert_eq!(s2.in_flight(), 0);
+    handle2.join().unwrap();
+}
+
+#[test]
+fn legacy_output_configurations_convert_sync_with_templates() {
+    let mut e = CaptureEngine::new();
+    let doc = json!({
+        "name": "Legacy Flow", "source": "SDI 7", "trigger": "Manual", "actions": ["Capture"],
+        "outputs": [
+            {"name": "Primary", "kind": "File", "template": "{base}.mp4", "location": "/media/out", "config_name": "Legacy MP4"},
+            {"name": "Secondary", "kind": "File", "template": "{base}_proxy.ts", "location": "/media/out", "config_name": "Legacy TS"}
+        ],
+        "output_configurations": [
+            {"name": "Legacy MP4", "container": "mp4", "video_codec": "h264", "audio_codec": "aac"},
+            {"name": "Legacy TS", "container": "ts", "video_codec": "mpeg2video", "audio_codec": "mp2"}
+        ]
+    });
+    let (st, created) = post(&mut e, "/api/workflows", doc.clone());
+    assert_eq!(st, 201, "{created}");
+    let wid = created["id"].as_u64().unwrap();
+    assert_eq!(created["workflow"]["output_configurations"].as_array().unwrap().len(), 2);
+
+    // Convert legacy configs to templates, link matching outputs, clear the inline list.
+    let (st, conv) = post(&mut e, &format!("/api/output-templates/from-workflow/{wid}"), json!({"clear_legacy": true}));
+    assert_eq!(st, 200, "{conv}");
+    assert_eq!(conv["ok"], true);
+    assert_eq!(conv["created"].as_array().unwrap().len(), 2);
+    assert_eq!(conv["existing"].as_array().unwrap().len(), 0);
+    assert_eq!(conv["linked_outputs"], json!(["Primary", "Secondary"]));
+    assert_eq!(conv["output_configurations_cleared"], true);
+    let templates = conv["templates"].as_array().unwrap();
+    assert_eq!(templates.len(), 2);
+    let mp4 = templates.iter().find(|t| t["name"] == "Legacy MP4").unwrap();
+    let ts = templates.iter().find(|t| t["name"] == "Legacy TS").unwrap();
+    let mp4_id = mp4["id"].as_u64().unwrap();
+    let ts_id = ts["id"].as_u64().unwrap();
+    assert_eq!(mp4["container"], "mp4");
+    assert_eq!(mp4["video_codec"], "h264");
+    assert_eq!(mp4["audio_codec"], "aac");
+    assert_eq!(ts["container"], "ts");
+    assert_eq!(conv["workflow"]["outputs"][0]["template_id"], mp4_id);
+    assert_eq!(conv["workflow"]["outputs"][1]["template_id"], ts_id);
+    assert_eq!(conv["workflow"]["output_configurations"], json!([]));
+    let (_, wf_after) = get(&mut e, &format!("/api/workflows/{wid}"));
+    assert_eq!(wf_after["outputs"][0]["template_id"], mp4_id);
+    assert_eq!(wf_after["output_configurations"], json!([]));
+
+    // Editing the template updates what a run preview reports for the linked output (sync).
+    let (st, upd) = put(&mut e, &format!("/api/output-templates/{mp4_id}"), json!({
+        "video_bitrate": "14M", "resolution": "1280x720", "audio_channels": 4
+    }));
+    assert_eq!(st, 200, "{upd}");
+    let (st, run) = post(&mut e, &format!("/api/workflows/{wid}/run"), json!({"base_name": "LegacyRun"}));
+    assert_eq!(st, 200, "{run}");
+    let cid = run["channel_id"].as_u64().unwrap();
+    let (_, prev) = get(&mut e, &format!("/api/channels/{cid}/preview?now=100"));
+    assert_eq!(prev["outputs"]["primary"]["template_id"], mp4_id);
+    assert_eq!(prev["outputs"]["primary"]["output_template"]["video_bitrate"], "14M");
+    assert_eq!(prev["outputs"]["primary"]["output_template"]["resolution"], "1280x720");
+    assert_eq!(prev["outputs"]["primary"]["output_template"]["audio_channels"], 4);
+    assert_eq!(prev["outputs"]["secondary"]["template_id"], ts_id);
+    assert_eq!(prev["outputs"]["secondary"]["output_template"]["container"], "ts");
+
+    // Converting again with no legacy list is a no-op; existing templates are reused.
+    let (st, again) = post(&mut e, &format!("/api/output-templates/from-workflow/{wid}"), json!({}));
+    assert_eq!(st, 200, "{again}");
+    assert_eq!(again["created"].as_array().unwrap().len(), 0);
+    assert_eq!(again["existing"].as_array().unwrap().len(), 0);
+    assert_eq!(again["had_legacy_configurations"], false);
+    assert_eq!(again["output_configurations_cleared"], false);
+
+    // A second workflow with mixed existing/new legacy configs and clear_legacy=false.
+    let doc2 = json!({
+        "name": "Legacy Flow Two", "source": "SDI 8", "trigger": "Manual", "actions": ["Capture"],
+        "outputs": [{"name": "Primary", "kind": "File", "template": "{base}.mp4", "location": "/media/out2", "config_name": "legacy mp4"}],
+        "output_configurations": [
+            {"name": "Legacy MP4", "container": "mp4", "video_codec": "h264", "audio_codec": "aac"},
+            {"name": "Legacy MOV", "container": "mov", "video_codec": "mpeg2video", "audio_codec": "pcm_s16le"}
+        ]
+    });
+    let (st, wf2) = post(&mut e, "/api/workflows", doc2);
+    assert_eq!(st, 201, "{wf2}");
+    let wid2 = wf2["id"].as_u64().unwrap();
+    let (st, conv2) = post(&mut e, &format!("/api/output-templates/from-workflow/{wid2}"), json!({"clear_legacy": false}));
+    assert_eq!(st, 200, "{conv2}");
+    assert_eq!(conv2["created"].as_array().unwrap().len(), 1);
+    assert_eq!(conv2["created"][0]["name"], "Legacy MOV");
+    assert_eq!(conv2["existing"].as_array().unwrap().len(), 1);
+    assert_eq!(conv2["existing"][0]["name"], "Legacy MP4");
+    assert_eq!(conv2["linked_outputs"], json!(["Primary"]));
+    // Matching is case-insensitive, and the legacy list is retained when clear_legacy is false.
+    assert_eq!(conv2["workflow"]["outputs"][0]["template_id"], mp4_id);
+    assert_eq!(conv2["workflow"]["output_configurations"].as_array().unwrap().len(), 2);
+    assert_eq!(conv2["output_configurations_cleared"], false);
+    let (st, listed) = get(&mut e, "/api/output-templates");
+    assert_eq!(st, 200);
+    assert_eq!(listed["count"], 3);
+
+    // Validation and error cases.
+    assert_eq!(post(&mut e, "/api/output-templates/from-workflow/999", json!({})).0, 404);
+    assert_eq!(post(&mut e, "/api/output-templates/from-workflow/abc", json!({})).0, 400);
+    assert_eq!(post(&mut e, &format!("/api/output-templates/from-workflow/{wid2}"), json!({"clear_legacy": "yes"})).0, 400);
+    assert_eq!(post(&mut e, &format!("/api/output-templates/from-workflow/{wid2}"), json!([])).0, 400);
 }

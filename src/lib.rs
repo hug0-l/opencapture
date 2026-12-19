@@ -1,6 +1,7 @@
 //! OpenCapture core: clean-room reimplementation of the the original capture platform-class suite.
 #![recursion_limit = "512"]
 pub mod assemble;
+pub mod burn_in;
 pub mod capture_mode;
 pub mod console;
 pub mod dai;

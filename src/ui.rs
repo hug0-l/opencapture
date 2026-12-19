@@ -318,6 +318,8 @@ mod tests {
             "renderTapeResumePrompt", "runTapeAction", "loadWorkflowIntoActionEditor",
             "refreshOutputPatternPreview", "buildOutputEditor",
             "'/api/output-templates'", "loadOutputTemplates", "refreshOutputTemplateSelects",
+            "'/api/output-templates/from-workflow/'", "refreshLegacyConfigSelect", "ot-legacy-import",
+            "'/api/burn-in/render'", "ae-burn-render", "msg-burn-in",
             "template_id", "'cancel'", "probe_mode", "probe_interval_secs", "fallback",
         ] {
             assert!(APP_JS.contains(token), "follow-up console JS missing {token}");
@@ -327,6 +329,8 @@ mod tests {
             "ot-video-bitrate", "ot-resolution", "ot-audio-codec", "ot-audio-bitrate",
             "ot-audio-channels", "ot-save", "ot-body", "ot-count", "btn-tape-cancel-run",
             "group-probe-mode", "group-probe-interval",
+            "ot-legacy-workflow", "ot-legacy-clear", "ot-legacy-import", "ot-legacy-preview",
+            "ae-burn-media", "ae-burn-output", "ae-burn-text", "ae-burn-render", "msg-burn-in",
         ] {
             assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "final follow-up UI missing control {id}");
         }
@@ -334,6 +338,7 @@ mod tests {
             "Output Configurations", "Config Name", "Video Codec", "Video Bitrate",
             "Resolution (WIDTHxHEIGHT)", "Audio Codec", "Audio Bitrate", "Audio Channels",
             "Probe Mode", "Probe Poll Interval", "Cancel Run", "GET /live/Test",
+            "Legacy Inline Configurations", "Convert to Templates", "Render Burn-in",
         ] {
             assert!(INDEX_HTML.contains(label), "final follow-up UI missing label {label}");
         }

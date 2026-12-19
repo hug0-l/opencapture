@@ -5,13 +5,95 @@
 //! - Tape Capture tapes, clips (Mark In/Out, Duration/Duration Lock, Metadata/Log), clip
 //!   stitch order, CSV EDL import/export;
 //! - persisted resource report state used by Notification Settings warnings.
+/// One file part produced by discontinuity output splitting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitPart {
+    pub index: u32,
+    pub path: String,
+    pub created_at_epoch: u64,
+}
+
+impl SplitPart {
+    pub fn to_json(&self) -> Value {
+        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        json!({ "index": self.index, "path": self.path, "size_bytes": size, "created_at_epoch": self.created_at_epoch })
+    }
+}
+
+/// Per-channel capture output splitting session driven by discontinuity events and the
+/// bound workflow's Tape Action Settings (`Create New File on Discontinuity` /
+/// `Abort on Discontinuity` precedence and cooldown/threshold policy).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscontinuitySession {
+    pub channel_id: u32,
+    pub job_id: Option<u64>,
+    pub base_output: String,
+    pub current_path: String,
+    /// Number of the currently open part (1-based).
+    pub current_part: u32,
+    pub parts: Vec<SplitPart>,
+    pub whole_tape: bool,
+    pub events: u32,
+    pub splits: u32,
+    pub aborted: u32,
+    pub ignored: u32,
+    pub cooldown_ignored: u32,
+    pub last_discontinuity_epoch: Option<f64>,
+    pub status: String,
+}
+
+impl DiscontinuitySession {
+    pub fn counters_json(&self) -> Value {
+        json!({
+            "events": self.events,
+            "splits": self.splits,
+            "aborted": self.aborted,
+            "ignored": self.ignored,
+            "cooldown_ignored": self.cooldown_ignored,
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "channel_id": self.channel_id,
+            "job_id": self.job_id,
+            "base_output": self.base_output,
+            "current_path": self.current_path,
+            "current_part": self.current_part,
+            "whole_tape": self.whole_tape,
+            "status": self.status,
+            "last_discontinuity_epoch": self.last_discontinuity_epoch,
+            "parts": self.parts.iter().map(SplitPart::to_json).collect::<Vec<_>>(),
+            "counters": self.counters_json(),
+            "splits": self.splits,
+            "aborted": self.aborted,
+            "ignored": self.ignored,
+            "cooldown_ignored": self.cooldown_ignored,
+        })
+    }
+}
+
+/// Part path naming: `<base stem>_part001<ext>`, `<base stem>_part002<ext>`, ...
+pub fn split_part_path(base: &Path, part: u32) -> PathBuf {
+    let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("capture");
+    let ext = base.extension().and_then(|s| s.to_str());
+    let name = match ext {
+        Some(ext) if !ext.is_empty() => format!("{stem}_part{part:03}.{ext}"),
+        _ => format!("{stem}_part{part:03}"),
+    };
+    match base.parent() {
+        Some(parent) => parent.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
 
 use serde_json::{json, Value};
 
@@ -38,7 +120,6 @@ const AUDIO_PROCESS_TIMEOUT_MS: u64 = 2_500;
 /// trailing 512 KiB window of growing transport-stream outputs.
 const AUDIO_CACHE_TTL_MS: u64 = 250;
 const AUDIO_TAIL_WINDOW_BYTES: u64 = 512 * 1024;
-static AUDIO_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Audio readings derived from a real media file (tail window for growing outputs).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -656,22 +737,21 @@ fn pcm16_to_pairs(bytes: &[u8], channels: usize) -> Result<Vec<(u64, u64)>, Stri
     Ok(pairs)
 }
 
-fn analyze_media_file(path: &Path, tail_seek: bool) -> Result<Vec<(u64, u64)>, String> {
-    let ffmpeg = std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
-    let mut cmd = Command::new(&ffmpeg);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-    if tail_seek {
-        cmd.args(["-sseof", "-1"]);
-    }
-    cmd.args(["-t", "1", "-i"])
-        .arg(path)
-        .args([
-            "-vn", "-ac", "2", "-ar", &AUDIO_SAMPLE_RATE.to_string(), "-f", "s16le", "-",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+/// Run an ffmpeg process that emits stereo 16-bit PCM on stdout. When `stdin_data` is
+/// provided the bytes are streamed to the child's stdin pipe on a writer thread (no temp
+/// file), which is how transport-stream tails are fed to ffmpeg (`-i pipe:0`).
+fn run_ffmpeg_pcm(mut cmd: Command, stdin_data: Option<Vec<u8>>) -> Result<Vec<(u64, u64)>, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut child = cmd.spawn().map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+    let stdin = child.stdin.take();
+    let writer = match (stdin, stdin_data) {
+        (Some(mut pipe), Some(data)) => Some(std::thread::spawn(move || {
+            let _ = pipe.write_all(&data);
+            let _ = pipe.flush();
+        })),
+        _ => None,
+    };
     let stdout = child.stdout.take().ok_or_else(|| "ffmpeg stdout unavailable".to_string())?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::with_capacity(AUDIO_MAX_BYTES.min(128 * 1024));
@@ -699,12 +779,30 @@ fn analyze_media_file(path: &Path, tail_seek: bool) -> Result<Vec<(u64, u64)>, S
         }
     }
     let bytes = reader.join().unwrap_or_default();
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
     if let Some(st) = status {
         if !st.success() {
             return Err("ffmpeg audio decode failed".into());
         }
     }
     pcm16_to_pairs(&bytes, 2)
+}
+
+fn analyze_media_file(path: &Path, tail_seek: bool) -> Result<Vec<(u64, u64)>, String> {
+    let ffmpeg = std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if tail_seek {
+        cmd.args(["-sseof", "-1"]);
+    }
+    cmd.args(["-t", "1", "-i"])
+        .arg(path)
+        .args([
+            "-vn", "-ac", "2", "-ar", &AUDIO_SAMPLE_RATE.to_string(), "-f", "s16le", "-",
+        ]);
+    run_ffmpeg_pcm(cmd, None)
 }
 
 fn analyze_wav_tail(path: &Path, file_size: u64) -> Result<Vec<(u64, u64)>, String> {
@@ -804,6 +902,30 @@ fn is_mpeg_ts(path: &Path, size: u64) -> bool {
     true
 }
 
+/// Trim a growing transport-stream tail window to complete, sync-aligned 188-byte packets.
+/// A trailing partial packet from an in-progress writer is dropped; an unaligned leading
+/// prefix (rotated/concatenated input) is skipped up to the first sync byte.
+fn prepare_ts_tail_window(buf: &mut Vec<u8>) -> Result<(), String> {
+    if buf.is_empty() {
+        return Err("ts tail has no complete packets".into());
+    }
+    // An unaligned leading prefix (rotated/concatenated input) is skipped up to the first
+    // sync byte before trimming a trailing partial packet.
+    let sync = buf[..188.min(buf.len())]
+        .iter()
+        .position(|b| *b == 0x47)
+        .ok_or_else(|| "ts tail contains no sync-aligned packets".to_string())?;
+    if sync > 0 {
+        buf.drain(..sync);
+    }
+    let complete_bytes = buf.len() - (buf.len() % 188);
+    if complete_bytes < 188 {
+        return Err("ts tail has no complete packets".into());
+    }
+    buf.truncate(complete_bytes);
+    Ok(())
+}
+
 fn analyze_ts_tail(path: &Path, size: u64) -> Result<Vec<(u64, u64)>, String> {
     if size <= AUDIO_TAIL_WINDOW_BYTES {
         return analyze_media_file(path, false);
@@ -826,15 +948,17 @@ fn analyze_ts_tail(path: &Path, size: u64) -> Result<Vec<(u64, u64)>, String> {
         return Err("no bytes read from ts tail".into());
     }
     buf.truncate(filled);
-    let tmp = std::env::temp_dir().join(format!(
-        "oc-audio-tail-{}-{}.ts",
-        std::process::id(),
-        AUDIO_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&tmp, &buf).map_err(|e| format!("write ts tail sample: {e}"))?;
-    let res = analyze_media_file(&tmp, false);
-    let _ = std::fs::remove_file(&tmp);
-    res
+    prepare_ts_tail_window(&mut buf)?;
+    // Stream the aligned tail window directly into ffmpeg via stdin (`-i pipe:0`) so no
+    // temporary file is written next to or outside the capture output.
+    let ffmpeg = std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args([
+        "-hide_banner", "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0",
+        "-t", "1", "-vn", "-ac", "2", "-ar", &AUDIO_SAMPLE_RATE.to_string(),
+        "-f", "s16le", "-",
+    ]);
+    run_ffmpeg_pcm(cmd, Some(buf))
 }
 
 fn analyze_near_live(path: &Path, size: u64) -> Result<Vec<(u64, u64)>, String> {
@@ -1039,6 +1163,9 @@ pub fn preview_json(
         .map(|(k, v)| json!({"name": k, "value": v}))
         .collect();
     let st_state = if c.state == ChannelState::Failed { "failure" } else { "live" };
+    let wf = engine.workflows.iter().find(|w| w.name == c.name);
+    let burn_in_plan = wf.map(|w| crate::burn_in::plan_json(&w.burn_in, false, "metadata-only (preview has no media input)"));
+    let burn_in_settings = wf.map(|w| w.burn_in.to_json());
     let slate = format!(
         "/api/channels/{}/slate.svg?v={}-{}",
         c.id,
@@ -1091,6 +1218,8 @@ pub fn preview_json(
             "captions": if source_upper.contains("SDI") { "CEA-608/708" } else { "None" },
             "color_space": "Rec.709",
         },
+        "burn_in": burn_in_settings,
+        "burn_in_plan": burn_in_plan,
         "preview": {
             "thumbnail_url": slate,
             "slate_url": slate,
@@ -1313,6 +1442,7 @@ pub struct ConsoleState {
     pub tape_runs: Vec<TapeCaptureRun>,
     pub output_templates: Vec<OutputTemplate>,
     pub group_probes: BTreeMap<u32, GroupProbe>,
+    pub discontinuity_sessions: BTreeMap<u32, DiscontinuitySession>,
     next_tape_id: u32,
     next_clip_id: u32,
     next_run_id: u64,
@@ -1353,6 +1483,63 @@ impl ConsoleState {
         Some(self.output_templates.remove(pos))
     }
 
+    pub fn discontinuity_session(&self, channel_id: u32) -> Option<&DiscontinuitySession> {
+        self.discontinuity_sessions.get(&channel_id)
+    }
+
+    /// Start a fresh per-channel discontinuity splitting session for a capture run.
+    pub fn reset_discontinuity_session(
+        &mut self,
+        channel_id: u32,
+        job_id: Option<u64>,
+        base_output: &str,
+        whole_tape: bool,
+    ) -> &mut DiscontinuitySession {
+        self.discontinuity_sessions.insert(
+            channel_id,
+            DiscontinuitySession {
+                channel_id,
+                job_id,
+                base_output: base_output.to_string(),
+                current_path: base_output.to_string(),
+                current_part: 1,
+                parts: Vec::new(),
+                whole_tape,
+                events: 0,
+                splits: 0,
+                aborted: 0,
+                ignored: 0,
+                cooldown_ignored: 0,
+                last_discontinuity_epoch: None,
+                status: "recording".to_string(),
+            },
+        );
+        self.discontinuity_sessions.get_mut(&channel_id).unwrap()
+    }
+
+    /// Return the active session, resetting it if absent or if a previous session ended.
+    pub fn ensure_discontinuity_session(
+        &mut self,
+        channel_id: u32,
+        job_id: Option<u64>,
+        base_output: &str,
+        whole_tape: bool,
+    ) -> &mut DiscontinuitySession {
+        let reset = match self.discontinuity_sessions.get(&channel_id) {
+            None => true,
+            Some(s) => s.status == "aborted" || s.status == "stopped" || s.base_output != base_output,
+        };
+        if reset {
+            self.reset_discontinuity_session(channel_id, job_id, base_output, whole_tape)
+        } else {
+            let s = self.discontinuity_sessions.get_mut(&channel_id).unwrap();
+            if job_id.is_some() {
+                s.job_id = job_id;
+            }
+            s
+        }
+    }
+
     /// Persisted console snapshot (tapes/clips/runs/templates/options/probes).
     pub fn snapshot_json(&self) -> Value {
         let clips: Vec<Value> = self.clips.iter().map(|c| c.to_json(None)).collect();
@@ -1366,6 +1553,10 @@ impl ConsoleState {
         for (gid, probe) in &self.group_probes {
             probes.insert(gid.to_string(), probe.to_json());
         }
+        let mut splits = serde_json::Map::new();
+        for (cid, session) in &self.discontinuity_sessions {
+            splits.insert(cid.to_string(), session.to_json());
+        }
         json!({
             "tapes": self.tapes.iter().map(|t| t.to_json()).collect::<Vec<_>>(),
             "clips": clips,
@@ -1374,6 +1565,7 @@ impl ConsoleState {
             "output_templates": templates,
             "channel_options": options,
             "group_probes": probes,
+            "discontinuity_sessions": splits,
             "next_tape_id": self.next_tape_id,
             "next_clip_id": self.next_clip_id,
             "next_run_id": self.next_run_id,
@@ -1515,6 +1707,43 @@ impl ConsoleState {
                     };
                     next.group_probes.insert(id, probe);
                 }
+            }
+        }
+        if let Some(Value::Object(map)) = o.get("discontinuity_sessions") {
+            for (cid, sv) in map {
+                let (Ok(id), Some(so)) = (cid.parse::<u32>(), sv.as_object()) else { continue };
+                let mut parts = Vec::new();
+                for p in so.get("parts").and_then(Value::as_array).into_iter().flatten() {
+                    let Some(po) = p.as_object() else { continue };
+                    parts.push(SplitPart {
+                        index: po.get("index").and_then(Value::as_u64).unwrap_or(1) as u32,
+                        path: po.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
+                        created_at_epoch: po.get("created_at_epoch").and_then(Value::as_u64).unwrap_or(0),
+                    });
+                }
+                let counters = so.get("counters");
+                let counter = |key: &str| -> u32 {
+                    counters.and_then(|c| c.get(key)).and_then(Value::as_u64)
+                        .or_else(|| so.get(key).and_then(Value::as_u64))
+                        .unwrap_or(0) as u32
+                };
+                let base_output = so.get("base_output").and_then(Value::as_str).unwrap_or("").to_string();
+                next.discontinuity_sessions.insert(id, DiscontinuitySession {
+                    channel_id: id,
+                    job_id: so.get("job_id").and_then(Value::as_u64),
+                    current_path: so.get("current_path").and_then(Value::as_str).unwrap_or(&base_output).to_string(),
+                    base_output,
+                    current_part: so.get("current_part").and_then(Value::as_u64).unwrap_or(1) as u32,
+                    parts,
+                    whole_tape: so.get("whole_tape").and_then(Value::as_bool).unwrap_or(false),
+                    events: counter("events"),
+                    splits: counter("splits"),
+                    aborted: counter("aborted"),
+                    ignored: counter("ignored"),
+                    cooldown_ignored: counter("cooldown_ignored"),
+                    last_discontinuity_epoch: so.get("last_discontinuity_epoch").and_then(Value::as_f64),
+                    status: so.get("status").and_then(Value::as_str).unwrap_or("recording").to_string(),
+                });
             }
         }
         if let Some(n) = o.get("next_tape_id").and_then(Value::as_u64) { next.next_tape_id = next.next_tape_id.max(n as u32); }
@@ -2563,5 +2792,54 @@ mod tests {
         // 112% CPU threshold accepted, disabling notifications silences warnings.
         e.settings.apply_patch(&json!({"notifications": {"enabled": false}})).unwrap();
         assert!(e.console.resource_status(&e.settings)["warnings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ts_tail_window_drops_partial_packets_and_unaligned_prefix() {
+        let pkt = |fill: u8| {
+            let mut v = vec![fill; 188];
+            v[0] = 0x47;
+            v
+        };
+        // Two complete packets plus a partial trailing packet from a growing writer.
+        let mut buf = pkt(1);
+        buf.extend(pkt(2));
+        buf.extend(vec![0x47u8; 60]);
+        prepare_ts_tail_window(&mut buf).unwrap();
+        assert_eq!(buf.len(), 376);
+        assert_eq!(buf[0], 0x47);
+        assert_eq!(buf[188], 0x47);
+        // Unaligned leading garbage before the sync byte is skipped.
+        let mut buf = vec![0xAAu8; 7];
+        buf.extend(pkt(3));
+        buf.extend(vec![0u8; 10]);
+        prepare_ts_tail_window(&mut buf).unwrap();
+        assert_eq!(buf.len(), 188);
+        assert_eq!(buf[0], 0x47);
+        // No sync or no complete packet is an error.
+        assert!(prepare_ts_tail_window(&mut vec![0u8; 100]).is_err());
+        assert!(prepare_ts_tail_window(&mut vec![0x47u8; 100]).is_err());
+        assert!(prepare_ts_tail_window(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn discontinuity_session_split_part_paths_and_snapshot_roundtrip() {
+        assert_eq!(split_part_path(Path::new("captures/run.ts"), 1), PathBuf::from("captures/run_part001.ts"));
+        assert_eq!(split_part_path(Path::new("run"), 12), PathBuf::from("run_part012"));
+        let mut s = ConsoleState::default();
+        s.reset_discontinuity_session(7, Some(42), "captures/run.ts", true);
+        {
+            let sess = s.discontinuity_session(7).unwrap();
+            assert_eq!(sess.current_part, 1);
+            assert_eq!(sess.status, "recording");
+            assert!(sess.whole_tape);
+        }
+        let snap = s.snapshot_json();
+        assert_eq!(snap["discontinuity_sessions"]["7"]["base_output"], "captures/run.ts");
+        let mut restored = ConsoleState::default();
+        restored.restore_snapshot(&snap).unwrap();
+        let sess = restored.discontinuity_session(7).unwrap();
+        assert_eq!(sess.job_id, Some(42));
+        assert!(sess.whole_tape);
     }
 }

@@ -286,6 +286,10 @@
     msgActionEditor: $('msg-action-editor'),
     aeProgramVars: $('ae-program-vars'),
     aeTapeVars: $('ae-tape-vars'),
+    aeBurnMedia: $('ae-burn-media'),
+    aeBurnOutput: $('ae-burn-output'),
+    aeBurnText: $('ae-burn-text'),
+    aeBurnRender: $('ae-burn-render'),
 
     // Output configuration templates
     outputTemplatesPanel: $('output-templates-panel'),
@@ -304,6 +308,10 @@
     otNote: $('ot-note'),
     otBody: $('ot-body'),
     otCount: $('ot-count'),
+    otLegacyWorkflow: $('ot-legacy-workflow'),
+    otLegacyClear: $('ot-legacy-clear'),
+    otLegacyImport: $('ot-legacy-import'),
+    otLegacyPreview: $('ot-legacy-preview'),
     msgOutputTemplates: $('msg-output-templates'),
 
     // Group Portal
@@ -1824,6 +1832,7 @@
         state.actionEditor.id = null;
       }
       refreshActionEditorSelect();
+      refreshLegacyConfigSelect();
       hideAlert('load-workflows');
       renderWorkflows();
       renderChannelDisplay();
@@ -1961,6 +1970,39 @@
     }
   }
 
+  function refreshLegacyConfigSelect() {
+    if (!els.otLegacyWorkflow) return;
+    const current = els.otLegacyWorkflow.value;
+    const workflows = Array.isArray(state.workflows) ? state.workflows : [];
+    const legacy = workflows.filter((w) => Array.isArray(w.output_configurations) && w.output_configurations.length > 0);
+    els.otLegacyWorkflow.replaceChildren();
+    if (!legacy.length) {
+      els.otLegacyWorkflow.appendChild(h('option', { value: '' }, 'No workflows with legacy configurations'));
+      if (els.otLegacyPreview) {
+        els.otLegacyPreview.textContent = 'No workflow currently has legacy inline output_configurations. Create templates above and choose them in the Action Editor Outputs tab.';
+      }
+      return;
+    }
+    for (const w of legacy) {
+      els.otLegacyWorkflow.appendChild(h('option', { value: String(w.id) },
+        '#' + w.id + ' ' + w.name + ' · ' + w.output_configurations.length + ' legacy'));
+    }
+    if (legacy.some((w) => String(w.id) === current)) els.otLegacyWorkflow.value = current;
+    renderLegacyConfigPreview();
+  }
+
+  function renderLegacyConfigPreview() {
+    if (!els.otLegacyWorkflow || !els.otLegacyPreview) return;
+    const wid = Number(els.otLegacyWorkflow.value);
+    const wf = (Array.isArray(state.workflows) ? state.workflows : []).find((w) => w.id === wid);
+    if (!wf || !Array.isArray(wf.output_configurations) || !wf.output_configurations.length) {
+      els.otLegacyPreview.textContent = 'Select a workflow to inspect its legacy inline output_configurations list.';
+      return;
+    }
+    els.otLegacyPreview.textContent = 'Legacy configurations: ' + wf.output_configurations.map((c) =>
+      c.name + ' (' + c.container + ', ' + c.video_codec + '/' + c.audio_codec + ')').join('; ');
+  }
+
   function refreshOutputTemplateSelects() {
     if (!els.actionEditor) return;
     const list = Array.isArray(state.outputTemplates) ? state.outputTemplates : [];
@@ -1987,6 +2029,7 @@
       hideAlert('msg-output-templates');
       renderOutputTemplates();
       refreshOutputTemplateSelects();
+      refreshLegacyConfigSelect();
     } catch (err) {
       setAlert('msg-output-templates', 'Could not load output templates — ' + err.message, 'error');
     }
@@ -2035,6 +2078,31 @@
       resetOutputTemplateForm();
       setAlert('msg-output-templates', 'Template edit cancelled.', 'ok');
     });
+    if (els.otLegacyWorkflow) {
+      els.otLegacyWorkflow.addEventListener('change', renderLegacyConfigPreview);
+    }
+    if (els.otLegacyImport) {
+      els.otLegacyImport.addEventListener('click', async () => {
+        const wid = Number(els.otLegacyWorkflow ? els.otLegacyWorkflow.value : 0);
+        if (!Number.isInteger(wid) || wid <= 0) {
+          setAlert('msg-output-templates', 'Select a workflow with legacy output_configurations first.', 'error');
+          return;
+        }
+        els.otLegacyImport.disabled = true;
+        try {
+          const clearLegacy = !!(els.otLegacyClear && els.otLegacyClear.checked);
+          const res = await api('POST', '/api/output-templates/from-workflow/' + encodeURIComponent(wid), { clear_legacy: clearLegacy });
+          setAlert('msg-output-templates', 'Converted workflow #' + wid + ': ' + res.created.length + ' template(s) created, ' +
+            res.existing.length + ' already existed, ' + res.linked_outputs.length + ' output(s) linked' +
+            (res.output_configurations_cleared ? '; legacy list cleared.' : '.'), 'ok');
+          await Promise.all([loadOutputTemplates(), loadWorkflows()]);
+        } catch (err) {
+          setAlert('msg-output-templates', 'Legacy configuration conversion failed — ' + err.message, 'error');
+        } finally {
+          els.otLegacyImport.disabled = false;
+        }
+      });
+    }
     els.otBody.addEventListener('click', async (ev) => {
       const btn = closestFromEvent(ev, '[data-ot-action]');
       if (!btn || btn.disabled) return;
@@ -2646,6 +2714,40 @@
     });
     els.actionEditorNew.addEventListener('click', () => resetActionEditorFields(els.actionEditorAction.value === 'Tape' ? 'Tape' : 'Capture'));
     els.actionEditorSave.addEventListener('click', saveActionEditor);
+    if (els.aeBurnRender) {
+      els.aeBurnRender.addEventListener('click', async () => {
+        const media = els.aeBurnMedia ? els.aeBurnMedia.value.trim() : '';
+        if (!media) {
+          setAlert('msg-burn-in', 'Enter a local Preview Media Input path first.', 'error');
+          return;
+        }
+        const payload = {
+          input: media,
+          text: (els.aeBurnText && els.aeBurnText.value.trim()) || '00:00:00:00',
+          burn_in: {
+            enable: getAeChecked('ae-burn-enable'),
+            x_position: aeNum(getAeValue('ae-burn-x'), 0),
+            y_position: aeNum(getAeValue('ae-burn-y'), 0),
+            font_size: aeNum(getAeValue('ae-burn-font'), 24),
+            text_color: getAeValue('ae-burn-text-color').trim() || 'White',
+            background_color: getAeValue('ae-burn-bg-color').trim() || 'Black',
+            transparency: aeNum(getAeValue('ae-burn-transparency'), 1),
+          },
+        };
+        const output = els.aeBurnOutput ? els.aeBurnOutput.value.trim() : '';
+        if (output) payload.output = output;
+        els.aeBurnRender.disabled = true;
+        try {
+          const res = await api('POST', '/api/burn-in/render', payload);
+          setAlert('msg-burn-in', 'Burn-in rendered to ' + res.output + ' (' + res.size_bytes + ' bytes, font ' +
+            res.font + (res.font_fallback ? ' fallback' : '') + ').', 'ok');
+        } catch (err) {
+          setAlert('msg-burn-in', 'Burn-in render failed — ' + err.message, 'error');
+        } finally {
+          els.aeBurnRender.disabled = false;
+        }
+      });
+    }
     els.actionEditor.addEventListener('change', (ev) => {
       const target = ev.target;
       if (!(target instanceof Element)) return;

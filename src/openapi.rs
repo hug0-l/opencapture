@@ -1519,6 +1519,79 @@ pub fn document() -> Value {
                     }
                 }
             },
+            "/api/output-templates/from-workflow/{id}": {
+                "post": {
+                    "summary": "Convert a workflow's legacy inline output_configurations into persisted templates, link matching outputs by template_id, and optionally clear the legacy list",
+                    "parameters": [id_param("id", "Workflow id")],
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "properties": { "clear_legacy": { "type": "boolean", "default": true } }
+                    })),
+                    "responses": {
+                        "200": json_response("Conversion report ({ok, workflow_id, created, existing, template_ids, linked_outputs, output_configurations_cleared, workflow, templates, template_count})"),
+                        "400": json_response("Bad workflow id or invalid body"),
+                        "404": json_response("Workflow not found")
+                    }
+                }
+            },
+            "/api/channels/{id}/discontinuity": {
+                "get": {
+                    "summary": "Inspect the channel's discontinuity output split session (parts, current path, counters)",
+                    "parameters": [id_param("id", "Channel id")],
+                    "responses": {
+                        "200": json_response("Session and counters"),
+                        "400": json_response("Bad channel id"),
+                        "404": json_response("Channel not found")
+                    }
+                },
+                "post": {
+                    "summary": "Send a discontinuity event for a recording channel: honors workflow Create New File on Discontinuity / Abort on Discontinuity precedence, threshold, cooldown, whole-tape abort exception, and splits the real output file into part files",
+                    "parameters": [id_param("id", "Channel id")],
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "description": "explicit, lost_frames, backward, repeat or source/timecode status label" },
+                            "source_status": { "type": "string" },
+                            "timecode_status": { "type": "string" },
+                            "force": { "type": "boolean" },
+                            "frames_skipped": { "type": "integer", "minimum": 0 },
+                            "lost_frames": { "type": "integer", "minimum": 0 },
+                            "previous_timecode": { "type": "string" },
+                            "timecode": { "type": "string" },
+                            "at_epoch": { "type": "number", "minimum": 0 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Event result ({action: split|abort|ignore|cooldown_ignore, reason, event, session, counters, output_path/parts for split})"),
+                        "400": json_response("Invalid JSON/event field or timecode"),
+                        "404": json_response("Channel not found"),
+                        "409": json_response("Channel is not Recording"),
+                        "500": json_response("Output split filesystem failure")
+                    }
+                }
+            },
+            "/api/burn-in/render": {
+                "post": {
+                    "summary": "Render a timecode burn-in over local media using ffmpeg drawtext with configured position, font size, colors and transparency",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["input"],
+                        "properties": {
+                            "input": { "type": "string", "description": "Local media input path" },
+                            "output": { "type": "string", "description": "Output media path (default: <stem>_burnin.<ext> beside input)" },
+                            "workflow_id": { "type": "integer", "minimum": 1, "description": "Use this workflow's burn_in settings" },
+                            "burn_in": { "type": "object", "description": "Explicit Burn-in settings object" },
+                            "text": { "type": "string", "description": "Timecode text to draw (default 00:00:00:00)" },
+                            "duration_secs": { "type": "number", "minimum": 0.1, "maximum": 86400 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Rendered report ({ok, applied, output, filter, font, font_fallback, size_bytes, burn_in})"),
+                        "400": json_response("Invalid settings/input or burn-in unavailable (skipped=true with clear error)"),
+                        "404": json_response("Workflow not found")
+                    }
+                }
+            },
             "/api/openapi.json": {
                 "get": {
                     "summary": "This OpenAPI 3.1 document",
@@ -1542,7 +1615,9 @@ mod tests {
         ("/api/channels/{id}/{action}", &["post"]),
         ("/api/channels/{id}/options", &["put"]),
         ("/api/channels/{id}/preview", &["get"]),
+        ("/api/channels/{id}/discontinuity", &["get", "post"]),
         ("/api/channels/gang", &["post"]),
+        ("/api/burn-in/render", &["post"]),
         ("/api/filename/tokens", &["get"]),
         ("/api/filename/preview", &["post"]),
         ("/api/tape/capture/runs", &["get"]),
@@ -1551,6 +1626,7 @@ mod tests {
         ("/api/tape/capture/run/{id}/cancel", &["post"]),
         ("/api/output-templates", &["get", "post"]),
         ("/api/output-templates/{id}", &["get", "put", "delete"]),
+        ("/api/output-templates/from-workflow/{id}", &["post"]),
         ("/api/groups/{id}/probe", &["post"]),
         ("/api/channels/{id}/dai", &["post"]),
         ("/api/channels/{id}/caldav/event", &["post"]),
@@ -1622,7 +1698,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 79);
+        assert_eq!(EXPECTED.len(), 82);
     }
 
     #[test]

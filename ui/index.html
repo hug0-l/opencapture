@@ -353,7 +353,15 @@
                 <label class="cfg-field"><span class="cfg-label">Text Color</span><input id="ae-burn-text-color" type="text" maxlength="32" value="White"></label>
                 <label class="cfg-field"><span class="cfg-label">Background Color</span><input id="ae-burn-bg-color" type="text" maxlength="32" value="Black"></label>
                 <label class="cfg-field"><span class="cfg-label">Timecode Transparency (0–1)</span><input id="ae-burn-transparency" type="number" min="0" max="1" step="0.05" value="1"></label>
+                <label class="cfg-field"><span class="cfg-label">Preview Media Input (local path)</span><input id="ae-burn-media" type="text" maxlength="1024" placeholder="C:\media\input.mp4" autocomplete="off"></label>
+                <label class="cfg-field"><span class="cfg-label">Burn-in Output (optional path)</span><input id="ae-burn-output" type="text" maxlength="1024" placeholder="beside input if blank" autocomplete="off"></label>
+                <label class="cfg-field"><span class="cfg-label">Burn-in Timecode Text</span><input id="ae-burn-text" type="text" maxlength="64" value="00:00:00:00" autocomplete="off"></label>
               </div>
+              <div class="form-actions">
+                <button class="btn sm" type="button" id="ae-burn-render">Render Burn-in</button>
+                <span class="form-note">POST /api/burn-in/render (ffmpeg drawtext)</span>
+              </div>
+              <div class="alert" id="msg-burn-in" role="alert" hidden></div>
             </fieldset>
           </div>
 
@@ -393,6 +401,14 @@
               <span class="form-note" id="ot-note">POST /api/output-templates</span>
             </div>
           </form>
+          <div class="inline-form" id="ot-legacy-row">
+            <label class="cfg-field"><span class="cfg-label">Legacy Inline Configurations</span>
+              <select id="ot-legacy-workflow"><option value="">No workflows with legacy configurations</option></select>
+            </label>
+            <label class="check"><input id="ot-legacy-clear" type="checkbox" checked><span>Clear legacy list after conversion</span></label>
+            <button class="btn sm" type="button" id="ot-legacy-import">Convert to Templates</button>
+          </div>
+          <p class="hint" id="ot-legacy-preview">Older workflows may keep an inline <code>output_configurations</code> list. Convert it into reusable templates here; matching outputs are linked to the templates and stay in sync with later template edits.</p>
           <h4 class="subhead">Templates <span class="count inline-count" id="ot-count">0 templates</span></h4>
           <div class="table-wrap flush">
             <table class="compact">

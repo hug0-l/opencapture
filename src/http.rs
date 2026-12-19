@@ -1,8 +1,9 @@
 //! Tiny std-only HTTP JSON API for OpenCapture (cleanroom REST contract; own OpenAPI).
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::console;
@@ -71,6 +72,8 @@ fn channel_preview_json(engine: &mut CaptureEngine, cid: u32, now_epoch: f64) ->
 /// Export one workflow output replacement helper: returns `(status, json)` for record/gang start.
 fn start_channel_with_worker(engine: &mut CaptureEngine, cid: u32, opts: &RecordOptions) -> Result<(u64, Option<Value>), String> {
     let jid = engine.start_channel_recording(cid, opts)?;
+    let base = channel_capture_out(engine, cid);
+    engine.console.reset_discontinuity_session(cid, Some(jid), &base.to_string_lossy(), false);
     let worker = if engine.channel(cid).map(|c| c.state) == Some(ChannelState::Recording) {
         ensure_channel_ingest(engine, cid)
     } else {
@@ -1325,6 +1328,513 @@ fn enrich_clip_metadata(
     meta
 }
 
+/// Base path for a tape/capture run's output: explicit channel `capture_out` first (the
+/// bound ingest worker writes there), then the workflow's primary output location joined
+/// with the rendered filename, otherwise the default channel capture path.
+fn capture_base_output_path(
+    engine: &CaptureEngine,
+    cid: u32,
+    wf: &crate::spec::Workflow,
+    output_filename: Option<&str>,
+    base_name: &str,
+) -> PathBuf {
+    if let Some(p) = engine
+        .channel(cid)
+        .and_then(|c| c.capture_out.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(p);
+    }
+    if let Some(out) = wf.outputs.first() {
+        let loc = out.location.trim();
+        if !loc.is_empty() {
+            let fname = output_filename
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{}.ts", base_name.trim().replace(['/', '\\'], "_")));
+            return PathBuf::from(loc).join(fname);
+        }
+    }
+    channel_capture_out(engine, cid)
+}
+
+fn active_recording_job_id(engine: &CaptureEngine, cid: u32) -> Option<u64> {
+    engine
+        .jobs
+        .iter()
+        .rev()
+        .find(|j| j.channel_id == cid && j.state == ChannelState::Recording)
+        .map(|j| j.id)
+}
+
+/// Parse and normalize a discontinuity event body. Supports explicit events (empty body,
+/// `force: true` or `kind: "explicit"`), lost-frame counts with the configured threshold,
+/// and deterministic timecode transitions (`previous_timecode`/`timecode`; a repeat or
+/// backward jump always qualifies, a forward jump reports skipped frames).
+struct DiscontinuityEvent {
+    kind: String,
+    force: bool,
+    frames_skipped: u64,
+    at_epoch: f64,
+    previous_timecode: Option<String>,
+    timecode: Option<String>,
+}
+
+fn parse_discontinuity_event(body: &str, default_at_epoch: f64) -> Result<DiscontinuityEvent, String> {
+    let v: Value = if body.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(body).map_err(|e| format!("invalid JSON: {e}"))?
+    };
+    let o = v.as_object().ok_or_else(|| "discontinuity body must be a JSON object".to_string())?;
+    let has_tc_keys = ["previous_timecode", "prev_timecode", "from_timecode", "timecode", "current_timecode", "to_timecode"]
+        .iter()
+        .any(|k| matches!(o.get(*k), Some(v) if !v.is_null()));
+    let has_frame_metric = ["frames_skipped", "lost_frames"]
+        .iter()
+        .any(|k| matches!(o.get(*k), Some(v) if !v.is_null()));
+    let kind = match o.get("kind").or_else(|| o.get("source_status")).or_else(|| o.get("timecode_status")) {
+        None | Some(Value::Null) => {
+            if has_tc_keys { "timecode".to_string() }
+            else if has_frame_metric { "metric".to_string() }
+            else { "explicit".to_string() }
+        }
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(_) => return Err("kind/source_status must be a string".into()),
+    };
+    if kind.is_empty() || kind.chars().count() > 64 {
+        return Err("kind must be 1..=64 characters".into());
+    }
+    let at_epoch = match o.get("at_epoch") {
+        None | Some(Value::Null) => default_at_epoch,
+        Some(v) => match v.as_f64() {
+            Some(n) if n.is_finite() && n >= 0.0 => n,
+            _ => return Err("at_epoch must be a non-negative number".into()),
+        },
+    };
+    let mut negative_frames = false;
+    let frames_skipped = match o.get("frames_skipped").or_else(|| o.get("lost_frames")) {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            if let Some(n) = v.as_u64() {
+                Some(n)
+            } else if let Some(n) = v.as_i64() {
+                if n < 0 {
+                    // Decremented frames are always a timecode discrepancy (threshold ignored).
+                    negative_frames = true;
+                    Some(0)
+                } else {
+                    Some(n as u64)
+                }
+            } else {
+                return Err("frames_skipped must be a non-negative integer".into());
+            }
+        }
+    };
+    let prev_raw = o.get("previous_timecode").or_else(|| o.get("prev_timecode")).or_else(|| o.get("from_timecode"));
+    let curr_raw = o.get("timecode").or_else(|| o.get("current_timecode")).or_else(|| o.get("to_timecode"));
+    let mut previous_timecode = None;
+    let mut timecode = None;
+    let mut tc_frames_skipped: Option<u64> = None;
+    let mut tc_always = false;
+    if prev_raw.is_some() || curr_raw.is_some() {
+        let (Some(Value::String(p)), Some(Value::String(c))) = (prev_raw, curr_raw) else {
+            return Err("previous_timecode and timecode must both be strings".into());
+        };
+        let p_norm = crate::workflow::parse_timecode_loose(p)?;
+        let c_norm = crate::workflow::parse_timecode_loose(c)?;
+        let pf = crate::workflow::parse_timecode(&p_norm)?;
+        let cf = crate::workflow::parse_timecode(&c_norm)?;
+        if cf <= pf {
+            // A repeated or backward timecode is a discontinuity regardless of threshold.
+            tc_always = true;
+            tc_frames_skipped = Some(0);
+        } else {
+            tc_frames_skipped = Some(cf - pf - 1);
+        }
+        previous_timecode = Some(p_norm);
+        timecode = Some(c_norm);
+    }
+    let metric_supplied = frames_skipped.is_some() || tc_frames_skipped.is_some();
+    let frames_skipped = frames_skipped.or(tc_frames_skipped).unwrap_or(0);
+    let always_kind = matches!(
+        kind.as_str(),
+        "explicit" | "discontinuity" | "backward" | "repeat" | "repeated" | "decrement"
+            | "timecode_backward" | "timecode_repeat" | "timecode_discontinuity"
+    );
+    let ok_status = matches!(kind.as_str(), "ok" | "normal" | "valid" | "locked" | "healthy" | "good" | "none");
+    let force = match o.get("force") {
+        None | Some(Value::Null) => tc_always || negative_frames || always_kind || (!metric_supplied && !ok_status),
+        Some(Value::Bool(b)) => *b || tc_always || negative_frames,
+        Some(_) => return Err("force must be a boolean".into()),
+    };
+    Ok(DiscontinuityEvent {
+        kind,
+        force,
+        frames_skipped,
+        at_epoch,
+        previous_timecode,
+        timecode,
+    })
+}
+
+fn ensure_capture_session(
+    engine: &mut CaptureEngine,
+    cid: u32,
+    base: &Path,
+    whole_tape: bool,
+) {
+    let job_id = active_recording_job_id(engine, cid);
+    let base_str = base.to_string_lossy().to_string();
+    let _ = engine.console.ensure_discontinuity_session(cid, job_id, &base_str, whole_tape);
+}
+
+/// Rotate the current capture output into `<stem>_partNNN<ext>` and continue into the next
+/// part. Stops any bound ingest worker first (so the current file can be renamed on
+/// Windows), preserves existing bytes in the closed part, creates the next part, and
+/// restarts the worker onto the new file. Returns `(json_fields, worker_snapshot)`.
+fn split_capture_output(
+    engine: &mut CaptureEngine,
+    cid: u32,
+    at_epoch: f64,
+) -> Result<Value, String> {
+    let session = engine
+        .console
+        .discontinuity_session(cid)
+        .cloned()
+        .ok_or_else(|| "capture session is missing".to_string())?;
+    let base = PathBuf::from(&session.base_output);
+    if base.as_os_str().is_empty() {
+        return Err("capture output base path is empty".into());
+    }
+    let worker_cfg = engine.channel(cid).cloned();
+    let stopped_ingest = stop_channel_worker(engine.instance_id, cid);
+    let mk_parent = |p: &Path| -> Result<(), String> {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create capture output directory {}: {e}", parent.display()))?;
+            }
+        }
+        Ok(())
+    };
+    let new_part;
+    if session.parts.is_empty() && session.current_part <= 1 {
+        let part1 = console::split_part_path(&base, 1);
+        mk_parent(&part1)?;
+        if base.exists() {
+            if base.is_dir() {
+                return Err(format!("capture output path is a directory: {}", base.display()));
+            }
+            if part1.exists() {
+                std::fs::remove_file(&part1)
+                    .map_err(|e| format!("replace old capture part {}: {e}", part1.display()))?;
+            }
+            std::fs::rename(&base, &part1)
+                .map_err(|e| format!("close capture output {} as {}: {e}", base.display(), part1.display()))?;
+        } else {
+            // No current output file yet (simulation without an active writer): start a
+            // fresh empty closed part; stale parts from an earlier run are replaced.
+            std::fs::File::create(&part1)
+                .map_err(|e| format!("create capture part {}: {e}", part1.display()))?;
+        }
+        new_part = 2;
+        if let Some(s) = engine.console.discontinuity_sessions.get_mut(&cid) {
+            s.parts.push(console::SplitPart {
+                index: 1,
+                path: part1.to_string_lossy().to_string(),
+                created_at_epoch: at_epoch.max(0.0).floor() as u64,
+            });
+        }
+    } else {
+        new_part = session.current_part.saturating_add(1);
+    }
+    let next_path = console::split_part_path(&base, new_part);
+    mk_parent(&next_path)?;
+    std::fs::File::create(&next_path)
+        .map_err(|e| format!("create capture part {}: {e}", next_path.display()))?;
+    {
+        let s = engine.console.discontinuity_sessions.get_mut(&cid).ok_or_else(|| "capture session is missing".to_string())?;
+        s.current_part = new_part;
+        s.current_path = next_path.to_string_lossy().to_string();
+        s.splits = s.splits.saturating_add(1);
+        s.last_discontinuity_epoch = Some(at_epoch);
+        s.status = "recording".to_string();
+        s.parts.push(console::SplitPart {
+            index: new_part,
+            path: next_path.to_string_lossy().to_string(),
+            created_at_epoch: at_epoch.max(0.0).floor() as u64,
+        });
+    }
+    let mut worker = Value::Null;
+    let mut worker_error: Option<String> = None;
+    if let Some(ch) = worker_cfg {
+        if ch.state == ChannelState::Recording {
+            if let Some(input) = ch.capture_input.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                match start_channel_worker(engine.instance_id, cid, input, &next_path, ch.capture_seconds, false) {
+                    Ok(snapshot) => worker = snapshot,
+                    Err(e) => worker_error = Some(e),
+                }
+            }
+        }
+    }
+    let session_json = engine.console.discontinuity_session(cid).map(|s| s.to_json()).unwrap_or(Value::Null);
+    let mut out = json!({
+        "action": "split",
+        "reason": "create_new_file_on_discontinuity",
+        "output_path": next_path.to_string_lossy().to_string(),
+        "part": new_part,
+        "stopped_ingest": stopped_ingest,
+        "worker": worker,
+        "session": session_json,
+        "counters": engine.console.discontinuity_session(cid).map(|s| s.counters_json()).unwrap_or(Value::Null),
+    });
+    if let Some(e) = worker_error {
+        out["worker_error"] = json!(e);
+    }
+    Ok(out)
+}
+
+/// Handle `GET /api/channels/{id}/discontinuity` (session state) or
+/// `POST /api/channels/{id}/discontinuity` (explicit/source/timecode discontinuity event).
+fn channel_discontinuity(engine: &mut CaptureEngine, method: &str, cid: u32, body: &str) -> (u16, Value) {
+    let Some(ch_before) = engine.channel(cid).cloned() else {
+        return (404, json!({"error": "channel not found"}));
+    };
+    if method == "GET" {
+        if let Some(s) = engine.console.discontinuity_session(cid) {
+            return (200, json!({"ok": true, "channel_id": cid, "session": s.to_json(), "counters": s.counters_json()}));
+        }
+        let base = channel_capture_out(engine, cid);
+        let s = engine.console.reset_discontinuity_session(cid, active_recording_job_id(engine, cid), &base.to_string_lossy(), false);
+        return (200, json!({"ok": true, "channel_id": cid, "session": s.to_json(), "counters": s.counters_json()}));
+    }
+    let now = crate::workflow::unix_now_secs();
+    let event = match parse_discontinuity_event(body, now) {
+        Ok(e) => e,
+        Err(e) => return (400, json!({"error": e})),
+    };
+    if ch_before.state != ChannelState::Recording {
+        return (409, json!({
+            "error": format!("channel is not recording (state: {})", ch_before.state.as_str()),
+            "state": ch_before.state.as_str(),
+        }));
+    }
+    let workflow = engine.workflows.iter().find(|w| w.name == ch_before.name).cloned();
+    // Session base path: existing session, else workflow output location/filename, else channel path.
+    let existing_base = engine.console.discontinuity_session(cid).map(|s| PathBuf::from(&s.base_output));
+    let base = match (existing_base, &workflow) {
+        (Some(p), _) => p,
+        (None, Some(wf)) => capture_base_output_path(engine, cid, wf, None, &ch_before.name),
+        (None, None) => channel_capture_out(engine, cid),
+    };
+    let whole_tape = engine.console.discontinuity_session(cid).map(|s| s.whole_tape).unwrap_or(false);
+    ensure_capture_session(engine, cid, &base, whole_tape);
+    {
+        let s = engine.console.discontinuity_sessions.get_mut(&cid).unwrap();
+        s.events = s.events.saturating_add(1);
+    }
+    let event_json = json!({
+        "kind": event.kind,
+        "force": event.force,
+        "frames_skipped": event.frames_skipped,
+        "at_epoch": event.at_epoch,
+        "previous_timecode": event.previous_timecode,
+        "timecode": event.timecode,
+    });
+    let Some(wf) = workflow else {
+        let s = engine.console.discontinuity_sessions.get_mut(&cid).unwrap();
+        s.ignored = s.ignored.saturating_add(1);
+        let session_json = s.to_json();
+        let counters = s.counters_json();
+        return (200, json!({
+            "ok": true, "channel_id": cid, "action": "ignore",
+            "reason": "no workflow is bound to this channel",
+            "event": event_json, "session": session_json, "counters": counters,
+            "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+        }));
+    };
+    let ta = &wf.tape_action;
+    let ignore_reason: Option<&str> = if ta.ignore_discontinuity {
+        Some("ignore_discontinuity")
+    } else if ta.ignore_lost_frames && (event.kind.contains("lost") || event.kind.contains("frame")) {
+        Some("ignore_lost_frames")
+    } else if !event.force && event.frames_skipped < u64::from(ta.discontinuity_threshold) {
+        Some("below_discontinuity_threshold")
+    } else {
+        None
+    };
+    if let Some(reason) = ignore_reason {
+        let s = engine.console.discontinuity_sessions.get_mut(&cid).unwrap();
+        s.ignored = s.ignored.saturating_add(1);
+        let session_json = s.to_json();
+        let counters = s.counters_json();
+        return (200, json!({
+            "ok": true, "channel_id": cid, "action": "ignore", "reason": reason,
+            "event": event_json, "session": session_json, "counters": counters,
+            "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+            "workflow_id": wf.id,
+        }));
+    }
+    // Cooldown applies after a qualifying discontinuity has been detected.
+    let in_cooldown = ta.discontinuity_cooldown_enabled
+        && ta.discontinuity_cooldown_secs > 0
+        && engine
+            .console
+            .discontinuity_session(cid)
+            .and_then(|s| s.last_discontinuity_epoch)
+            .map(|last| event.at_epoch >= last && event.at_epoch - last < f64::from(ta.discontinuity_cooldown_secs))
+            .unwrap_or(false);
+    if in_cooldown {
+        let s = engine.console.discontinuity_sessions.get_mut(&cid).unwrap();
+        s.cooldown_ignored = s.cooldown_ignored.saturating_add(1);
+        let session_json = s.to_json();
+        let counters = s.counters_json();
+        return (200, json!({
+            "ok": true, "channel_id": cid, "action": "cooldown_ignore", "reason": "discontinuity_cooldown",
+            "event": event_json, "session": session_json, "counters": counters,
+            "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+            "workflow_id": wf.id,
+        }));
+    }
+    let abort_effective = ta.abort_on_discontinuity && !whole_tape;
+    if abort_effective {
+        let active_job = active_recording_job_id(engine, cid);
+        let stopped_ingest = stop_channel_worker(engine.instance_id, cid);
+        let fail_res = engine.fail_channel(cid);
+        {
+            let s = engine.console.discontinuity_sessions.get_mut(&cid).unwrap();
+            s.aborted = s.aborted.saturating_add(1);
+            s.last_discontinuity_epoch = Some(event.at_epoch);
+            s.status = "aborted".to_string();
+        }
+        // Keep multi-tape runs in sync with the aborted channel.
+        for run in engine.console.tape_runs.iter_mut() {
+            if run.channel_id == cid && matches!(run.status.as_str(), "recording" | "waiting_for_tape") {
+                run.status = "aborted".to_string();
+                if let Some(stage) = run.stages.get_mut(run.current) {
+                    stage.status = "aborted".to_string();
+                }
+            }
+        }
+        let s = engine.console.discontinuity_session(cid).unwrap();
+        return match fail_res {
+            Ok(()) => (200, json!({
+                "ok": true, "channel_id": cid, "action": "abort",
+                "reason": "abort_on_discontinuity_takes_precedence",
+                "event": event_json, "session": s.to_json(), "counters": s.counters_json(),
+                "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+                "workflow_id": wf.id, "job_id": active_job,
+                "stopped_ingest": stopped_ingest,
+                "whole_tape_abort_ignored": false,
+            })),
+            Err(e) => (409, json!({"error": e, "event": event_json})),
+        };
+    }
+    if ta.create_new_file_on_discontinuity {
+        return match split_capture_output(engine, cid, event.at_epoch) {
+            Ok(mut out) => {
+                out["ok"] = json!(true);
+                out["channel_id"] = json!(cid);
+                out["workflow_id"] = json!(wf.id);
+                out["event"] = event_json;
+                out["whole_tape_abort_ignored"] = json!(whole_tape && ta.abort_on_discontinuity);
+                out["state"] = json!(engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""));
+                (200, out)
+            }
+            Err(e) => {
+                let s = engine.console.discontinuity_session(cid).unwrap();
+                (500, json!({"error": e, "channel_id": cid, "event": event_json, "session": s.to_json()}))
+            }
+        };
+    }
+    let s = engine.console.discontinuity_sessions.get_mut(&cid).unwrap();
+    s.ignored = s.ignored.saturating_add(1);
+    let reason = if ta.abort_on_discontinuity && whole_tape {
+        "whole_tape_abort_ignored"
+    } else {
+        "create_new_file_on_discontinuity_disabled"
+    };
+    (200, json!({
+        "ok": true, "channel_id": cid, "action": "ignore", "reason": reason,
+        "event": event_json, "session": s.to_json(), "counters": s.counters_json(),
+        "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+        "workflow_id": wf.id,
+        "whole_tape_abort_ignored": whole_tape && ta.abort_on_discontinuity,
+    }))
+}
+
+/// Persist the Time Code Burn-in settings plan into clip metadata for runs without media.
+fn insert_burn_in_metadata(meta: &mut serde_json::Map<String, Value>, b: &crate::spec::BurnInSettings) {
+    meta.insert("burn_in_enable".into(), json!(b.enable.to_string()));
+    meta.insert("burn_in_x_position".into(), json!(b.x_position.to_string()));
+    meta.insert("burn_in_y_position".into(), json!(b.y_position.to_string()));
+    meta.insert("burn_in_font_size".into(), json!(b.font_size.to_string()));
+    meta.insert("burn_in_text_color".into(), json!(b.text_color));
+    meta.insert("burn_in_background_color".into(), json!(b.background_color));
+    meta.insert("burn_in_transparency".into(), json!((b.transparency_pct as f64 / 100.0).to_string()));
+}
+
+/// Build the burn-in metadata plan for a tape capture and, when the request supplies a
+/// local `media_input` (or `burn_in_input`) and burn-in is enabled, render the timecode over
+/// that media to the capture output (or `burn_in_output`). Unavailable fonts/filters skip
+/// rendering with a clear error while leaving the plan intact.
+fn tape_burn_in_result(
+    wf: &crate::spec::Workflow,
+    o: &serde_json::Map<String, Value>,
+    default_output: &Path,
+    default_text: &str,
+) -> (Value, Option<Value>) {
+    let field = |key: &str| -> Option<String> {
+        o.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    let media_input = field("media_input").or_else(|| field("burn_in_input"));
+    if !wf.burn_in.enable {
+        return (crate::burn_in::plan_json(&wf.burn_in, false, "disabled"), None);
+    }
+    let Some(input) = media_input else {
+        return (crate::burn_in::plan_json(&wf.burn_in, false, "no media input supplied"), None);
+    };
+    let input_path = PathBuf::from(&input);
+    let mut output_path = match field("burn_in_output").or_else(|| field("burn_in_output_path")) {
+        Some(p) => PathBuf::from(p),
+        None => default_output.to_path_buf(),
+    };
+    if output_path == input_path {
+        let stem = input_path.file_stem().and_then(|s| s.to_str()).unwrap_or("capture");
+        let ext = input_path.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+        output_path = input_path.with_file_name(format!("{stem}_burnin.{ext}"));
+    }
+    let text = field("burn_in_text").or_else(|| field("text")).unwrap_or_else(|| default_text.to_string());
+    let duration_secs = match o.get("burn_in_duration_secs") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_f64() {
+            Some(d) if d.is_finite() && (0.1..=86_400.0).contains(&d) => Some(d),
+            _ => {
+                let err = "burn_in_duration_secs must be between 0.1 and 86400";
+                return (
+                    crate::burn_in::plan_json(&wf.burn_in, false, err),
+                    Some(json!({"ok": false, "applied": false, "skipped": true, "error": err})),
+                );
+            }
+        },
+    };
+    match crate::burn_in::render_timecode_burn_in(&input_path, &output_path, &wf.burn_in, &text, duration_secs) {
+        Ok(report) => (crate::burn_in::plan_json(&wf.burn_in, true, "rendered"), Some(report)),
+        Err(e) => {
+            let skipped = e.starts_with("burn-in unavailable") || e.starts_with("burn-in is disabled");
+            let plan = crate::burn_in::plan_json(&wf.burn_in, false, &e);
+            (plan, Some(json!({
+                "ok": false, "applied": false, "skipped": skipped, "error": e,
+                "input": input_path.display().to_string(),
+                "output": output_path.display().to_string(),
+            })))
+        }
+    }
+}
+
 fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Value) {
     let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
     let Some(o) = v.as_object() else {
@@ -1380,6 +1890,8 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         let policy = tape_policy_json(&wf, true);
         let vars = resolve_tape_variables(&wf, None, jid, &primary_config_whole, &secondary_config_whole, false, wf.tape_action.stitch_clips);
         let output_filename = render_tape_output_filename(&wf, &clip_name, &vars);
+        let base_output = capture_base_output_path(engine, cid, &wf, output_filename.as_deref(), &clip_name);
+        engine.console.reset_discontinuity_session(cid, Some(jid), &base_output.to_string_lossy(), true);
         let stitch = stitch_plan_json(engine, &wf, 1);
         let roll = json!({"pre_roll_secs": wf.tape_action.pre_roll_secs, "post_roll_secs": wf.tape_action.post_roll_secs});
         let plan_whole = json!({
@@ -1400,6 +1912,7 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         base_meta.insert("primary_output".into(), json!(opts.primary_output.clone().unwrap_or_default()));
         base_meta.insert("primary_configuration".into(), json!(primary_config_whole));
         base_meta.insert("secondary_configuration".into(), json!(secondary_config_whole));
+        insert_burn_in_metadata(&mut base_meta, &wf.burn_in);
         let meta = Value::Object(enrich_clip_metadata(&base_meta, &policy, Some(&plan_whole), &vars, output_filename.as_deref()));
         let log = json!({"capture": "Whole Tape Capture", "base_name": clip_name});
         let clip_body = json!({
@@ -1458,6 +1971,19 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         out["rs422_timecode_delay_frames"] = json!(wf.tape_action.rs422_timecode_delay);
         out["rewind_tape"] = json!(wf.tape_action.rewind_tape);
         out["capture_plan"] = json!([plan_whole]);
+        out["discontinuity_session"] = engine.console.discontinuity_session(cid).map(|s| s.to_json()).unwrap_or(Value::Null);
+        out["discontinuity_policy"] = json!({
+            "whole_tape": true,
+            "create_new_file_on_discontinuity": wf.tape_action.create_new_file_on_discontinuity,
+            "abort_on_discontinuity": wf.tape_action.abort_on_discontinuity,
+            "abort_ignored_for_whole_tape": true,
+            "discontinuity_threshold": wf.tape_action.discontinuity_threshold,
+        });
+        let (burn_plan, burn_render) = tape_burn_in_result(&wf, o, &base_output, "00:00:00:00");
+        out["burn_in_plan"] = burn_plan;
+        if let Some(r) = burn_render {
+            out["burn_in_render"] = r;
+        }
         return (200, out);
     }
 
@@ -1595,6 +2121,8 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         let first_clip = run_now.stages.first().and_then(|s| s.clip_ids.first()).and_then(|id| engine.console.clip(*id).cloned());
         let vars = resolve_tape_variables(&wf, first_clip.as_ref(), jid, &primary_cfg_eff, &secondary_cfg_eff, disable_secondary, wf.tape_action.stitch_clips);
         let output_filename = render_tape_output_filename(&wf, &opts.base_name, &vars);
+        let base_output = capture_base_output_path(engine, cid, &wf, output_filename.as_deref(), &opts.base_name);
+        engine.console.reset_discontinuity_session(cid, Some(jid), &base_output.to_string_lossy(), false);
         let plan0 = first_clip.as_ref().map(|c| clip_execution_plan(c, &wf.tape_action));
         let mut out = json!({
             "ok": true,
@@ -1639,6 +2167,18 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         out["rs422_timecode_delay_frames"] = json!(wf.tape_action.rs422_timecode_delay);
         out["rewind_tape"] = json!(wf.tape_action.rewind_tape);
         out["capture_plan"] = match plan0 { Some(p) => json!([p]), None => json!([]) };
+        out["discontinuity_session"] = engine.console.discontinuity_session(cid).map(|s| s.to_json()).unwrap_or(Value::Null);
+        out["discontinuity_policy"] = json!({
+            "whole_tape": false,
+            "create_new_file_on_discontinuity": wf.tape_action.create_new_file_on_discontinuity,
+            "abort_on_discontinuity": wf.tape_action.abort_on_discontinuity,
+            "discontinuity_threshold": wf.tape_action.discontinuity_threshold,
+        });
+        let (burn_plan, burn_render) = tape_burn_in_result(&wf, o, &base_output, "00:00:00:00");
+        out["burn_in_plan"] = burn_plan;
+        if let Some(r) = burn_render {
+            out["burn_in_render"] = r;
+        }
         return (200, out);
     }
     // Apply stitch order for the captured clips, mark them captured and record capture metadata/log.
@@ -1665,6 +2205,7 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         base_meta.insert("primary_configuration".into(), json!(primary_cfg_eff));
         base_meta.insert("secondary_configuration".into(), json!(secondary_cfg_eff));
         base_meta.insert("disable_secondary".into(), json!(disable_secondary.to_string()));
+        insert_burn_in_metadata(&mut base_meta, &wf.burn_in);
         let meta = Value::Object(enrich_clip_metadata(&base_meta, &policy, plan.as_ref(), &vars, filename.as_deref()));
         let mut patch = serde_json::Map::new();
         if let Some(loc) = &opts.primary_output {
@@ -1693,6 +2234,13 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
     let first_clip = selected.first().and_then(|id| engine.console.clip(*id).cloned());
     let vars = resolve_tape_variables(&wf, first_clip.as_ref(), jid, &primary_cfg_eff, &secondary_cfg_eff, disable_secondary, wf.tape_action.stitch_clips);
     let output_filename = render_tape_output_filename(&wf, &opts.base_name, &vars);
+    let base_output = capture_base_output_path(engine, cid, &wf, output_filename.as_deref(), &opts.base_name);
+    engine.console.reset_discontinuity_session(cid, Some(jid), &base_output.to_string_lossy(), false);
+    let default_tc = first_clip
+        .as_ref()
+        .and_then(|c| c.mark_in.as_deref())
+        .unwrap_or("00:00:00:00")
+        .to_string();
     let mut out = json!({
         "ok": true,
         "action": "capture_clips",
@@ -1727,6 +2275,18 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
     }
     if let Some(w) = worker {
         out["ingest"] = w;
+    }
+    out["discontinuity_session"] = engine.console.discontinuity_session(cid).map(|s| s.to_json()).unwrap_or(Value::Null);
+    out["discontinuity_policy"] = json!({
+        "whole_tape": false,
+        "create_new_file_on_discontinuity": wf.tape_action.create_new_file_on_discontinuity,
+        "abort_on_discontinuity": wf.tape_action.abort_on_discontinuity,
+        "discontinuity_threshold": wf.tape_action.discontinuity_threshold,
+    });
+    let (burn_plan, burn_render) = tape_burn_in_result(&wf, o, &base_output, &default_tc);
+    out["burn_in_plan"] = burn_plan;
+    if let Some(r) = burn_render {
+        out["burn_in_render"] = r;
     }
     (200, out)
 }
@@ -2874,6 +3434,87 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 Err(e) => (400, json!({"error": e})),
             }
         }
+        ("POST", ["api", "output-templates", "from-workflow", id]) => {
+            let Ok(wid) = id.parse::<u32>() else { return (400, json!({"error": "bad workflow id"})); };
+            let Some(wf_src) = engine.workflow(wid).cloned() else {
+                return (404, json!({"error": "workflow not found"}));
+            };
+            let clear_legacy = if body.trim().is_empty() {
+                true
+            } else {
+                let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+                let Some(o) = v.as_object() else {
+                    return (400, json!({"error": "convert body must be a JSON object"}));
+                };
+                match o.get("clear_legacy") {
+                    None | Some(Value::Null) => true,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return (400, json!({"error": "clear_legacy must be a boolean"})),
+                }
+            };
+            let mut trial = engine.console.clone();
+            let mut created: Vec<Value> = Vec::new();
+            let mut existing: Vec<Value> = Vec::new();
+            let mut name_to_id: BTreeMap<String, u32> = BTreeMap::new();
+            let mut all_ids: Vec<u32> = Vec::new();
+            for cfg in &wf_src.output_configurations {
+                let key = cfg.name.to_ascii_lowercase();
+                let tid = if let Some(t) = trial.output_templates.iter().find(|t| t.name.eq_ignore_ascii_case(&cfg.name)) {
+                    existing.push(t.to_json());
+                    t.id
+                } else {
+                    let body = json!({
+                        "name": cfg.name,
+                        "container": cfg.container,
+                        "video_codec": cfg.video_codec,
+                        "audio_codec": cfg.audio_codec,
+                    });
+                    match trial.add_output_template(&body) {
+                        Ok(t) => {
+                            created.push(t.to_json());
+                            t.id
+                        }
+                        Err(e) => return (400, json!({"error": format!("legacy configuration '{}': {e}", cfg.name)})),
+                    }
+                };
+                name_to_id.insert(key, tid);
+                if !all_ids.contains(&tid) {
+                    all_ids.push(tid);
+                }
+            }
+            let mut wf = wf_src;
+            let mut linked_outputs: Vec<String> = Vec::new();
+            for out in wf.outputs.iter_mut() {
+                if out.template_id.is_none() && !out.config_name.trim().is_empty() {
+                    if let Some(tid) = name_to_id.get(&out.config_name.trim().to_ascii_lowercase()) {
+                        out.template_id = Some(*tid);
+                        linked_outputs.push(out.name.clone());
+                    }
+                }
+            }
+            let had_legacy = !wf.output_configurations.is_empty();
+            if clear_legacy {
+                wf.output_configurations.clear();
+            }
+            engine.console = trial;
+            if let Some(slot) = engine.workflows.iter_mut().find(|w| w.id == wid) {
+                *slot = wf.clone();
+            }
+            let templates: Vec<Value> = engine.console.output_templates.iter().map(|t| t.to_json()).collect();
+            (200, json!({
+                "ok": true,
+                "workflow_id": wid,
+                "created": created,
+                "existing": existing,
+                "template_ids": all_ids,
+                "linked_outputs": linked_outputs,
+                "had_legacy_configurations": had_legacy,
+                "output_configurations_cleared": clear_legacy && had_legacy,
+                "workflow": wf.to_json(),
+                "templates": templates,
+                "template_count": templates.len(),
+            }))
+        }
         ("GET", ["api", "output-templates", id]) => {
             let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad output template id"})); };
             match engine.console.output_template(tid) {
@@ -3245,7 +3886,70 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 None => (404, json!({"error": "channel not found"})),
             }
         }
+        ("GET", ["api", "channels", id, "discontinuity"]) => {
+            let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad channel id"})); };
+            channel_discontinuity(engine, "GET", cid, "")
+        }
+        ("POST", ["api", "channels", id, "discontinuity"]) => {
+            let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad channel id"})); };
+            channel_discontinuity(engine, "POST", cid, body)
+        }
         ("POST", ["api", "channels", "gang"]) => handle_channel_gang(engine, body),
+        ("POST", ["api", "burn-in", "render"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "burn-in render body must be a JSON object"}));
+            };
+            let input = match o.get("input").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => PathBuf::from(s),
+                None => return (400, json!({"error": "input is required"})),
+            };
+            let output = match o.get("output").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => PathBuf::from(s),
+                None => {
+                    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("capture");
+                    let ext = input.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+                    input.with_file_name(format!("{stem}_burnin.{ext}"))
+                }
+            };
+            let settings = match o.get("burn_in") {
+                Some(b) if !b.is_null() => match crate::spec::BurnInSettings::parse(b) {
+                    Ok(s) => s,
+                    Err(e) => return (400, json!({"error": e})),
+                },
+                _ => {
+                    let wid = match o.get("workflow_id").or_else(|| o.get("workflow")) {
+                        None | Some(Value::Null) => None,
+                        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                            Some(id) => Some(id),
+                            None => return (400, json!({"error": "workflow_id must be a positive integer"})),
+                        },
+                    };
+                    let Some(wid) = wid else {
+                        return (400, json!({"error": "burn_in settings object or workflow_id is required"}));
+                    };
+                    match engine.workflow(wid) {
+                        Some(w) => w.burn_in.clone(),
+                        None => return (404, json!({"error": "workflow not found"})),
+                    }
+                }
+            };
+            let text = o.get("text").or_else(|| o.get("timecode")).and_then(Value::as_str).unwrap_or("00:00:00:00");
+            let duration_secs = match o.get("duration_secs").or_else(|| o.get("duration")) {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_f64() {
+                    Some(d) if d.is_finite() => Some(d),
+                    _ => return (400, json!({"error": "duration_secs must be a number"})),
+                },
+            };
+            match crate::burn_in::render_timecode_burn_in(&input, &output, &settings, text, duration_secs) {
+                Ok(report) => (200, report),
+                Err(e) => {
+                    let skipped = e.starts_with("burn-in unavailable") || e.starts_with("burn-in is disabled");
+                    (400, json!({"ok": false, "applied": false, "skipped": skipped, "error": e}))
+                }
+            }
+        }
         ("GET", ["api", "snmp"]) => {
             let source_oids: Vec<Value> = engine.channels.iter().map(|c| json!({
                 "index": c.id,
@@ -3616,10 +4320,17 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             };
             match engine.run_workflow_with_options(wid, &opts) {
                 Ok((cid, jid)) => {
+                    if let Some(wf) = engine.workflow(wid).cloned() {
+                        let vars = resolve_tape_variables(&wf, None, jid, "", "", false, wf.tape_action.stitch_clips);
+                        let filename = render_tape_output_filename(&wf, &opts.base_name, &vars);
+                        let base = capture_base_output_path(engine, cid, &wf, filename.as_deref(), &opts.base_name);
+                        engine.console.reset_discontinuity_session(cid, Some(jid), &base.to_string_lossy(), false);
+                    }
                     let job = engine.job(jid).cloned();
                     let mut out = json!({
                         "ok": true, "workflow_id": wid, "channel_id": cid, "job_id": jid,
                         "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+                        "discontinuity_session": engine.console.discontinuity_session(cid).map(|s| s.to_json()),
                     });
                     if let Some(j) = job {
                         out["job_state"] = json!(j.state.as_str());
@@ -3908,6 +4619,7 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                         },
                     };
                     engine.start_channel_recording(cid, &opts).map(|jid| {
+                        engine.console.reset_discontinuity_session(cid, Some(jid), &out_path.to_string_lossy(), false);
                         let job = engine.job(jid).cloned();
                         let mut worker_snapshot: Option<Value> = None;
                         if engine.channel(cid).map(|c| c.state) == Some(ChannelState::Recording) {
@@ -4106,11 +4818,9 @@ fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine, state_path:
     let _ = stream.flush();
 }
 
-/// Nonblocking accept loop: serves one HTTP request at a time, ticks the timed-recording
-/// scheduler (`CaptureEngine::tick_time`) with the current Unix epoch seconds and refreshes
-/// the SNMP agent view after every idle iteration, then sleeps ~200 ms before polling again.
-/// Run background probes for groups whose configured `probe_interval_secs` has elapsed since
-/// their last cached probe. Returns the probed group ids.
+/// Synchronous helper kept for direct callers/tests: probe every due group now and return
+/// the updated group ids. The `serve` loop uses `GroupProbeScheduler` so idle iterations are
+/// not blocked by network probes.
 pub fn poll_due_group_probes(engine: &mut CaptureEngine, now_epoch: u64) -> Vec<u32> {
     let due: Vec<(u32, String, u16, String)> = engine
         .groups
@@ -4131,6 +4841,82 @@ pub fn poll_due_group_probes(engine: &mut CaptureEngine, now_epoch: u64) -> Vec<
     probed
 }
 
+/// Bounded background probe scheduler used by the `serve` idle loop: due groups are probed
+/// concurrently on short-lived worker threads (at most `max_parallel` in flight, each probe
+/// bounded by its timeout), and completed results are drained back into engine state on a
+/// later idle iteration. Network latency never blocks request handling or the scheduler tick.
+pub struct GroupProbeScheduler {
+    results: Arc<Mutex<Vec<(u32, console::GroupProbe)>>>,
+    in_flight: HashSet<u32>,
+    max_parallel: usize,
+}
+
+impl GroupProbeScheduler {
+    pub fn new(max_parallel: usize) -> Self {
+        Self {
+            results: Arc::new(Mutex::new(Vec::new())),
+            in_flight: HashSet::new(),
+            max_parallel: max_parallel.max(1),
+        }
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Collect finished background probes into `engine.console.group_probes`; returns the
+    /// ids that were updated.
+    pub fn drain_results(&mut self, engine: &mut CaptureEngine) -> Vec<u32> {
+        let drained: Vec<(u32, console::GroupProbe)> = {
+            let mut guard = self.results.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let mut updated = Vec::with_capacity(drained.len());
+        for (id, probe) in drained {
+            engine.console.group_probes.insert(id, probe);
+            self.in_flight.remove(&id);
+            updated.push(id);
+        }
+        updated
+    }
+
+    /// Dispatch due groups to bounded background probes. Returns the ids dispatched now.
+    pub fn dispatch_due(&mut self, engine: &CaptureEngine, now_epoch: u64, timeout_ms: u64) -> Vec<u32> {
+        if self.in_flight.len() >= self.max_parallel {
+            return Vec::new();
+        }
+        let capacity = self.max_parallel - self.in_flight.len();
+        let due: Vec<(u32, String, u16, String)> = engine
+            .groups
+            .iter()
+            .filter(|g| g.probe_interval_secs > 0 && !self.in_flight.contains(&g.id))
+            .filter(|g| match engine.console.group_probes.get(&g.id) {
+                None => true,
+                Some(p) => now_epoch.saturating_sub(p.probed_at_epoch) >= u64::from(g.probe_interval_secs),
+            })
+            .take(capacity)
+            .map(|g| (g.id, g.address.clone(), g.port, g.probe_mode.clone()))
+            .collect();
+        let timeout_ms = timeout_ms.clamp(50, 5_000);
+        let mut dispatched = Vec::new();
+        for (id, address, port, mode) in due {
+            let results = Arc::clone(&self.results);
+            let spawn = std::thread::Builder::new()
+                .name(format!("group-probe-{id}"))
+                .spawn(move || {
+                    let probe = console::probe_group_peer_mode(&address, port, timeout_ms, &mode);
+                    let mut guard = results.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.push((id, probe));
+                });
+            if spawn.is_ok() {
+                self.in_flight.insert(id);
+                dispatched.push(id);
+            }
+        }
+        dispatched
+    }
+}
+
 pub fn serve(engine: &mut CaptureEngine, listener: TcpListener) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
     let _push_daemon = crate::push_daemon::maybe_spawn_from_env();
@@ -4142,6 +4928,7 @@ pub fn serve(engine: &mut CaptureEngine, listener: TcpListener) -> std::io::Resu
             }
         }
     }
+    let mut probe_scheduler = GroupProbeScheduler::new(8);
     loop {
         match listener.accept() {
             Ok((mut s, _peer)) => {
@@ -4152,9 +4939,10 @@ pub fn serve(engine: &mut CaptureEngine, listener: TcpListener) -> std::io::Resu
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 let started = engine.tick_time(crate::workflow::unix_now_secs());
                 let _ = spawn_ingest_for_started_jobs(engine, &started);
-                let _ = poll_due_group_probes(engine, crate::workflow::unix_now_secs() as u64);
+                let probed = probe_scheduler.drain_results(engine);
+                let _ = probe_scheduler.dispatch_due(engine, crate::workflow::unix_now_secs() as u64, 600);
                 engine.snmp_agent.refresh(engine);
-                if !started.is_empty() {
+                if !started.is_empty() || !probed.is_empty() {
                     if let Some(path) = &state_path {
                         let _ = engine.save_state_file(path);
                     }
