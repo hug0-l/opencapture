@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+use crate::dai::{self, DaiAction, DaiRule, DaiTrigger};
 use crate::groups::{self, Group};
 use crate::openapi;
 use crate::rules;
+use crate::schedule;
 use crate::settings;
 use crate::slate;
 use crate::snmp;
@@ -137,6 +139,194 @@ fn group_key_matches(g: &Group, key: &str) -> bool {
         Ok(id) => g.id == id,
         Err(_) => g.name == key,
     }
+}
+
+// ---------------- DAI rules helpers ----------------
+
+fn dai_action_str(action: &DaiAction) -> &'static str {
+    match action {
+        DaiAction::Start => "Start",
+        DaiAction::Stop => "Stop",
+    }
+}
+
+fn dai_action_from_str(s: &str) -> Result<Option<DaiAction>, String> {
+    match s.trim() {
+        "Start" | "start" | "START" => Ok(Some(DaiAction::Start)),
+        "Stop" | "stop" | "STOP" => Ok(Some(DaiAction::Stop)),
+        _ => Err("rule action must be Start or Stop".into()),
+    }
+}
+
+fn dai_extracted_json(pair: &(String, String)) -> Value {
+    json!({"variable_name": pair.0, "value": pair.1})
+}
+
+fn dai_rule_json(rule: &DaiRule) -> Value {
+    json!({
+        "description": rule.description,
+        "action": rule.action.as_ref().map(dai_action_str),
+        "ignore_event_ids": rule.ignore_event_ids,
+        "segmentation_type_id": rule.segmentation_type_id,
+        "extract_variable": rule.extract_variable.as_ref().map(dai_extracted_json),
+    })
+}
+
+fn dai_rule_from_json(v: &Value) -> Result<DaiRule, String> {
+    let o = v.as_object().ok_or_else(|| "rule must be a JSON object".to_string())?;
+    let description = match o.get("description") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err("rule description must be a string".into()),
+    };
+    let action = match o.get("action") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => dai_action_from_str(s)?,
+        Some(_) => return Err("rule action must be Start or Stop".into()),
+    };
+    let ignore_event_ids = match o.get("ignore_event_ids") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("rule ignore_event_ids must be a boolean".into()),
+    };
+    let segmentation_type_id = match o.get("segmentation_type_id") {
+        None | Some(Value::Null) => None,
+        Some(x) => match x.as_u64().and_then(|n| u16::try_from(n).ok()) {
+            Some(n) => Some(n),
+            None => return Err("rule segmentation_type_id must be an integer 0..=65535".into()),
+        },
+    };
+    let extract_variable = match o.get("extract_variable") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => {
+            let name = m
+                .get("variable_name")
+                .or_else(|| m.get("variableName"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "extract_variable.variable_name must be a string".to_string())?;
+            let value = m
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "extract_variable.value must be a string".to_string())?;
+            Some((name.to_string(), value.to_string()))
+        }
+        Some(Value::Array(a)) if a.len() == 2 => {
+            match (a[0].as_str(), a[1].as_str()) {
+                (Some(n), Some(v)) => Some((n.to_string(), v.to_string())),
+                _ => return Err("extract_variable pair must contain two strings".into()),
+            }
+        }
+        Some(_) => return Err("extract_variable must be {variable_name, value}, [name, value] or null".into()),
+    };
+    Ok(DaiRule { description, action, ignore_event_ids, segmentation_type_id, extract_variable })
+}
+
+fn dai_rules_from_value(v: &Value) -> Result<Vec<DaiRule>, String> {
+    match v {
+        Value::String(xml) => dai::parse_dai_rules(xml),
+        Value::Array(items) => items.iter().map(dai_rule_from_json).collect(),
+        Value::Object(o) => {
+            for key in ["xml", "rules_xml"] {
+                if let Some(x) = o.get(key) {
+                    if x.is_null() {
+                        continue;
+                    }
+                    let xml = x.as_str().ok_or_else(|| format!("{key} must be rules XML text"))?;
+                    return dai::parse_dai_rules(xml);
+                }
+            }
+            match o.get("rules") {
+                Some(Value::String(xml)) => dai::parse_dai_rules(xml),
+                Some(Value::Array(items)) => items.iter().map(dai_rule_from_json).collect(),
+                Some(Value::Null) | None => Err("rules XML is required (xml, rules_xml or rules)".into()),
+                Some(_) => Err("rules must be rules XML text or an array of rule objects".into()),
+            }
+        }
+        _ => Err("expected rules XML text or a JSON object with xml/rules".into()),
+    }
+}
+
+/// `POST /api/dai/rules/parse` accepts raw rules XML text or JSON (`"..."`, `{"xml": "..."}`,
+/// `{"rules_xml": "..."}` or `{"rules": [...]}`).
+fn parse_dai_rules_request(body: &str) -> Result<Vec<DaiRule>, String> {
+    let t = body.trim();
+    if t.is_empty() {
+        return Err("request body is empty".into());
+    }
+    let first = t.chars().next().unwrap_or_default();
+    if first == '{' || first == '[' || first == '"' {
+        let v: Value = serde_json::from_str(t).map_err(|e| format!("invalid JSON: {e}"))?;
+        dai_rules_from_value(&v)
+    } else {
+        dai::parse_dai_rules(t)
+    }
+}
+
+fn opt_u64(o: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u64>, String> {
+    match o.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{key} must be a non-negative integer")),
+    }
+}
+
+fn opt_nonneg_number(o: &serde_json::Map<String, Value>, key: &str) -> Result<(), String> {
+    match o.get(key) {
+        None | Some(Value::Null) => Ok(()),
+        Some(v) => match v.as_f64() {
+            Some(n) if n.is_finite() && n >= 0.0 => Ok(()),
+            _ => Err(format!("{key} must be a non-negative number")),
+        },
+    }
+}
+
+// ---------------- SNMP trap helpers ----------------
+
+fn parse_trap_kind(raw: &str) -> Result<snmp::TrapKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "los" | "loss_of_signal" | "loss-of-signal" | "livelossofsignalev" => Ok(snmp::TrapKind::LossOfSignal),
+        "encoder" | "encoder_failed" | "encoder-failed" | "liveencoderfailedev" => Ok(snmp::TrapKind::EncoderFailed),
+        "disk" | "disk_space" | "disk-space" | "livediskspaceev" => Ok(snmp::TrapKind::DiskSpace),
+        other => Err(format!("unknown trap kind '{other}' (expected los, encoder or disk)")),
+    }
+}
+
+fn parse_trap_bool(o: &serde_json::Map<String, Value>, keys: &[&str]) -> Result<Option<bool>, String> {
+    for key in keys {
+        let Some(v) = o.get(*key) else { continue };
+        if v.is_null() {
+            continue;
+        }
+        return match v {
+            Value::Bool(b) => Ok(Some(*b)),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "lost" | "failed" => Ok(Some(true)),
+                "false" | "0" | "no" | "gained" | "ok" => Ok(Some(false)),
+                _ => Err(format!("{key} must be a boolean state (true/false)")),
+            },
+            _ => Err(format!("{key} must be a boolean state")),
+        };
+    }
+    Ok(None)
+}
+
+fn parse_disk_space_state(raw: &str) -> Result<snmp::DiskSpaceState, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Ok(snmp::DiskSpaceState::Low),
+        "critical" => Ok(snmp::DiskSpaceState::Critical),
+        "exhausted" => Ok(snmp::DiskSpaceState::Exhausted),
+        other => Err(format!("unknown disk_state '{other}' (expected Low, Critical or Exhausted)")),
+    }
+}
+
+fn trap_kind_catalog() -> Vec<(&'static str, snmp::TrapEvent)> {
+    vec![
+        ("los", snmp::loss_of_signal_trap("cap1", "SDI 1", true, 1234)),
+        ("encoder", snmp::encoder_failed_trap("cap1", "enc-A", true, 1234)),
+        ("disk", snmp::disk_space_trap("cap1", snmp::DiskSpaceState::Critical, 1234)),
+    ]
 }
 
 /// Route a request without a body (GET/DELETE convenience).
@@ -307,6 +497,35 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 (404, json!({"error": "live store not found"}))
             }
         }
+        ("POST", ["api", "stores", name, "usage"]) => {
+            if engine.store(name).is_none() {
+                return (404, json!({"error": "live store not found"}));
+            }
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "usage body must be a JSON object"}));
+            };
+            let used_pct = match o.get("used_pct") {
+                Some(x) => match x.as_f64().map(storage::validate_used_pct) {
+                    Some(Ok(u)) => u,
+                    Some(Err(e)) => return (400, json!({"error": e})),
+                    None => return (400, json!({"error": "used_pct must be a number between 0 and 100"})),
+                },
+                None => return (400, json!({"error": "used_pct is required"})),
+            };
+            let warn = engine.settings.warn_pct;
+            let critical = engine.settings.critical_pct;
+            let state = storage::disk_state(used_pct, warn, critical).as_str();
+            engine.store_usage.insert(name.to_string(), used_pct);
+            (200, json!({
+                "ok": true,
+                "name": name,
+                "used_pct": used_pct,
+                "state": state,
+                "disk_state": state,
+                "thresholds": engine.settings.thresholds_json(),
+            }))
+        }
         ("DELETE", ["api", "stores"]) => {
             let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
             let Some(name) = v.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
@@ -439,6 +658,63 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             "segment_minutes_max": crate::rules::RECURRING_MAX_MINUTES,
             "web_service_queue_limit": crate::mimir::MAX_WEB_SERVICE_QUEUE,
         })),
+        ("POST", ["api", "schedule", "plan"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "plan body must be a JSON object"}));
+            };
+            let read_time = |key: &str| -> Result<f64, String> {
+                match o.get(key) {
+                    Some(x) => match x.as_f64() {
+                        Some(n) if n.is_finite() && n >= 0.0 => Ok(n),
+                        _ => Err(format!("{key} must be a non-negative finite number")),
+                    },
+                    None => Err(format!("{key} is required")),
+                }
+            };
+            let now_secs = match read_time("now_secs") { Ok(n) => n, Err(e) => return (400, json!({"error": e})) };
+            let start_secs = match read_time("start_secs") { Ok(n) => n, Err(e) => return (400, json!({"error": e})) };
+            let duration_secs = match o.get("duration_secs").map(Value::as_u64) {
+                Some(Some(n)) => n,
+                Some(None) => return (400, json!({"error": "duration_secs must be a non-negative integer"})),
+                None => return (400, json!({"error": "duration_secs is required"})),
+            };
+            let segment_minutes = match opt_u64(o, "segment_minutes") {
+                Ok(None) => None,
+                Ok(Some(n)) => match u32::try_from(n) {
+                    Ok(x) => Some(x),
+                    Err(_) => return (400, json!({"error": "segment_minutes is out of range"})),
+                },
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let event_start_secs = match opt_u64(o, "event_start_secs") {
+                Ok(n) => n,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let caldav_minutes = match opt_u64(o, "caldav_minutes") {
+                Ok(None) => None,
+                Ok(Some(n)) => match u32::try_from(n) {
+                    Ok(x) => Some(x),
+                    Err(_) => return (400, json!({"error": "caldav_minutes is out of range"})),
+                },
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let window = schedule::plan_window(now_secs, start_secs, duration_secs);
+            let window_json = schedule::window_to_json(&window);
+            let recurring = segment_minutes.map(|m| schedule::recurring_segment_count(duration_secs, m));
+            let caldav_allows = event_start_secs.map(|ev| schedule::caldav_queue_allows(ev, now_secs.floor() as u64));
+            let caldav_valid = caldav_minutes.map(schedule::valid_caldav_duration);
+            (200, json!({
+                "window": window_json,
+                "startOffsetSecs": window.start_offset_secs,
+                "durationSecs": window.duration_secs,
+                "nextDay": window.next_day,
+                "recurring_segment_count": recurring,
+                "caldav_queue_allows": caldav_allows,
+                "valid_caldav_duration": caldav_valid,
+                "caldav_duration_valid": caldav_valid,
+            }))
+        }
         ("GET", ["api", "sources"]) => {
             let list: Vec<Value> = engine.channels.iter().map(|c| json!({
                 "channel_id": c.id, "name": c.source, "workflow": c.name,
@@ -529,6 +805,175 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 ],
                 "status_group": snmp::STATUS_GROUP.iter().map(|(n, o)| json!({"name": n, "oid": o})).collect::<Vec<_>>(),
             }))
+        }
+        ("GET", ["api", "snmp", "traps"]) => {
+            let traps: Vec<Value> = trap_kind_catalog().into_iter().map(|(kind_code, ev)| {
+                json!({
+                    "kind": kind_code,
+                    "name": ev.kind.name(),
+                    "oid": ev.kind.oid(),
+                    "trapOid": ev.kind.oid(),
+                    "varbindOids": ev.kind.varbind_oids(),
+                    "example": ev.to_json(),
+                })
+            }).collect();
+            (200, json!({"traps": traps, "count": traps.len()}))
+        }
+        ("POST", ["api", "snmp", "traps", "preview"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "preview body must be a JSON object"}));
+            };
+            let kind = match o.get("kind") {
+                Some(Value::String(s)) => match parse_trap_kind(s) {
+                    Ok(k) => k,
+                    Err(e) => return (400, json!({"error": e})),
+                },
+                Some(_) => return (400, json!({"error": "kind must be a string (los, encoder or disk)"})),
+                None => return (400, json!({"error": "kind is required (los, encoder or disk)"})),
+            };
+            let server_name = match o.get("server_name") {
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                Some(Value::String(_)) => return (400, json!({"error": "server_name must not be empty"})),
+                Some(_) => return (400, json!({"error": "server_name must be a string"})),
+                None => return (400, json!({"error": "server_name is required"})),
+            };
+            let subject = match o.get("subject") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(_) => return (400, json!({"error": "subject must be a string"})),
+            };
+            let timestamp_ms = match opt_u64(o, "timestamp_ms") {
+                Ok(Some(n)) => n,
+                Ok(None) => 0,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let ev = match kind {
+                snmp::TrapKind::LossOfSignal => {
+                    let lost = match parse_trap_bool(o, &["lost", "state"]) {
+                        Ok(b) => b.unwrap_or(false),
+                        Err(e) => return (400, json!({"error": e})),
+                    };
+                    snmp::loss_of_signal_trap(&server_name, &subject, lost, timestamp_ms)
+                }
+                snmp::TrapKind::EncoderFailed => {
+                    let failed = match parse_trap_bool(o, &["failed", "state"]) {
+                        Ok(b) => b.unwrap_or(false),
+                        Err(e) => return (400, json!({"error": e})),
+                    };
+                    snmp::encoder_failed_trap(&server_name, &subject, failed, timestamp_ms)
+                }
+                snmp::TrapKind::DiskSpace => {
+                    let raw_state = match (o.get("disk_state"), o.get("state")) {
+                        (Some(Value::String(s)), _) => Some(s.as_str()),
+                        (_, Some(Value::String(s))) => Some(s.as_str()),
+                        (Some(Value::Null), Some(Value::Null)) | (None, None) => None,
+                        (Some(Value::Null), None) | (None, Some(Value::Null)) => None,
+                        _ => return (400, json!({"error": "disk_state must be Low, Critical or Exhausted"})),
+                    };
+                    let disk_state = match raw_state {
+                        Some(s) => match parse_disk_space_state(s) {
+                            Ok(d) => d,
+                            Err(e) => return (400, json!({"error": e})),
+                        },
+                        None => snmp::DiskSpaceState::Low,
+                    };
+                    snmp::disk_space_trap(&server_name, disk_state, timestamp_ms)
+                }
+            };
+            (200, ev.to_json())
+        }
+        // ---------------- DAI rules ----------------
+        ("POST", ["api", "dai", "rules", "parse"]) => {
+            match parse_dai_rules_request(body) {
+                Ok(rules) => {
+                    let list: Vec<Value> = rules.iter().map(dai_rule_json).collect();
+                    (200, json!({"ok": true, "count": list.len(), "rules": list}))
+                }
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("POST", ["api", "dai", "match"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "match body must be a JSON object"}));
+            };
+            let rules = match dai_rules_from_value(&v) {
+                Ok(r) => r,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let segmentation_type_id = match opt_u64(o, "segmentation_type_id") {
+                Ok(Some(n)) => match u16::try_from(n) {
+                    Ok(x) => x,
+                    Err(_) => return (400, json!({"error": "segmentation_type_id must be 0..=65535"})),
+                },
+                Ok(None) => 0,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let event_id = match opt_u64(o, "event_id") {
+                Ok(Some(n)) => n,
+                Ok(None) => 0,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            if let Err(e) = opt_nonneg_number(o, "duration") {
+                return (400, json!({"error": e}));
+            }
+            let mut trigger = DaiTrigger::new(rules);
+            match trigger.on_marker(segmentation_type_id, event_id) {
+                Some(m) => {
+                    let rule = trigger.rules.get(m.rule_index).map(dai_rule_json).unwrap_or(Value::Null);
+                    (200, json!({
+                        "matched": true,
+                        "action": dai_action_str(&m.action),
+                        "rule_index": m.rule_index,
+                        "extracted": m.extracted.as_ref().map(dai_extracted_json),
+                        "rule": rule,
+                        "recording": trigger.is_recording(),
+                        "armed_event_id": trigger.armed_event_id(),
+                    }))
+                }
+                None => (200, json!({
+                    "matched": false,
+                    "action": Value::Null,
+                    "rule_index": Value::Null,
+                    "extracted": Value::Null,
+                    "rule": Value::Null,
+                    "recording": trigger.is_recording(),
+                    "armed_event_id": trigger.armed_event_id(),
+                })),
+            }
+        }
+        // ---------------- Mimir output writer ----------------
+        ("GET", ["api", "mimir"]) => (200, engine.mimir.to_json()),
+        ("POST", ["api", "mimir", "start"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "start body must be a JSON object"}));
+            };
+            let base_name = match o.get("base_name") {
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                Some(Value::String(_)) => return (400, json!({"error": "base_name must not be empty"})),
+                Some(_) => return (400, json!({"error": "base_name must be a string"})),
+                None => return (400, json!({"error": "base_name is required"})),
+            };
+            engine.mimir.start(&base_name);
+            let mut out = engine.mimir.to_json();
+            if let Some(m) = out.as_object_mut() {
+                m.insert("ok".into(), json!(true));
+            }
+            (200, out)
+        }
+        ("POST", ["api", "mimir", "emit"]) => match engine.mimir.emit_segment() {
+            Ok(seg) => (200, seg.to_json()),
+            Err(e) => (409, json!({"error": e})),
+        },
+        ("POST", ["api", "mimir", "stop"]) => {
+            engine.mimir.stop();
+            let mut out = engine.mimir.to_json();
+            if let Some(m) = out.as_object_mut() {
+                m.insert("ok".into(), json!(true));
+            }
+            (200, out)
         }
         ("GET", ["api", "jobs"]) => {
             let filter = match action_filter(query) { Ok(f) => f, Err(e) => return e };
@@ -937,6 +1382,10 @@ mod tests {
         for path in [
             "/health", "/api/version", "/api/sources", "/api/channels",
             "/api/channels/{id}", "/api/channels/{id}/{action}", "/api/jobs", "/api/snmp",
+            "/api/snmp/traps", "/api/snmp/traps/preview",
+            "/api/dai/rules/parse", "/api/dai/match",
+            "/api/mimir", "/api/mimir/start", "/api/mimir/emit", "/api/mimir/stop",
+            "/api/stores/{name}/usage", "/api/schedule/plan",
             "/api/workflows", "/api/workflows/{id}", "/api/workflows/{id}/run",
             "/api/source-types", "/api/openapi.json",
         ] {

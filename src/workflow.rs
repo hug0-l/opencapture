@@ -349,6 +349,8 @@ pub struct CaptureEngine {
     pub groups: Vec<Group>,
     /// Persisted console settings (`/api/settings`).
     pub settings: Settings,
+    /// Mimir output writer state (`/api/mimir` routes).
+    pub mimir: crate::mimir_writer::MimirWriter,
     next_id: u32,
     next_job: u64,
     next_workflow: u32,

@@ -54,8 +54,10 @@ pub fn is_unc(path: &str) -> bool {
 pub fn store_view(store: &LiveStore, used_pct: f32, warn_pct: u8, critical_pct: u8) -> Value {
     let mut v = store.to_json();
     if let Some(o) = v.as_object_mut() {
+        let state = disk_state(used_pct, warn_pct, critical_pct).as_str();
         o.insert("used_pct".into(), json!(used_pct));
-        o.insert("disk_state".into(), json!(disk_state(used_pct, warn_pct, critical_pct).as_str()));
+        o.insert("disk_state".into(), json!(state));
+        o.insert("state".into(), json!(state));
     }
     v
 }

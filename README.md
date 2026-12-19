@@ -41,7 +41,11 @@ Dependencies: `serde_json` only (std HTTP server in `src/http.rs`). The OpenAPI 
 | `GET/POST/DELETE /api/stores` (`DELETE` takes body `{name}`), `DELETE /api/stores/{name}` | Live Stores (`storage::LiveStore`): `validate_live_store` (name/location required, alias requires both UNC paths), duplicate names 409, reported `used_pct` → `disk_state` from active thresholds |
 | `GET/POST/PUT/DELETE /api/groups`, `PUT/DELETE /api/groups/{id-or-name}` (`DELETE` also accepts body `{id}` or `{name}`) | Group Portal groups `{name, address, port, users[]}`; users as `{name, role}` or plain name (role Operator); roles `Administrator`, `Operator`, `Scheduler`, `Monitor`; default port 8084 |
 | `GET/POST /api/settings` | `live_stream_url` (default `http://localhost:8089/`, HTTP/HTTPS only) + storage thresholds (`warn_pct` 90, `critical_pct` 98, `job_expiry_hours` 24); partial, atomic updates |
-| `GET /api/snmp`, `GET /api/schedule-info` | SNMP OID view and trigger/schedule limits |
+| `GET /api/snmp`, `GET /api/snmp/traps`, `POST /api/snmp/traps/preview` | SNMP OID view, the three MIB notifications with trap OID + varbind OID order + examples, and `TrapEvent` varbind preview (`kind` `los`/`encoder`/`disk`) |
+| `POST /api/dai/rules/parse`, `POST /api/dai/match` | DAI rules XML → `DaiRule` JSON (raw XML, `{xml}` or `{rules_xml}`/`{rules}`); feed one SCTE-104 marker to `DaiTrigger::on_marker` and return the matched rule/action (`Start`/`Stop`) |
+| `GET /api/mimir`, `POST /api/mimir/{start,emit,stop}` | `MimirWriter` state in engine state; `start` `{base_name}`, `emit` segment JSON (`highres.NNNNNN.ts` / `webproxy.NNNNNN.ts` / `live.NNNNN.jpg`, 409 when stopped), `stop` |
+| `POST /api/stores/{name}/usage` | Record operator-reported `used_pct` for a Live Store; returns `{name, used_pct, state, thresholds}` using active settings thresholds (defaults 90/98); `GET /api/stores` exposes `used_pct`/`disk_state`/`state` |
+| `GET /api/schedule-info`, `POST /api/schedule/plan` | Trigger/schedule limits and planning helper (`plan_window` + optional `recurring_segment_count`, `caldav_queue_allows`, `valid_caldav_duration`) |
 
 ### Validation rules implemented
 
@@ -114,14 +118,17 @@ version and an **OpenAPI** link to `/api/openapi.json`. Every panel is functiona
   reported Disk used %) with inline validation errors, and the stores table with Used % and the
   classified `disk_state` badge (Ok/Warning/Critical) plus Delete. **Triggers** lists the five
   trigger kinds with documented settings (Manual, DAI/SCTE-104, Recurring Segment 5–480 min,
-  CalDAV 15 min–9 h, Web Service port 17000 / 16-job queue).
+  CalDAV 15 min–9 h, Web Service port 17000 / 16-job queue). **DAI rules &amp; match** parses rules
+  XML via `POST /api/dai/rules/parse` and feeds a segmentation type/event id marker to
+  `POST /api/dai/match`.
 - **Group Portal** — functional CRUD over `/api/groups`: create/edit/delete groups with name,
   address, port (default 8084) and users (`name: role` per line; roles Administrator, Operator,
   Scheduler, Monitor) and a groups table with per-user tags.
 - **Live Stream** — shows the stored `live_stream_url` (default `http://localhost:8089/`), a
   managed-by **OpenCapture Stream** note, an **Open Live Stream** link that opens the configured URL
   in a new tab, and a form that saves the URL through `POST /api/settings`.
-- **SNMP** — scalars, live source OID table, notifications and status group.
+- **SNMP** — scalars, live source OID table, notifications and status group, plus a **Trap preview**
+  form that posts to `POST /api/snmp/traps/preview` and shows the varbind JSON in MIB order.
 
 The active workspace auto-refreshes every 2 s and API errors are shown inline. Status/selection
 tables and the active tab keep their state across refreshes; settings inputs are not overwritten
@@ -142,14 +149,17 @@ Covered: source-definition CRUD and SRT/flow-control validation; Live Store CRUD
 disk states; Group Portal CRUD and roles; settings/Live Stream URL validation; derived channel
 groups; Tape workflows, workflow PUT, `?action=` filters; record options (base name, timed,
 timecodes, duration, ignore discontinuity) persisted on jobs; SVG slate route and content type;
-OpenAPI paths and methods; embedded-GUI labels and absence of placeholder banners.
+OpenAPI paths and methods; embedded-GUI labels and absence of placeholder banners; DAI rules
+parse/match; SNMP trap catalog/preview (varbind OID order); MimirWriter start/emit/stop; Live Store
+usage reporting; schedule plan helpers.
 
 ## Status
 - [x] bundle manifest (`suite.rs`) for Capture + Source + Stream
 - [x] workflow JSON document schema (LC-08) + `/api/workflows` REST (GET/POST/GET id/PUT/DELETE/run)
 - [x] OpenAPI 3.1 document (`/api/openapi.json`, `openapi.rs`) and source-type model
   (`/api/source-types`, `sources.rs`: SDI/TS/RTMP/SRT/NDI/ST2110 + SRT defaults per LC-04)
-- [x] capture engine, triggers, Mimir naming, DAI rules, SNMP OID view, HTTP API, rules
+- [x] capture engine, triggers, Mimir naming, DAI rules (HTTP parse/match), SNMP OID view + trap
+  catalog/preview, MimirWriter state routes, store usage reporting, schedule plan helper, HTTP API, rules
 - [x] persisted console stores in engine state: source definitions, Live Stores (+ reported disk
   state), Group Portal groups, console settings (`live_stream_url`, thresholds)
 - [x] embedded Web GUI with all panels functional (Live Capture workbench + Record dialog options +

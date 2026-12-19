@@ -220,6 +220,78 @@ pub fn document() -> Value {
                     "responses": { "200": json_response("SNMP view") }
                 }
             },
+            "/api/snmp/traps": {
+                "get": {
+                    "summary": "SNMP trap catalog: the 3 MIB notifications with trap OID, varbind OID order and example event JSON",
+                    "responses": { "200": json_response("Trap catalog ({traps, count})") }
+                }
+            },
+            "/api/snmp/traps/preview": {
+                "post": {
+                    "summary": "Build a TrapEvent from a kind (los/encoder/disk) and return its varbind JSON (TrapEvent::to_json)",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["kind", "server_name"],
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["los", "encoder", "disk"] },
+                            "server_name": { "type": "string" },
+                            "subject": { "type": "string", "description": "Source name (los) or encoder name (encoder)" },
+                            "state": { "oneOf": [{ "type": "boolean" }, { "type": "string" }], "description": "Boolean true/false for los/encoder; Low/Critical/Exhausted for disk" },
+                            "lost": { "type": "boolean", "description": "Loss-of-signal flag (los)" },
+                            "failed": { "type": "boolean", "description": "Encoder-failed flag (encoder)" },
+                            "disk_state": { "type": "string", "enum": ["Low", "Critical", "Exhausted"] },
+                            "timestamp_ms": { "type": "integer", "minimum": 0, "default": 0 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("TrapEvent JSON ({kind, trapOid, timestampMs, varbinds})"),
+                        "400": json_response("Invalid kind or field")
+                    }
+                }
+            },
+            "/api/dai/rules/parse": {
+                "post": {
+                    "summary": "Parse DAI rules XML (raw text or {xml}) into DaiRule JSON",
+                    "requestBody": json_body_schema(true, json!({
+                        "oneOf": [
+                            { "type": "string", "description": "Rules XML text" },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "xml": { "type": "string" },
+                                    "rules_xml": { "type": "string" },
+                                    "rules": { "description": "Rules XML text or array of rule objects" }
+                                }
+                            }
+                        ]
+                    })),
+                    "responses": {
+                        "200": json_response("Parsed rules ({ok, count, rules})"),
+                        "400": json_response("Invalid rules XML or body")
+                    }
+                }
+            },
+            "/api/dai/match": {
+                "post": {
+                    "summary": "Feed one SCTE-104 marker to DaiTrigger::on_marker and return the matched rule/action",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "properties": {
+                            "xml": { "type": "string", "description": "DAI rules XML" },
+                            "rules_xml": { "type": "string", "description": "Alias for xml" },
+                            "rules": { "description": "Rules XML text or array of rule objects" },
+                            "segmentation_type_id": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                            "event_id": { "type": "integer", "minimum": 0 },
+                            "duration": { "type": "number", "minimum": 0 },
+                            "extracted": { "description": "Optional extracted variable hint (accepted for compatibility)" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Match result ({matched, action, rule_index, extracted, rule, recording, armed_event_id})"),
+                        "400": json_response("Invalid body, rules or marker numbers")
+                    }
+                }
+            },
             "/api/workflows": {
                 "get": {
                     "summary": "List workflow JSON documents; optionally filter by action (e.g. ?action=Tape)",
@@ -404,6 +476,24 @@ pub fn document() -> Value {
                     }
                 }
             },
+            "/api/stores/{name}/usage": {
+                "post": {
+                    "summary": "Record reported disk usage for a Live Store and classify disk_state under active settings thresholds",
+                    "parameters": [string_path_param("name", "Live Store name (percent-encoded)")],
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["used_pct"],
+                        "properties": {
+                            "used_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Usage recorded ({ok, name, used_pct, state, thresholds})"),
+                        "400": json_response("Invalid used_pct or body"),
+                        "404": json_response("Live Store not found")
+                    }
+                }
+            },
             "/api/groups": {
                 "get": {
                     "summary": "List Group Portal groups and documented roles",
@@ -526,6 +616,62 @@ pub fn document() -> Value {
                     "responses": { "200": json_response("Schedule and trigger limits") }
                 }
             },
+            "/api/schedule/plan": {
+                "post": {
+                    "summary": "Plan a recording window with schedule::plan_window plus optional recurring segment count, CalDAV queue window and CalDAV duration checks",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["now_secs", "start_secs", "duration_secs"],
+                        "properties": {
+                            "now_secs": { "type": "number", "minimum": 0 },
+                            "start_secs": { "type": "number", "minimum": 0 },
+                            "duration_secs": { "type": "integer", "minimum": 0 },
+                            "segment_minutes": { "type": "integer", "minimum": 0 },
+                            "event_start_secs": { "type": "integer", "minimum": 0 },
+                            "caldav_minutes": { "type": "integer", "minimum": 0 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Plan ({window, startOffsetSecs, durationSecs, nextDay, recurring_segment_count, caldav_queue_allows, valid_caldav_duration})"),
+                        "400": json_response("Missing or invalid numeric field")
+                    }
+                }
+            },
+            "/api/mimir": {
+                "get": {
+                    "summary": "MimirWriter state (baseName, recording, nextIndex, segmentSecs, segments)",
+                    "responses": { "200": json_response("Mimir writer state") }
+                }
+            },
+            "/api/mimir/start": {
+                "post": {
+                    "summary": "Start a Mimir recording session (monotonic segment index)",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["base_name"],
+                        "properties": { "base_name": { "type": "string" } }
+                    })),
+                    "responses": {
+                        "200": json_response("Mimir writer state"),
+                        "400": json_response("Invalid or missing base_name")
+                    }
+                }
+            },
+            "/api/mimir/emit": {
+                "post": {
+                    "summary": "Finalize one Mimir segment (highres/webproxy/live thumbnail names)",
+                    "responses": {
+                        "200": json_response("Segment JSON ({index, highres, webproxy, thumbnail, durationSecs})"),
+                        "409": json_response("Writer is not recording")
+                    }
+                }
+            },
+            "/api/mimir/stop": {
+                "post": {
+                    "summary": "Stop the Mimir recording session (next start continues the segment index)",
+                    "responses": { "200": json_response("Mimir writer state") }
+                }
+            },
             "/api/openapi.json": {
                 "get": {
                     "summary": "This OpenAPI 3.1 document",
@@ -552,6 +698,14 @@ mod tests {
         ("/api/jobs", &["get"]),
         ("/api/jobs/{id}/start", &["post"]),
         ("/api/snmp", &["get"]),
+        ("/api/snmp/traps", &["get"]),
+        ("/api/snmp/traps/preview", &["post"]),
+        ("/api/dai/rules/parse", &["post"]),
+        ("/api/dai/match", &["post"]),
+        ("/api/mimir", &["get"]),
+        ("/api/mimir/start", &["post"]),
+        ("/api/mimir/emit", &["post"]),
+        ("/api/mimir/stop", &["post"]),
         ("/api/workflows", &["get", "post"]),
         ("/api/workflows/{id}", &["get", "put", "delete"]),
         ("/api/workflows/{id}/run", &["post"]),
@@ -560,10 +714,12 @@ mod tests {
         ("/api/source-defs/{id}", &["get", "put", "delete"]),
         ("/api/stores", &["get", "post", "delete"]),
         ("/api/stores/{name}", &["delete"]),
+        ("/api/stores/{name}/usage", &["post"]),
         ("/api/groups", &["get", "post", "delete"]),
         ("/api/groups/{id}", &["put", "delete"]),
         ("/api/settings", &["get", "post"]),
         ("/api/schedule-info", &["get"]),
+        ("/api/schedule/plan", &["post"]),
         ("/api/openapi.json", &["get"]),
     ];
 
@@ -574,7 +730,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 24);
+        assert_eq!(EXPECTED.len(), 34);
     }
 
     #[test]

@@ -191,6 +191,14 @@
     storesBody: $('stores-body'),
     storesCount: $('stores-count'),
 
+    // DAI tools (Triggers view)
+    daiForm: $('dai-form'),
+    daiRules: $('dai-rules'),
+    daiSeg: $('dai-seg'),
+    daiEvent: $('dai-event'),
+    daiParseBtn: $('dai-parse-btn'),
+    daiOutput: $('dai-output'),
+
     // SNMP
     snmpMeta: $('snmp-meta'),
     snmpScalars: $('snmp-scalars'),
@@ -202,6 +210,13 @@
     snmpSourcesCount: $('snmp-sources-count'),
     snmpStatusBody: $('snmp-status-body'),
     snmpStatusCount: $('snmp-status-count'),
+    snmpTrapForm: $('snmp-trap-form'),
+    snmpTrapKind: $('snmp-trap-kind'),
+    snmpTrapServer: $('snmp-trap-server'),
+    snmpTrapSubject: $('snmp-trap-subject'),
+    snmpTrapState: $('snmp-trap-state'),
+    snmpTrapTs: $('snmp-trap-ts'),
+    snmpTrapOutput: $('snmp-trap-output'),
   };
 
   /* ------------------------------------------------------------------ *
@@ -2176,6 +2191,74 @@
     }
   }
 
+  /* ------------------- DAI tools + SNMP trap preview ---------------- */
+
+  function bindDaiTools() {
+    if (!els.daiForm || !els.daiOutput) return;
+    els.daiParseBtn.addEventListener('click', async () => {
+      try {
+        const data = await api('POST', '/api/dai/rules/parse', { xml: els.daiRules.value });
+        els.daiOutput.textContent = JSON.stringify(data, null, 2);
+        setAlert('msg-dai', 'Parsed ' + (data && data.count !== undefined ? data.count : 0) + ' DAI rule(s).', 'ok');
+      } catch (err) {
+        setAlert('msg-dai', 'Parse rules failed — ' + err.message, 'error');
+      }
+    });
+    els.daiForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const payload = {
+        xml: els.daiRules.value,
+        segmentation_type_id: Number(els.daiSeg.value || 0),
+        event_id: Number(els.daiEvent.value || 0),
+      };
+      try {
+        const data = await api('POST', '/api/dai/match', payload);
+        els.daiOutput.textContent = JSON.stringify(data, null, 2);
+        const msg = data && data.matched
+          ? 'Matched ' + data.action + ' (rule ' + data.rule_index + ').'
+          : 'No rule matched this marker.';
+        setAlert('msg-dai', msg, data && data.matched ? 'ok' : 'error');
+      } catch (err) {
+        setAlert('msg-dai', 'Match marker failed — ' + err.message, 'error');
+      }
+    });
+  }
+
+  function bindSnmpTraps() {
+    if (!els.snmpTrapForm || !els.snmpTrapOutput) return;
+    els.snmpTrapForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const kind = els.snmpTrapKind.value;
+      const payload = {
+        kind,
+        server_name: els.snmpTrapServer.value.trim(),
+      };
+      const subject = els.snmpTrapSubject.value.trim();
+      if (subject) payload.subject = subject;
+      const state = els.snmpTrapState.value.trim();
+      if (state) {
+        if (kind === 'disk') payload.disk_state = state;
+        else payload.state = state;
+      }
+      const ts = els.snmpTrapTs.value.trim();
+      if (ts !== '') {
+        const n = Number(ts);
+        if (!Number.isInteger(n) || n < 0) {
+          setAlert('msg-snmp-trap', 'Timestamp must be a non-negative integer.', 'error');
+          return;
+        }
+        payload.timestamp_ms = n;
+      }
+      try {
+        const data = await api('POST', '/api/snmp/traps/preview', payload);
+        els.snmpTrapOutput.textContent = JSON.stringify(data, null, 2);
+        setAlert('msg-snmp-trap', 'Trap preview ready: ' + (data && data.trapOid ? data.trapOid : 'ok') + '.', 'ok');
+      } catch (err) {
+        setAlert('msg-snmp-trap', 'Trap preview failed — ' + err.message, 'error');
+      }
+    });
+  }
+
   /* --------------------------- Navigation --------------------------- */
 
   function syncAppNav(app) {
@@ -2338,6 +2421,8 @@
   bindLiveStream();
   bindSourceDefs();
   bindStores();
+  bindDaiTools();
+  bindSnmpTraps();
   syncSegment(els.chTrigger, els.chSegment);
   syncSegment(els.wfTrigger, els.wfSegment);
   syncSegment(els.tapeTrigger, els.tapeSegment);

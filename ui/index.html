@@ -681,6 +681,40 @@
             </dl>
           </article>
         </div>
+
+        <article class="card doc-card" id="dai-tools">
+          <div class="card-head">
+            <h3>DAI rules &amp; match</h3>
+            <span class="chip">POST /api/dai/rules/parse · /api/dai/match</span>
+          </div>
+          <p class="muted">Paste SCTE-104 rules XML, parse it into <code>DaiRule</code> JSON, or feed one marker (segmentation type id + event id) to <code>DaiTrigger::on_marker</code>.</p>
+          <div class="alert" id="msg-dai" role="alert" hidden></div>
+          <form id="dai-form" autocomplete="off" novalidate>
+            <label class="cfg-field"><span class="cfg-label">Rules XML</span>
+              <textarea id="dai-rules" rows="6" spellcheck="false">&lt;triggers&gt;
+  &lt;rule&gt;
+    &lt;description&gt;Default Start - Program Start&lt;/description&gt;
+    &lt;captureaction&gt;Start&lt;/captureaction&gt;
+    &lt;segmentation_type_id&gt;16&lt;/segmentation_type_id&gt;
+  &lt;/rule&gt;
+  &lt;rule&gt;
+    &lt;description&gt;Default Stop - Program End&lt;/description&gt;
+    &lt;captureaction&gt;Stop&lt;/captureaction&gt;
+    &lt;segmentation_type_id&gt;17&lt;/segmentation_type_id&gt;
+  &lt;/rule&gt;
+&lt;/triggers&gt;</textarea>
+            </label>
+            <div class="cfg-grid">
+              <label class="cfg-field"><span class="cfg-label">Segmentation type id</span><input id="dai-seg" type="number" min="0" max="65535" step="1" value="16"></label>
+              <label class="cfg-field"><span class="cfg-label">Event id</span><input id="dai-event" type="number" min="0" step="1" value="42"></label>
+            </div>
+            <div class="form-actions">
+              <button class="btn" type="button" id="dai-parse-btn">Parse rules</button>
+              <button class="btn primary" type="submit">Match marker</button>
+            </div>
+          </form>
+          <pre class="mono" id="dai-output" aria-live="polite">No DAI result yet.</pre>
+        </article>
       </div>
     </section>
 
@@ -866,6 +900,34 @@
             </tbody>
           </table>
         </div>
+      </article>
+
+      <article class="card" id="snmp-trap-tools">
+        <div class="card-head">
+          <h3>Trap preview</h3>
+          <span class="chip">POST /api/snmp/traps/preview</span>
+        </div>
+        <p class="muted">Build a MIB notification event (<code>liveLossOfSignalEv</code>, <code>liveEncoderFailedEv</code>, <code>liveDiskSpaceEv</code>) and preview its varbinds in MIB order. Catalog: <code>GET /api/snmp/traps</code>.</p>
+        <div class="alert" id="msg-snmp-trap" role="alert" hidden></div>
+        <form id="snmp-trap-form" autocomplete="off" novalidate>
+          <div class="cfg-grid">
+            <label class="cfg-field"><span class="cfg-label">Kind</span>
+              <select id="snmp-trap-kind">
+                <option value="los">los — liveLossOfSignalEv</option>
+                <option value="encoder">encoder — liveEncoderFailedEv</option>
+                <option value="disk">disk — liveDiskSpaceEv</option>
+              </select>
+            </label>
+            <label class="cfg-field"><span class="cfg-label">Server name</span><input id="snmp-trap-server" type="text" value="cap1"></label>
+            <label class="cfg-field"><span class="cfg-label">Subject (source / encoder)</span><input id="snmp-trap-subject" type="text" value="SDI 1"></label>
+            <label class="cfg-field"><span class="cfg-label">State (true/false or Low/Critical/Exhausted)</span><input id="snmp-trap-state" type="text" value="true"></label>
+            <label class="cfg-field"><span class="cfg-label">Timestamp (ms)</span><input id="snmp-trap-ts" type="number" min="0" step="1" value="1234"></label>
+          </div>
+          <div class="form-actions">
+            <button class="btn primary" type="submit">Preview trap</button>
+          </div>
+        </form>
+        <pre class="mono" id="snmp-trap-output" aria-live="polite">No trap preview yet.</pre>
       </article>
     </section>
   </main>
