@@ -2,18 +2,18 @@
 //!
 //! Six documented source kinds: SDI, MPEG-2 TS over UDP/RTP, RTMP, SRT, NDI and
 //! ST 2110 + NMOS. Per-kind defaults are OpenCapture config defaults; where the
-//! clean-room register closes a value (LC-04: SRT latency 120 ms, buffer 131072 B,
-//! flow control 8192 packets) that value is normative here.
+//! clean-room register closes a value (LC-04: SRT latency 120 ms, buffer 120000000 B,
+//! flow control 81920 packets) that value is normative here.
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
 use crate::rules;
 
-/// SRT receiver tuning defaults (LC-04 decision).
+/// SRT defaults: documented buffer 120 MB + flow-control example 81920 packets; latency own default.
 pub const SRT_DEFAULT_LATENCY_MS: u64 = 120;
-pub const SRT_DEFAULT_BUFFER_BYTES: u64 = 131_072;
-pub const SRT_DEFAULT_FLOW_CONTROL_PACKETS: u64 = 8192;
+pub const SRT_DEFAULT_BUFFER_BYTES: u64 = 120_000_000;
+pub const SRT_DEFAULT_FLOW_CONTROL_PACKETS: u64 = 81920;
 
 /// TS-over-UDP defaults (own defaults; configurable per source).
 pub const TS_DEFAULT_MULTICAST_IP: &str = "239.0.0.1";
@@ -223,12 +223,12 @@ mod tests {
     #[test]
     fn srt_defaults_match_lc04_decision() {
         assert_eq!(SRT_DEFAULT_LATENCY_MS, 120);
-        assert_eq!(SRT_DEFAULT_BUFFER_BYTES, 131_072);
-        assert_eq!(SRT_DEFAULT_FLOW_CONTROL_PACKETS, 8192);
+        assert_eq!(SRT_DEFAULT_BUFFER_BYTES, 120_000_000);
+        assert_eq!(SRT_DEFAULT_FLOW_CONTROL_PACKETS, 81920);
         let cfg = default_config(SourceKind::Srt);
         assert_eq!(cfg["latency_ms"], 120);
-        assert_eq!(cfg["buffer_bytes"], 131_072);
-        assert_eq!(cfg["flow_control_packets"], 8192);
+        assert_eq!(cfg["buffer_bytes"], 120_000_000);
+        assert_eq!(cfg["flow_control_packets"], 81920);
     }
 
     #[test]
@@ -269,7 +269,7 @@ mod tests {
         assert!(s.validate_name().is_ok());
         let j = s.to_json();
         assert_eq!(j["kind"], "SRT");
-        assert_eq!(j["config"]["buffer_bytes"], 131072);
+        assert_eq!(j["config"]["buffer_bytes"], 120000000);
 
         // name validation reuses rules::validate_source_name
         for bad in ["", "  ", "cam:1", "a/b", "a|b", "q?"] {

@@ -291,11 +291,11 @@ mod tests {
         let srt = body["source_types"].as_array().unwrap().iter()
             .find(|v| v["kind"] == "SRT").unwrap();
         assert_eq!(srt["defaults"]["latency_ms"], 120);
-        assert_eq!(srt["defaults"]["buffer_bytes"], 131072);
-        assert_eq!(srt["defaults"]["flow_control_packets"], 8192);
+        assert_eq!(srt["defaults"]["buffer_bytes"], 120000000);
+        assert_eq!(srt["defaults"]["flow_control_packets"], 81920);
         assert_eq!(body["srt_defaults"]["latency_ms"], 120);
-        assert_eq!(body["srt_defaults"]["buffer_bytes"], 131072);
-        assert_eq!(body["srt_defaults"]["flow_control_packets"], 8192);
+        assert_eq!(body["srt_defaults"]["buffer_bytes"], 120000000);
+        assert_eq!(body["srt_defaults"]["flow_control_packets"], 81920);
         let ts = body["source_types"].as_array().unwrap().iter()
             .find(|v| v["kind"] == "TS").unwrap();
         assert!(ts["defaults"]["multicast_ip"].is_string());
