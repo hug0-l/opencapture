@@ -63,12 +63,26 @@ fn web_gui_assets_are_served_alongside_json_api() {
     assert!(body.contains("OpenCapture"));
     assert!(body.contains("<title>OpenCapture Console</title>"));
     assert!(body.contains("/ui/app.js") && body.contains("/ui/style.css"));
+    for label in [
+        "Live Capture", "Tape Capture", "Source Manager", "Group Portal", "Live Stream",
+        "System Settings", "Live Stores", "Triggers", "SNMP",
+    ] {
+        assert!(body.contains(label), "index.html missing top-level app {label}");
+    }
+    assert!(body.contains("Selection Panel"));
+    assert!(body.contains("Channel Previews"));
+    assert!(body.contains("Channel Display and Information"));
+    assert!(body.contains("Workflows &amp; Jobs"));
+    assert!(body.contains("record-dialog"));
+    assert!(body.contains("next day / +24 h"));
 
     // GET /ui/app.js -> embedded script
     let (st, ct, js) = raw_http(port, "GET", "/ui/app.js");
     assert_eq!(st, 200);
     assert!(ct.starts_with("text/javascript"), "content-type was {ct}");
     assert!(js.contains("/api/channels") && js.contains("/api/workflows") && js.contains("/api/snmp"));
+    assert!(js.contains("Program") && js.contains("Encode") && js.contains("Preview"));
+    assert!(js.contains("Configure Source - SDI") && js.contains("Configure Source - ST 2110"));
 
     // GET /ui/style.css -> embedded stylesheet
     let (st, ct, css) = raw_http(port, "GET", "/ui/style.css");

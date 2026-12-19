@@ -58,13 +58,9 @@ mod tests {
         assert_eq!(content_type, JAVASCRIPT);
         for endpoint in [
             "/health", "/api/version", "/api/channels", "/api/workflows",
-            "/api/source-types", "/api/jobs", "/api/snmp", "/api/openapi.json",
+            "/api/source-types", "/api/jobs", "/api/snmp",
         ] {
-            if endpoint == "/api/openapi.json" {
-                assert!(html.contains(endpoint), "index.html must link {endpoint}");
-            } else {
-                assert!(js.contains(endpoint), "app.js must reference {endpoint}");
-            }
+            assert!(js.contains(endpoint), "app.js must reference {endpoint}");
         }
         assert!(js.contains("/run"), "app.js must call the workflow run route");
         assert!(js.contains("DELETE"), "app.js must delete workflows");
@@ -112,12 +108,173 @@ mod tests {
                 );
             }
             let lower = body.to_lowercase();
-            for brand in ["telestream", "lightspeed", "vantage"] {
+            for brand in ["telestream", "lightspeed", "vantage", "nexus"] {
                 assert!(!lower.contains(brand), "{name} must use OpenCapture branding only (found {brand})");
             }
             assert!(!lower.contains("innerhtml"), "{name} must not inject markup as HTML");
         }
         assert!(INDEX_HTML.contains("OpenCapture"));
         assert!(APP_JS.contains("OpenCapture"));
+    }
+
+    #[test]
+    fn gui_navigation_and_live_capture_structure() {
+        // 1) Top-level app bar: documented Capture app names plus SNMP and the OpenAPI link.
+        for (slug, label) in [
+            ("live-capture", "Live Capture"),
+            ("tape-capture", "Tape Capture"),
+            ("source-manager", "Source Manager"),
+            ("group-portal", "Group Portal"),
+            ("live-stream", "Live Stream"),
+            ("system-settings", "System Settings"),
+            ("live-stores", "Live Stores"),
+            ("triggers", "Triggers"),
+            ("snmp", "SNMP"),
+        ] {
+            assert!(INDEX_HTML.contains(&format!("data-app=\"{slug}\"")), "missing app nav {label}");
+            assert!(INDEX_HTML.contains(&format!(">{label}</button>")), "missing app nav label {label}");
+        }
+        // Live Capture is the default app.
+        assert!(INDEX_HTML.contains(
+            "data-app=\"live-capture\" aria-controls=\"panel-live-capture\" aria-selected=\"true\""
+        ));
+        assert!(INDEX_HTML.contains("href=\"/api/openapi.json\""));
+        for slug in [
+            "live-capture", "tape-capture", "source-manager", "group-portal", "live-stream", "snmp",
+        ] {
+            assert!(APP_JS.contains(&format!("'{slug}'")), "app.js must know app {slug}");
+        }
+
+        // 2) Live Capture workbench: three panes with the documented panel names.
+        for label in [
+            "Selection Panel", "Channel Groups", "Status", "Channels",
+            "Channel Previews", "Channel Display and Information", "Channel Status",
+            "Workflows &amp; Jobs",
+        ] {
+            assert!(INDEX_HTML.contains(label), "Live Capture missing panel/label {label}");
+        }
+        assert!(INDEX_HTML.contains("aria-label=\"Selection Panel\""));
+        assert!(INDEX_HTML.contains("aria-label=\"Channel Previews\""));
+        assert!(INDEX_HTML.contains("aria-label=\"Channel Display and Information\""));
+        assert!(INDEX_HTML.contains("aria-label=\"Status\""));
+        assert!(INDEX_HTML.contains("id=\"channel-status-body\""));
+
+        // Channel cards carry Program / Encode / Preview chips and the four channel actions.
+        for token in ["Program", "Encode", "Preview", "pipe-chip", "pipeline-chips"] {
+            assert!(APP_JS.contains(token), "channel cards missing {token}");
+        }
+        for action in ["record", "stop", "complete", "reset"] {
+            assert!(APP_JS.contains(&format!("'{action}'")), "channel actions missing {action}");
+        }
+        for toolbar in ["Record All", "Stop All", "Name Filter", "Sort"] {
+            assert!(INDEX_HTML.contains(toolbar), "Channel Previews toolbar missing {toolbar}");
+        }
+
+        // Record dialog: documented fields + timecode rule, mapped to POST /api/channels/{id}/record.
+        assert!(INDEX_HTML.contains("id=\"record-dialog\""));
+        for field in [
+            "Channel Name(s)", "Primary Output Location", "Secondary Output Location",
+            "Base Name", "Timed Recording", "Start (Timecode)", "Stop (Timecode)",
+            "Duration", "Record Duration", "Ignore Discontinuity",
+        ] {
+            assert!(INDEX_HTML.contains(field), "Record dialog missing field {field}");
+        }
+        assert!(INDEX_HTML.contains("≤60 s"));
+        assert!(INDEX_HTML.contains("next day / +24 h"));
+        assert!(INDEX_HTML.contains("/api/channels/{id}/record"));
+        assert!(INDEX_HTML.contains("Timed Recording is not active for Recurring Segment channels."));
+        assert!(APP_JS.contains("openRecordDialog([id], 'single')"));
+        assert!(APP_JS.contains("showModal()"));
+
+        // 3) Source Manager workspace: Sources, System Settings, Live Stores, Triggers.
+        for view in ["sources", "settings", "stores", "triggers"] {
+            assert!(INDEX_HTML.contains(&format!("data-source-view=\"{view}\"")), "missing source view {view}");
+            assert!(INDEX_HTML.contains(&format!("data-source-view-panel=\"{view}\"")), "missing source view panel {view}");
+        }
+        assert!(INDEX_HTML.contains("Configure Source"));
+        assert!(INDEX_HTML.contains("id=\"srt-defaults\""));
+        assert!(INDEX_HTML.contains("id=\"sources-grid\""));
+        assert!(INDEX_HTML.contains("System Settings"));
+        assert!(INDEX_HTML.contains("Live Stores"));
+        assert!(INDEX_HTML.contains("Triggers"));
+
+        // Configure Source fieldsets per source type are generated from app.js.
+        for spec in [
+            "Configure Source - SDI",
+            "Configure Source - Transport Stream",
+            "Configure Source - RTMP",
+            "Configure Source - SRT",
+            "Configure Source - NDI",
+            "Configure Source - ST 2110",
+        ] {
+            assert!(APP_JS.contains(spec), "app.js missing config source {spec}");
+        }
+        for field in [
+            "SRT Buffer Size", "SRT Latency", "SRT Flow Control",
+            "Multicast Group IP Address", "SRT Caller Mode", "Max Audio Streams",
+            "Initial Video Format", "Manual NMOS Registration", "Node Port", "Connection Port",
+            "Registry API Version", "Port Range Start", "Port Range End", "RTMP Listener Port",
+        ] {
+            assert!(
+                APP_JS.contains(field) || INDEX_HTML.contains(field),
+                "missing Configure Source / System Settings field {field}"
+            );
+        }
+
+        // Documented service ports / preview range in System Settings.
+        for value in ["15000", "8090", "8084", "1024", "65534", "1935", "4212", "3215"] {
+            assert!(INDEX_HTML.contains(value), "System Settings missing reference value {value}");
+        }
+        assert!(INDEX_HTML.contains("value=\"1.3\""), "Registry API Version default 1.3 missing");
+
+        // 4) Planned apps: own-styled "not available" panels with documented panel names disabled.
+        assert_eq!(
+            INDEX_HTML.matches("<h3>Not available in this build</h3>").count(),
+            3,
+            "Tape Capture, Group Portal and Live Stream each need a planned banner"
+        );
+        for panel in [
+            "Title Bar", "Selection Panel", "Workflow/Status Panel", "Clip Log Panel",
+            "Preview Player Panel", "Group Portal landing", "Sign In panel", "Group details",
+            "Users panel", "Login", "SDI inputs",
+        ] {
+            assert!(INDEX_HTML.contains(panel), "planned panels missing {panel}");
+        }
+        assert!(INDEX_HTML.contains("type=\"button\" disabled>VTR Controls</button>"));
+    }
+
+    #[test]
+    fn gui_reference_panels_mirror_core_defaults() {
+        use crate::{mimir, rules, storage};
+
+        // Live Stores view reflects src/storage.rs constants.
+        assert!(INDEX_HTML.contains(storage::DEFAULT_LIVE_STORE_DRIVE), "default live store drive missing");
+        assert!(INDEX_HTML.contains(&format!("{}% used", storage::DEFAULT_WARN_PCT)));
+        assert!(INDEX_HTML.contains(&format!("{}% used", storage::DEFAULT_CRITICAL_PCT)));
+        assert!(INDEX_HTML.contains(&format!("{} hours", storage::DEFAULT_JOB_EXPIRY_HOURS)));
+        assert!(INDEX_HTML.contains("UNC"));
+        assert!(INDEX_HTML.contains("1–100"));
+
+        // Triggers view reflects engine/reference defaults (own values + documented ports).
+        assert!(INDEX_HTML.contains(&format!("{} queued jobs per host", mimir::MAX_WEB_SERVICE_QUEUE)));
+        assert!(INDEX_HTML.contains(&format!(
+            "{}–{} min",
+            rules::RECURRING_MIN_MINUTES, rules::RECURRING_MAX_MINUTES
+        )));
+        assert!(INDEX_HTML.contains("15 min–9 h"));
+        assert!(INDEX_HTML.contains("17000"));
+        assert!(INDEX_HTML.contains("19000"));
+        for trigger in ["Manual", "DAI", "RecurringSegment", "CalDav", "WebService"] {
+            assert!(INDEX_HTML.contains(trigger), "Triggers view missing {trigger}");
+        }
+
+        // Configure Source prefills are bound from GET /api/source-types defaults.
+        for key in [
+            "latency_ms", "buffer_bytes", "flow_control_packets", "multicast_ip", "port",
+            "enable_ssm", "ts_over_rtp", "stream_name", "force_8bit_video", "max_time_shift_secs",
+            "nmos", "max_audio_streams", "stream",
+        ] {
+            assert!(APP_JS.contains(key), "app.js must bind source default key {key}");
+        }
     }
 }
