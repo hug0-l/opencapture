@@ -604,3 +604,26 @@ Telestream hostnames in logs/docs are not service dependencies.
 LC-Q-01 REST schemas (capture after running original with a Web Service-trigger workflow);
 LC-Q-02 ComponentPac/installer internal structure; LC-Q-03 SNMP transport config; plus exact
 per-container encoder option sets from the live UI (not in shipped PDFs).
+
+## 19. Addendum — 2026-12-18 RE pass (C10/C11/C12/C13)
+
+- Doc fields regenerated: 333 clean Field-Description rows (295 User + 38 Admin; 75 printed pages) —
+  supersedes the earlier 300-row count. capture-catalog 35 rows (6.80 GB).
+- Ports: 8089 = Live Stream web app (Admin p172); 8083/8084/8086/8090/15000/18000 reserved — a Web
+  Service trigger on those ports fails silently. 8084 = Source Manager WS (Group Portal default WS
+  port), 8090 = Source Manager HTTP, 15000 = Live Source REST/help, 17000/19000 = Live Capture REST
+  help ports. Default logins: admin/live!, Windows Administrator/telestream!1, Vantage Administrator.
+- SNMP: 26 symbols (2 MODULE-IDENTITY, 11 OBJECT-IDENTITY, 7 OBJECT-TYPE, 3 NOTIFICATION-TYPE,
+  1 OBJECT-GROUP, 1 NOTIFICATION-GROUP, 1 MODULE-COMPLIANCE); root enterprises 47445 (README header
+  10910 is stale); liveDiskSpaceEv telp.1.10.0.3 restored; six MIB symbols in header not defined;
+  no transport configuration (community/v3/trap target) exists in package.
+- SRT: docs print buffer default 120 MB, 1472-byte packet rule, flow-control example 81920 packets;
+  latency/AES key length/flow-control defaults not printed (earlier 120 ms/131072 B/8192 values in
+  96 register were guesses and are corrected there).
+- Installers carved: Live Capture attached CAB @600,224 (845,557,998 B, 27 payloads); Vantage Web
+  Apps @597,184 (206,865,575 B, 4 payloads); 6 inner MSIs admin-extracted (LiveSource 4.0.1.1436,
+  VantageLiveService, Vantage Web Apps 8.2.817, GAC deps, TSVersion, IIS URL Rewrite); services
+  Telestream Live Source Service + delayed-start Vantage Live Service (8720/8721); IIS web app
+  vdir /Vantage; ComponentPac deploy via ComponentPacUtil.exe.
+- ComponentPacs: 11 nupkg (first-party, no NuGet dependencies, 2,632 entries, 4,167,519,643 B);
+  baseline 8 + updates 3; shared DLLs ReferenceLocator 11/11, NLog 8/11, VantageCorePortable 8/11.

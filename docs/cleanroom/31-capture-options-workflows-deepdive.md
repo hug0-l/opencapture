@@ -397,3 +397,14 @@ copied verbatim into `evidence/capture-burn-manifest-*.xml`.
 - **LC-Q-07**: CalDAV trigger credential/calendar selection fields (only behaviour described).
 - **LC-Q-08**: full "Restrict Input" options and "Expected Labels" list (described only
   behaviourally in guide p.103–105).
+
+## 9. Addendum — 2026-12-18 RE pass
+
+- capture-doc-fields.tsv: 333 clean rows (was 300 with noise); see capture-docs-refresh.md.
+- REST/API: no endpoint paths/methods/schemas exist in the shipped PDFs (help pages only); Vantage
+  API reference external. SNMP transport config absent. Live Store rules: UNC alias mandatory,
+  thresholds 90%/98%, D:\ default, 24 h job expiry default; NLog 4.7 six exe.config paths.
+- Cue Mode default Disabled, Auto Re-Cue Enabled; Restrict Input only for Manual or Allow Manual
+  Control triggers; Timecode source enums per source; SRT buffer 120 MB documented.
+- Installer/components & ComponentPac: see capture-installers-components.md and
+  capture-componentpacs-summary.md for the exact MSI payload/table inventory.
