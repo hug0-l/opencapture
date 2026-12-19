@@ -1,12 +1,15 @@
 //! OpenCapture core: clean-room reimplementation of the Lightspeed Live Capture-class suite.
 #![recursion_limit = "512"]
+pub mod capture_mode;
 pub mod dai;
+pub mod graph;
 pub mod groups;
 pub mod hardware;
 pub mod http;
 pub mod mimir;
 pub mod mimir_writer;
 pub mod openapi;
+pub mod push;
 pub mod rules;
 pub mod schedule;
 pub mod settings;
