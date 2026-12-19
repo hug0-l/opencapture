@@ -815,6 +815,22 @@ pub fn document() -> Value {
                     }
                 }
             },
+            "/api/ingest/capture": {
+                "post": {
+                    "summary": "Record a URL/file/lavfi source with ffmpeg into a local MPEG-TS file for a bounded duration",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["input", "out"],
+                        "properties": {
+                            "input": { "type": "string" },
+                            "out": { "type": "string" },
+                            "seconds": { "type": "number", "minimum": 0.1 },
+                            "copy": { "type": "boolean" }
+                        }
+                    })),
+                    "responses": { "200": json_response("Capture report"), "400": json_response("Invalid request or ffmpeg failure") }
+                }
+            },
             "/api/tape/stitch": {
                 "post": {
                     "summary": "Stitch clips in slice order with ffmpeg concat (stream copy) into one output file",
@@ -958,6 +974,7 @@ mod tests {
         ("/api/hardware", &["get"]),
         ("/api/hardware/devices", &["get"]),
         ("/api/hardware/record", &["post"]),
+        ("/api/ingest/capture", &["post"]),
         ("/api/tape/stitch", &["post"]),
         ("/api/pipeline/plan", &["post"]),
         ("/api/mimir/record", &["post"]),
@@ -974,7 +991,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 48);
+        assert_eq!(EXPECTED.len(), 49);
     }
 
     #[test]

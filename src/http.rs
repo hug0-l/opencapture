@@ -425,6 +425,28 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
         }
 
         // ---------------- Study-derived planning / media helpers ----------------
+        ("POST", ["api", "ingest", "capture"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
+            let Some(input) = o.get("input").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+                return (400, json!({"error": "input is required"}));
+            };
+            let Some(out) = o.get("out").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+                return (400, json!({"error": "out is required"}));
+            };
+            let seconds = match o.get("seconds") {
+                None => 5.0,
+                Some(x) => match x.as_f64() {
+                    Some(n) if (0.1..=86_400.0).contains(&n) => n,
+                    _ => return (400, json!({"error": "seconds must be 0.1..=86400"})),
+                },
+            };
+            let copy = o.get("copy").and_then(Value::as_bool).unwrap_or(true);
+            match crate::ingest::record_input(input, std::path::Path::new(out), seconds, copy) {
+                Ok(report) => (200, report),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
         ("POST", ["api", "tape", "stitch"]) => {
             let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
             let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
@@ -2031,7 +2053,7 @@ mod tests {
             "/api/mimir", "/api/mimir/start", "/api/mimir/emit", "/api/mimir/stop",
             "/api/stores/{name}/usage", "/api/schedule/plan", "/api/schedule/tick",
             "/api/workflows", "/api/workflows/{id}", "/api/workflows/{id}/run",
-            "/api/source-types", "/api/hardware", "/api/hardware/devices", "/api/hardware/record",
+            "/api/source-types", "/api/hardware", "/api/hardware/devices", "/api/hardware/record", "/api/ingest/capture",
             "/api/tape/stitch", "/api/pipeline/plan", "/api/mimir/record", "/api/mimir/gop-plan", "/api/push/plan", "/api/push/run",
             "/api/openapi.json",
         ] {
