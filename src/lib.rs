@@ -10,6 +10,7 @@ pub mod mimir;
 pub mod mimir_writer;
 pub mod openapi;
 pub mod push;
+pub mod push_exec;
 pub mod rules;
 pub mod schedule;
 pub mod settings;

@@ -482,6 +482,25 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 "segment_duration_secs": crate::mimir::segment_duration_secs(gops_adj, gop_len, ts, fd),
             }))
         }
+        ("POST", ["api", "push", "run"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
+            let Some(base_url) = o.get("base_url").and_then(Value::as_str).filter(|s| s.starts_with("http://")) else {
+                return (400, json!({"error": "base_url must be an http:// URL"}));
+            };
+            let Some(arr) = o.get("files").and_then(Value::as_array) else {
+                return (400, json!({"error": "files must be an array"}));
+            };
+            let mut pairs = Vec::new();
+            for (i, item) in arr.iter().enumerate() {
+                let Some(obj) = item.as_object() else { return (400, json!({"error": format!("files[{i}] must be an object")})); };
+                let Some(path) = obj.get("path").and_then(Value::as_str) else { return (400, json!({"error": format!("files[{i}].path is required")})); };
+                let Some(key) = obj.get("key").and_then(Value::as_str) else { return (400, json!({"error": format!("files[{i}].key is required")})); };
+                pairs.push((PathBuf::from(path), key.to_string()));
+            }
+            let workers = o.get("workers").and_then(Value::as_u64).unwrap_or(32) as usize;
+            (200, crate::push_exec::run_uploads(&pairs, base_url, workers))
+        }
         ("POST", ["api", "push", "plan"]) => {
             let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
             let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
@@ -1969,7 +1988,7 @@ mod tests {
             "/api/stores/{name}/usage", "/api/schedule/plan", "/api/schedule/tick",
             "/api/workflows", "/api/workflows/{id}", "/api/workflows/{id}/run",
             "/api/source-types", "/api/hardware", "/api/hardware/devices", "/api/hardware/record",
-            "/api/tape/stitch", "/api/pipeline/plan", "/api/mimir/gop-plan", "/api/push/plan",
+            "/api/tape/stitch", "/api/pipeline/plan", "/api/mimir/gop-plan", "/api/push/plan", "/api/push/run",
             "/api/openapi.json",
         ] {
             assert!(body["paths"].get(path).is_some(), "openapi missing {path}");

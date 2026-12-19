@@ -872,6 +872,21 @@ pub fn document() -> Value {
                     "responses": { "200": json_response("Push plan") }
                 }
             },
+            "/api/push/run": {
+                "post": {
+                    "summary": "Upload files from disk with a bounded HTTP PUT worker pool (default 32 workers, 3 local tries)",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["base_url", "files"],
+                        "properties": {
+                            "base_url": { "type": "string" },
+                            "workers": { "type": "integer", "minimum": 1, "maximum": 64 },
+                            "files": { "type": "array", "items": { "type": "object", "required": ["path", "key"], "properties": { "path": { "type": "string" }, "key": { "type": "string" } } } }
+                        }
+                    })),
+                    "responses": { "200": json_response("Upload report"), "400": json_response("Invalid request") }
+                }
+            },
             "/api/openapi.json": {
                 "get": {
                     "summary": "This OpenAPI 3.1 document",
@@ -932,6 +947,7 @@ mod tests {
         ("/api/pipeline/plan", &["post"]),
         ("/api/mimir/gop-plan", &["post"]),
         ("/api/push/plan", &["post"]),
+        ("/api/push/run", &["post"]),
         ("/api/openapi.json", &["get"]),
     ];
 
@@ -942,7 +958,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 46);
+        assert_eq!(EXPECTED.len(), 47);
     }
 
     #[test]
