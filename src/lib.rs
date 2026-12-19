@@ -2,6 +2,7 @@
 pub mod dai;
 pub mod http;
 pub mod mimir;
+pub mod mimir_writer;
 pub mod openapi;
 pub mod rules;
 pub mod snmp;
