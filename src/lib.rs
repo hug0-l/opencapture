@@ -7,6 +7,7 @@ pub mod groups;
 pub mod hardware;
 pub mod http;
 pub mod mimir;
+pub mod mimir_exec;
 pub mod mimir_writer;
 pub mod openapi;
 pub mod push;
