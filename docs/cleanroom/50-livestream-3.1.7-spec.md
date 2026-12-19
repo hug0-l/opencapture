@@ -113,3 +113,37 @@ Status updates:
   guide PDFs, 2 user guide PDFs; scripts = hls.min.js, dash.all.min.js.
 - LV-Q-08: shared persistence with Live Source confirmed (same etcd endpoint, collection names,
   lease key pattern, service name); bundle wiring per 40/50.
+
+## 7. Addendum 2 — 2026-12-19 REST/WS/DTO schema pass (G2)
+
+Evidence: `evidence/livestream-rest-schemas.tsv` (79), `livestream-rest-action-attributes.tsv` (79),
+`livestream-dto-fields.tsv` (696 over 195 types), `livestream-dto-members-full.tsv` (704),
+`livestream-dto-enums.tsv` (148 enums / 1,017 members), `livestream-ws-command-fields.tsv` (157),
+`livestream-config-identifiers.tsv` (1,105), summary `livestream-schemas.md`.
+
+- REST: all 79 routes live in `Telestream.Soa.Live.LiveController` (`Live.dll`); 47 GET / 32 POST;
+  69 bindings = 40 `[FromQuery]` + 29 `[FromBody]`; 13 no-param, 3 two-param; all GETs query-only,
+  all POSTs body-only; 14 actions `ApiExplorerSettings(IgnoreApi=true)`; only
+  `/GetSystemSettings` declares `[Produces("application/xml")]` (returns `Domain`); OperationId =
+  action name; `Sources/GetSources` route lacks a leading slash in IL (normalized).
+- JSON naming rule: ASP.NET Core MVC 2.2 + Newtonsoft.Json 11 with DefaultContractResolver and
+  CamelCaseNamingStrategy (`OverrideSpecifiedNames=false`): explicit `[DataMember(Name="X")]`
+  names are preserved verbatim (e.g. `Brief.Identifier`, `ChannelBrief.Machine`,
+  `Package.PackageType`), unannotated members are camel-cased. WS uses
+  DataContractJsonSerializer (DataMember/CLR names verbatim; 70 public members without
+  [DataMember] are omitted on WS but emitted by REST).
+- DTOs: 696 rows / 195 types (189 Live.Vocabulary + 6 VantageCorePortable base types Collection,
+  Component, Document, Property, Unique, Value); 148 public enum types (115 nested in Configuration),
+  1,017 members. PackageType confirmed Hls=1 ... Mp3=11 with lowercase XmlEnum strings.
+  Condition/trigger identifiers None/SOM/EOM/LOS/GOS/TimeOfDay/RecurringTimeOfDay/Duration/Scte104
+  + GUIDs in the summary. Configuration contributes 1,096 primitive/GUID identifier fields.
+- WebSocket: 164 send-sites cover exactly 157 command names; envelope keys `command`, `data`,
+  `identifier` (UUID v4), optional `context` (52/164). Data arg distribution: 32 omitted, 4 explicit
+  void 0, 65 `CE.Value` (`{"__type":"value:#Telestream.Soa.Live.Vocabulary","value":x}`),
+  17 `CE.Brief` (`__type`, `Identifier`, `Name`, `Description`), 46 variable/model objects
+  (JS vocabulary constructors cross-checked with server handler casts). 133/157 commands map to
+  registered C# handlers in Live.dll/MediaFramework.dll; 24 are source-service commands without a
+  handler in this tree.
+- Still open: runtime swagger/XML `Domain` schema for GetSystemSettings/ImportSystemSettings,
+  token validation details, runtime status/error bodies, JS payloads for the 24 source-service
+  forwarding commands.

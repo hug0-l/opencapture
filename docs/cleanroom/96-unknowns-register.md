@@ -109,3 +109,11 @@ yet close any `LS-Q`/`LV-Q` row above; the specs (`40-*`/`50-*`) remain the owne
 | LC-02 / LC-09 | Closed for scope (manifest/installer tables + carved payloads + inner MSIs) | capture-installers-components.md, capture-componentpacs-summary.md |
 | LS-Q-01..LS-Q-04, LS-Q-07 | Partially/fully informed by LS1-LS3 (8084 WS apps, 15000/8090 REST, etcd keyspace, SourceType enum, no NDI, hard-coded English UI) | 40-* addendum, livesource-*.md/tsv |
 | LV-Q-01..LV-Q-08 | Partially/fully informed by LV1-LV3 (ports, etcd-only gRPC, WCF workers, 79 REST routes, 157 WS commands, MIB 36 defs, SPA/docs) | 50-* addendum, livestream-*.md/tsv |
+
+### Addendum 2 — 2026-12-19 schema pass (G1-G5)
+
+- LV-Q-01/02/04/05: advanced by G2 — 79 REST routes with bindings/params/returns, 696 DTO fields,
+  148 enums/1,017 values, 157 WS commands with envelope/data shapes, 133/157 handler mapping, 1,105
+  config identifiers (evidence/livestream-*-schemas.tsv, -dto-*, -ws-*, -config-identifiers.tsv).
+- Other G1-G5 outputs are recorded in the respective spec addenda and evidence files listed in
+  evidence/evidence-qa-report.md and evidence/RE-2026-12-18-consolidated-findings.md.
