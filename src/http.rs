@@ -2,10 +2,12 @@
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::dai::{self, DaiAction, DaiRule, DaiTrigger};
 use crate::groups::{self, Group};
+use crate::hardware;
 use crate::openapi;
 use crate::rules;
 use crate::schedule;
@@ -420,6 +422,93 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 "source_types": kinds,
                 "srt_defaults": sources::default_config(SourceKind::Srt),
             }))
+        }
+
+        // ---------------- Capture hardware bridge (avio) ----------------
+        ("GET", ["api", "hardware"]) => {
+            let caps = hardware::capabilities();
+            let auto = hardware::resolve_auto_device(&caps);
+            (200, json!({
+                "avio": hardware::avio_bin().map(|p| p.display().to_string()),
+                "capabilities": caps,
+                "auto_device": auto,
+                "virtual_fallback": true,
+                "devices": hardware::devices(),
+            }))
+        }
+        ("GET", ["api", "hardware", "devices"]) => {
+            let caps = hardware::capabilities();
+            (200, json!({
+                "auto_device": hardware::resolve_auto_device(&caps),
+                "devices": hardware::devices(),
+            }))
+        }
+        ("POST", ["api", "hardware", "record"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let o = match v.as_object() { Some(o) => o, None => return (400, json!({"error": "body must be a JSON object"})) };
+            let caps = hardware::capabilities();
+            let auto = hardware::resolve_auto_device(&caps);
+            let requested = o.get("device").and_then(Value::as_str).unwrap_or("auto").trim();
+            let (device, used_fallback) = if requested.is_empty() || requested.eq_ignore_ascii_case("auto") {
+                (auto.clone(), auto == "virtual")
+            } else {
+                (requested.to_string(), false)
+            };
+            let seconds = match o.get("seconds") {
+                None | Some(Value::Null) => 2.0,
+                Some(x) => match x.as_f64() {
+                    Some(n) if (0.5..=60.0).contains(&n) => n,
+                    _ => return (400, json!({"error": "seconds must be a number between 0.5 and 60"})),
+                },
+            };
+            let file = match o.get("out").and_then(Value::as_str) {
+                Some(name) if !name.trim().is_empty() => name.trim().to_string(),
+                _ => format!("capture-{}.ts", std::process::id()),
+            };
+            if file.contains('/') || file.contains('\\') || file.contains("..") {
+                return (400, json!({"error": "out must be a plain file name"}));
+            }
+            let dim = |key: &str, lo: u32, hi: u32| -> Result<Option<u32>, String> {
+                match o.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(x) => match x.as_u64() {
+                        Some(n) if n >= lo as u64 && n <= hi as u64 => Ok(Some(n as u32)),
+                        _ => Err(format!("{key} must be an integer in {lo}..={hi}")),
+                    },
+                }
+            };
+            let width = match dim("width", 16, 7680) { Ok(v) => v, Err(e) => return (400, json!({"error": e})) };
+            let height = match dim("height", 16, 4320) { Ok(v) => v, Err(e) => return (400, json!({"error": e})) };
+            let fps = match dim("fps", 1, 240) { Ok(v) => v, Err(e) => return (400, json!({"error": e})) };
+            let out_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("data").join("hardware");
+            match hardware::record(&device, seconds, &out_dir, &file, width, height, fps) {
+                Ok(report) => (200, json!({
+                    "ok": true,
+                    "device": device,
+                    "requested_device": requested,
+                    "used_fallback": used_fallback,
+                    "out": file,
+                    "record": report,
+                })),
+                Err(e) => {
+                    // One automatic retry on the virtual lavfi source when hardware fails.
+                    if device != "virtual" {
+                        match hardware::record("virtual", seconds, &out_dir, &file, width, height, fps) {
+                            Ok(report) => return (200, json!({
+                                "ok": true,
+                                "device": "virtual",
+                                "requested_device": device,
+                                "used_fallback": true,
+                                "fallback_reason": e,
+                                "out": file,
+                                "record": report,
+                            })),
+                            Err(e2) => return (502, json!({"error": e, "fallback_error": e2})),
+                        }
+                    }
+                    (502, json!({"error": e}))
+                }
+            }
         }
 
         // ---------------- Source definitions store ----------------
@@ -1790,7 +1879,7 @@ mod tests {
             "/api/mimir", "/api/mimir/start", "/api/mimir/emit", "/api/mimir/stop",
             "/api/stores/{name}/usage", "/api/schedule/plan", "/api/schedule/tick",
             "/api/workflows", "/api/workflows/{id}", "/api/workflows/{id}/run",
-            "/api/source-types", "/api/openapi.json",
+            "/api/source-types", "/api/hardware", "/api/hardware/devices", "/api/hardware/record", "/api/openapi.json",
         ] {
             assert!(body["paths"].get(path).is_some(), "openapi missing {path}");
         }

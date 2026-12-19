@@ -782,6 +782,39 @@ pub fn document() -> Value {
                     "responses": { "200": json_response("Mimir writer state") }
                 }
             },
+            "/api/hardware": {
+                "get": {
+                    "summary": "Capture hardware capability report from avio (DeckLink, AJA, DirectShow, virtual fallback) plus device list",
+                    "responses": { "200": json_response("Hardware capability report") }
+                }
+            },
+            "/api/hardware/devices": {
+                "get": {
+                    "summary": "Enumerated capture devices (avio devices --json) and the resolved auto device",
+                    "responses": { "200": json_response("Device list") }
+                }
+            },
+            "/api/hardware/record": {
+                "post": {
+                    "summary": "Record a clip through avio from a capture device (auto resolves hardware, falling back to the virtual lavfi source)",
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "properties": {
+                            "device": { "type": "string", "description": "auto (default), virtual, decklink:<name>, aja:<name>, dshow:video=<name>" },
+                            "seconds": { "type": "number", "minimum": 0.5, "maximum": 60 },
+                            "out": { "type": "string", "description": "plain file name under data/hardware/" },
+                            "width": { "type": "integer", "minimum": 16, "maximum": 7680 },
+                            "height": { "type": "integer", "minimum": 16, "maximum": 4320 },
+                            "fps": { "type": "integer", "minimum": 1, "maximum": 240 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Recorded clip report (device, requested_device, used_fallback, record)"),
+                        "400": json_response("Invalid request"),
+                        "502": json_response("avio capture failed")
+                    }
+                }
+            },
             "/api/openapi.json": {
                 "get": {
                     "summary": "This OpenAPI 3.1 document",
@@ -835,6 +868,9 @@ mod tests {
         ("/api/schedule-info", &["get"]),
         ("/api/schedule/plan", &["post"]),
         ("/api/schedule/tick", &["post"]),
+        ("/api/hardware", &["get"]),
+        ("/api/hardware/devices", &["get"]),
+        ("/api/hardware/record", &["post"]),
         ("/api/openapi.json", &["get"]),
     ];
 
@@ -845,7 +881,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 39);
+        assert_eq!(EXPECTED.len(), 42);
     }
 
     #[test]

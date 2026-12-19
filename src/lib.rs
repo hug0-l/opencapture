@@ -2,6 +2,7 @@
 #![recursion_limit = "512"]
 pub mod dai;
 pub mod groups;
+pub mod hardware;
 pub mod http;
 pub mod mimir;
 pub mod mimir_writer;
