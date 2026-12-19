@@ -363,6 +363,53 @@
           </div>
         </section>
 
+        <section class="card inner" id="output-templates-panel" aria-label="Output Configurations">
+          <div class="pane-head">
+            <h4 class="form-title">Output Configurations</h4>
+            <span class="chip" id="ot-mode">new template</span>
+          </div>
+          <p class="hint">Persisted Output Configuration templates (<code>GET/POST /api/output-templates</code>, <code>PUT/DELETE /api/output-templates/{id}</code>). Workflows and individual outputs can reference a template id.</p>
+          <div class="alert" id="msg-output-templates" role="alert" hidden></div>
+          <form id="ot-form" autocomplete="off" novalidate>
+            <div class="cfg-grid">
+              <label class="cfg-field"><span class="cfg-label">Config Name</span><input id="ot-name" type="text" maxlength="120" placeholder="MP4 Main" autocomplete="off"></label>
+              <label class="cfg-field"><span class="cfg-label">Container</span>
+                <select id="ot-container">
+                  <option value="mxf">mxf</option><option value="mov">mov</option><option value="mp4">mp4</option>
+                  <option value="ts">ts</option><option value="m2ts">m2ts</option><option value="mpegts">mpegts</option>
+                  <option value="avi">avi</option><option value="mimir">mimir</option>
+                </select>
+              </label>
+              <label class="cfg-field"><span class="cfg-label">Video Codec</span><input id="ot-video-codec" type="text" maxlength="40" value="mpeg2video" autocomplete="off"></label>
+              <label class="cfg-field"><span class="cfg-label">Video Bitrate</span><input id="ot-video-bitrate" type="text" maxlength="20" value="10M" autocomplete="off"></label>
+              <label class="cfg-field"><span class="cfg-label">Resolution (WIDTHxHEIGHT)</span><input id="ot-resolution" type="text" maxlength="20" value="1920x1080" autocomplete="off"></label>
+              <label class="cfg-field"><span class="cfg-label">Audio Codec</span><input id="ot-audio-codec" type="text" maxlength="40" value="mp2" autocomplete="off"></label>
+              <label class="cfg-field"><span class="cfg-label">Audio Bitrate</span><input id="ot-audio-bitrate" type="text" maxlength="20" value="192k" autocomplete="off"></label>
+              <label class="cfg-field"><span class="cfg-label">Audio Channels</span><input id="ot-audio-channels" type="number" min="1" max="16" step="1" value="2"></label>
+            </div>
+            <div class="form-actions">
+              <button class="btn primary sm" type="submit" id="ot-save">Create Template</button>
+              <button class="btn ghost sm" type="button" id="ot-cancel" hidden>Cancel edit</button>
+              <span class="form-note" id="ot-note">POST /api/output-templates</span>
+            </div>
+          </form>
+          <h4 class="subhead">Templates <span class="count inline-count" id="ot-count">0 templates</span></h4>
+          <div class="table-wrap flush">
+            <table class="compact">
+              <thead>
+                <tr>
+                  <th scope="col">ID</th><th scope="col">Config Name</th><th scope="col">Container</th>
+                  <th scope="col">Video</th><th scope="col">Bitrate</th><th scope="col">Resolution</th>
+                  <th scope="col">Audio</th><th scope="col">Bitrate</th><th scope="col">Channels</th><th scope="col">Manage</th>
+                </tr>
+              </thead>
+              <tbody id="ot-body">
+                <tr class="empty"><td colspan="10">No output templates yet. Create one above.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
         <div class="alert error" id="load-workflows" role="status" hidden></div>
         <div class="alert" id="msg-workflows" role="alert" hidden></div>
 
@@ -621,6 +668,7 @@
             <span id="tape-resume-text"></span>
             <button class="btn sm primary" type="button" id="btn-tape-resume" hidden>Resume</button>
             <button class="btn sm" type="button" id="btn-tape-advance-run" hidden>End Tape / Next Tape</button>
+            <button class="btn sm danger" type="button" id="btn-tape-cancel-run" hidden>Cancel Run</button>
           </div>
 
           <div class="tape-columns">
@@ -1174,6 +1222,18 @@
             </label>
             <label>Port
               <input id="group-port" type="number" min="1" max="65535" step="1" value="8084">
+            </label>
+            <label>Probe Mode
+              <select id="group-probe-mode">
+                <option value="tcp" selected>tcp (connect only)</option>
+                <option value="auto">auto (HTTP /health → WebSocket /live/Test → TCP fallback)</option>
+                <option value="http">http (GET /health)</option>
+                <option value="websocket">websocket (GET /live/Test upgrade)</option>
+              </select>
+            </label>
+            <label>Probe Poll Interval (seconds)
+              <input id="group-probe-interval" type="number" min="0" max="3600" step="1" value="0">
+              <span class="hint">0 disables periodic polling; 5–3600 enables background probes.</span>
             </label>
           </div>
           <label class="block-label">Users (one per line: <code>name: role</code>)

@@ -27,6 +27,10 @@ pub struct Group {
     pub extra_servers: Vec<String>,
     /// Inactive specifications recorded on the group (Group Details > Inactive Specifications).
     pub inactive_specifications: Vec<String>,
+    /// Connection probe mode: `auto` (HTTP /health -> WebSocket /live/Test -> TCP), `tcp`, `http` or `websocket`.
+    pub probe_mode: String,
+    /// Background probe polling interval in seconds (0 disables periodic polling).
+    pub probe_interval_secs: u32,
 }
 
 /// Parse an optional string array (`extra_servers`, `inactive_specifications`): trimmed,
@@ -146,6 +150,9 @@ impl Group {
             "users": self.users.iter().map(|u| json!({"name": u.name, "role": u.role})).collect::<Vec<_>>(),
             "extra_servers": self.extra_servers,
             "inactive_specifications": self.inactive_specifications,
+            "probe_mode": self.probe_mode,
+            "probe_interval_secs": self.probe_interval_secs,
+            "poll_interval_secs": self.probe_interval_secs,
         })
     }
 
@@ -274,7 +281,23 @@ pub fn parse_group(v: &Value, id: u32) -> Result<Group, String> {
         None | Some(Value::Null) => Vec::new(),
         Some(v) => parse_string_list(v, "inactive_specifications")?,
     };
-    let group = Group { id, name, address, port, users, extra_servers, inactive_specifications };
+    let probe_mode = match o.get("probe_mode") {
+        None | Some(Value::Null) => "tcp".to_string(),
+        Some(Value::String(s)) => crate::console::normalize_probe_mode(s)
+            .ok_or_else(|| "probe_mode must be auto, tcp, http or websocket".to_string())?,
+        Some(_) => return Err(invalid("probe_mode must be a string")),
+    };
+    let probe_interval_secs = match o.get("probe_interval_secs").or_else(|| o.get("poll_interval_secs")) {
+        None | Some(Value::Null) => 0u32,
+        Some(v) => match v.as_u64() {
+            Some(0) => 0,
+            Some(n) if (5..=3600).contains(&n) => n as u32,
+            _ => return Err(invalid("probe_interval_secs must be 0 (disabled) or 5..=3600")),
+        },
+    };
+    let group = Group {
+        id, name, address, port, users, extra_servers, inactive_specifications, probe_mode, probe_interval_secs,
+    };
     validate_group(&group)?;
     Ok(group)
 }

@@ -317,8 +317,25 @@ mod tests {
             "Probe Connection", "group-probe-btn", "Audio source", "audio.media_path",
             "renderTapeResumePrompt", "runTapeAction", "loadWorkflowIntoActionEditor",
             "refreshOutputPatternPreview", "buildOutputEditor",
+            "'/api/output-templates'", "loadOutputTemplates", "refreshOutputTemplateSelects",
+            "template_id", "'cancel'", "probe_mode", "probe_interval_secs", "fallback",
         ] {
             assert!(APP_JS.contains(token), "follow-up console JS missing {token}");
+        }
+        for id in [
+            "output-templates-panel", "ot-form", "ot-name", "ot-container", "ot-video-codec",
+            "ot-video-bitrate", "ot-resolution", "ot-audio-codec", "ot-audio-bitrate",
+            "ot-audio-channels", "ot-save", "ot-body", "ot-count", "btn-tape-cancel-run",
+            "group-probe-mode", "group-probe-interval",
+        ] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "final follow-up UI missing control {id}");
+        }
+        for label in [
+            "Output Configurations", "Config Name", "Video Codec", "Video Bitrate",
+            "Resolution (WIDTHxHEIGHT)", "Audio Codec", "Audio Bitrate", "Audio Channels",
+            "Probe Mode", "Probe Poll Interval", "Cancel Run", "GET /live/Test",
+        ] {
+            assert!(INDEX_HTML.contains(label), "final follow-up UI missing label {label}");
         }
 
         // Group Portal details, users CRUD, export/import.

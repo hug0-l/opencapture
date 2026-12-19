@@ -3,6 +3,7 @@
 //! Also owns the persisted console stores kept in engine state: source definitions,
 //! Live Stores, Group Portal groups and console settings.
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde_json::{json, Value};
 
@@ -44,6 +45,19 @@ impl ChannelState {
             ChannelState::Complete => "Complete", ChannelState::Failed => "Failed",
             ChannelState::WaitingForTape => "WaitingForTape",
         }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.trim() {
+            "Waiting" => ChannelState::Waiting,
+            "Queued" => ChannelState::Queued,
+            "Recording" => ChannelState::Recording,
+            "Pending" => ChannelState::Pending,
+            "Complete" => ChannelState::Complete,
+            "Failed" => ChannelState::Failed,
+            "WaitingForTape" => ChannelState::WaitingForTape,
+            _ => return None,
+        })
     }
 }
 
@@ -468,7 +482,7 @@ pub struct CaptureEngine {
     pub console: crate::console::ConsoleState,
     next_id: u32,
     next_job: u64,
-    next_workflow: u32,
+    pub(crate) next_workflow: u32,
     next_source_def: u32,
     next_group: u32,
 }
@@ -502,6 +516,162 @@ impl Default for CaptureEngine {
 
 impl CaptureEngine {
     pub fn new() -> Self { Self::default() }
+
+    pub(crate) fn validate_workflow_template_refs(&self, wf: &crate::spec::Workflow) -> Result<(), String> {
+        let check = |id: u32, label: &str| -> Result<(), String> {
+            if self.console.output_template(id).is_none() {
+                Err(format!("{label} references unknown output template id {id}"))
+            } else {
+                Ok(())
+            }
+        };
+        if let Some(id) = wf.output_template_id {
+            check(id, "output_template_id")?;
+        }
+        for o in &wf.outputs {
+            if let Some(id) = o.template_id {
+                check(id, &format!("output '{}' template_id", o.name))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Durable JSON snapshot of engine state needed to survive a restart (channels, jobs,
+    /// workflows and persisted console domain state including multi-tape capture runs and
+    /// output configuration templates).
+    pub fn snapshot_state(&self) -> Value {
+        let channels: Vec<Value> = self.channels.iter().map(|c| json!({
+            "id": c.id, "name": c.name, "source": c.source,
+            "trigger": c.trigger.as_str(), "state": c.state.as_str(),
+            "segment_minutes": c.segment_minutes,
+            "capture_input": c.capture_input,
+            "capture_out": c.capture_out,
+            "capture_seconds": c.capture_seconds,
+        })).collect();
+        let jobs: Vec<Value> = self.jobs.iter().map(|j| j.to_json()).collect();
+        let workflows: Vec<Value> = self.workflows.iter().map(|w| w.to_json()).collect();
+        json!({
+            "version": 1,
+            "channels": channels,
+            "jobs": jobs,
+            "workflows": workflows,
+            "console": self.console.snapshot_json(),
+            "next_ids": {
+                "channel": self.next_id,
+                "job": self.next_job,
+                "workflow": self.next_workflow,
+                "source_def": self.next_source_def,
+                "group": self.next_group,
+            },
+        })
+    }
+
+    /// Restore a snapshot created by `snapshot_state`; malformed snapshots leave the engine
+    /// unchanged.
+    pub fn restore_state(&mut self, v: &Value) -> Result<(), String> {
+        let o = v.as_object().ok_or_else(|| "engine snapshot must be a JSON object".to_string())?;
+        let mut next = CaptureEngine::new();
+        next.instance_id = self.instance_id;
+        if let Some(console) = o.get("console") {
+            next.console.restore_snapshot(console)?;
+        }
+        let arr = |key: &str| -> Result<Vec<Value>, String> {
+            match o.get(key) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::Array(a)) => Ok(a.clone()),
+                Some(_) => Err(format!("engine snapshot {key} must be an array")),
+            }
+        };
+        for wv in arr("workflows")? {
+            let wo = wv.as_object().ok_or_else(|| "engine snapshot workflow must be an object".to_string())?;
+            let id = wo.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| "snapshot workflow id required".to_string())?;
+            let wf = crate::spec::parse_workflow(&wv, id)?;
+            next.validate_workflow_template_refs(&wf)?;
+            if next.workflows.iter().any(|w| w.name == wf.name) {
+                return Err(format!("snapshot duplicate workflow name '{}'", wf.name));
+            }
+            next.next_workflow = next.next_workflow.max(id);
+            next.workflows.push(wf);
+        }
+        for cv in arr("channels")? {
+            let co = cv.as_object().ok_or_else(|| "engine snapshot channel must be an object".to_string())?;
+            let id = co.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| "snapshot channel id required".to_string())?;
+            let name = co.get("name").and_then(Value::as_str).ok_or_else(|| "snapshot channel name required".to_string())?.to_string();
+            let source = co.get("source").and_then(Value::as_str).ok_or_else(|| "snapshot channel source required".to_string())?.to_string();
+            let trigger_s = co.get("trigger").and_then(Value::as_str).ok_or_else(|| "snapshot channel trigger required".to_string())?;
+            let trigger = crate::spec::parse_trigger_kind(trigger_s).ok_or_else(|| format!("snapshot unknown trigger '{trigger_s}'"))?;
+            let state_s = co.get("state").and_then(Value::as_str).unwrap_or("Waiting");
+            let state = ChannelState::parse(state_s).ok_or_else(|| format!("snapshot unknown channel state '{state_s}'"))?;
+            let segment_minutes = co.get("segment_minutes").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let opt_str = |key: &str| co.get(key).and_then(Value::as_str).map(str::to_string);
+            let capture_seconds = co.get("capture_seconds").and_then(Value::as_f64);
+            next.channels.push(Channel {
+                id, name, source, trigger, state, segment_minutes,
+                capture_input: opt_str("capture_input"),
+                capture_out: opt_str("capture_out"),
+                capture_seconds,
+            });
+            next.next_id = next.next_id.max(id);
+        }
+        for jv in arr("jobs")? {
+            let jo = jv.as_object().ok_or_else(|| "engine snapshot job must be an object".to_string())?;
+            let id = jo.get("id").and_then(Value::as_u64).ok_or_else(|| "snapshot job id required".to_string())?;
+            let channel_id = jo.get("channel_id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| "snapshot job channel_id required".to_string())?;
+            let state_s = jo.get("state").and_then(Value::as_str).unwrap_or("Waiting");
+            let state = ChannelState::parse(state_s).ok_or_else(|| format!("snapshot unknown job state '{state_s}'"))?;
+            let opt_str = |key: &str| jo.get(key).and_then(Value::as_str).map(str::to_string);
+            next.jobs.push(Job {
+                id,
+                channel_id,
+                base_name: jo.get("base_name").and_then(Value::as_str).unwrap_or("").to_string(),
+                state,
+                timed: jo.get("timed").and_then(Value::as_bool).unwrap_or(false),
+                start_timecode: opt_str("start_timecode"),
+                stop_timecode: opt_str("stop_timecode"),
+                duration_secs: jo.get("duration_secs").and_then(Value::as_u64),
+                ignore_discontinuity: jo.get("ignore_discontinuity").and_then(Value::as_bool).unwrap_or(false),
+                start_offset_secs: jo.get("start_offset_secs").and_then(Value::as_u64).unwrap_or(0),
+                next_day: jo.get("next_day").and_then(Value::as_bool).unwrap_or(false),
+                scheduled_start_secs: jo.get("scheduled_start_secs").and_then(Value::as_u64),
+                primary_output: opt_str("primary_output"),
+                secondary_output: opt_str("secondary_output"),
+                disable_cue: jo.get("disable_cue").and_then(Value::as_bool).unwrap_or(false),
+            });
+            next.next_job = next.next_job.max(id);
+        }
+        if let Some(ids) = o.get("next_ids").and_then(Value::as_object) {
+            if let Some(n) = ids.get("channel").and_then(Value::as_u64) { next.next_id = next.next_id.max(n as u32); }
+            if let Some(n) = ids.get("job").and_then(Value::as_u64) { next.next_job = next.next_job.max(n); }
+            if let Some(n) = ids.get("workflow").and_then(Value::as_u64) { next.next_workflow = next.next_workflow.max(n as u32); }
+            if let Some(n) = ids.get("source_def").and_then(Value::as_u64) { next.next_source_def = next.next_source_def.max(n as u32); }
+            if let Some(n) = ids.get("group").and_then(Value::as_u64) { next.next_group = next.next_group.max(n as u32); }
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// Persist `snapshot_state` as JSON to `path` (temp file + rename).
+    pub fn save_state_file(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create state dir: {e}"))?;
+            }
+        }
+        let text = serde_json::to_string_pretty(&self.snapshot_state()).map_err(|e| format!("serialize state: {e}"))?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("write state temp: {e}"))?;
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::rename(&tmp, path).map_err(|e| format!("replace state file: {e}"))
+    }
+
+    /// Restore engine state from a JSON snapshot file written by `save_state_file`.
+    pub fn load_state_file(&mut self, path: &Path) -> Result<(), String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("read state file: {e}"))?;
+        let v: Value = serde_json::from_str(&text).map_err(|e| format!("parse state file: {e}"))?;
+        self.restore_state(&v)
+    }
 
     /// Allocate the next workflow id (used by `crate::spec`).
     pub(crate) fn alloc_workflow_id(&mut self) -> u32 {

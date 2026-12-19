@@ -1328,15 +1328,19 @@ pub fn document() -> Value {
             },
             "/api/groups/{id}/probe": {
                 "post": {
-                    "summary": "Actively probe group peer reachability with a bounded TCP connect (timeout_ms 50..=2000, default 600); cached result drives Group Portal connection chiclets",
+                    "summary": "Actively probe group peer: mode auto (HTTP GET /health -> WebSocket GET /live/Test upgrade -> TCP fallback), http, websocket or tcp; bounded timeout_ms 50..=2000 (default 600); optional poll_interval_secs (0 or 5..=3600) persists background polling. Cached result drives connection chiclets",
                     "parameters": [string_path_param("id", "Group id (or group name)")],
                     "requestBody": json_body_schema(false, json!({
                         "type": "object",
-                        "properties": { "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 2000 } }
+                        "properties": {
+                            "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 2000 },
+                            "mode": { "type": "string", "enum": ["auto", "tcp", "http", "websocket"] },
+                            "poll_interval_secs": { "type": "integer", "minimum": 0, "maximum": 3600 }
+                        }
                     })),
                     "responses": {
-                        "200": json_response("Probe result ({ok, group_id, probe, details})"),
-                        "400": json_response("Invalid timeout"),
+                        "200": json_response("Probe result ({ok, group_id, probe, group, details})"),
+                        "400": json_response("Invalid timeout, mode or poll interval"),
                         "404": json_response("Group not found")
                     }
                 }
@@ -1445,6 +1449,76 @@ pub fn document() -> Value {
                     }
                 }
             },
+            "/api/tape/capture/run/{id}/cancel": {
+                "post": {
+                    "summary": "Cancel a recording or waiting-for-tape capture run: stops ingest, returns the channel to Waiting, marks the job Complete and the run/stages cancelled",
+                    "parameters": [id_param("id", "Capture run id")],
+                    "responses": {
+                        "200": json_response("Cancelled ({status, run, channel_state, job_state, stopped_ingest})"),
+                        "400": json_response("Bad capture run id"),
+                        "404": json_response("Capture run not found"),
+                        "409": json_response("Capture run is already complete or cancelled")
+                    }
+                }
+            },
+            "/api/output-templates": {
+                "get": {
+                    "summary": "List persisted Output Configuration templates (container, codecs/bitrates, resolution, audio channels)",
+                    "responses": { "200": json_response("Templates ({templates, count})") }
+                },
+                "post": {
+                    "summary": "Create an Output Configuration template; names are unique",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["name"],
+                        "properties": {
+                            "name": { "type": "string" },
+                            "container": { "type": "string", "enum": ["mxf", "mov", "mp4", "ts", "m2ts", "mpegts", "avi", "mimir"] },
+                            "video_codec": { "type": "string" },
+                            "video_bitrate": { "type": "string", "description": "Bitrate string such as 10M or 8000k" },
+                            "resolution": { "type": "string", "description": "WIDTHxHEIGHT (e.g. 1920x1080)" },
+                            "width": { "type": "integer", "minimum": 16, "maximum": 7680 },
+                            "height": { "type": "integer", "minimum": 16, "maximum": 4320 },
+                            "audio_codec": { "type": "string" },
+                            "audio_bitrate": { "type": "string" },
+                            "audio_channels": { "type": "integer", "minimum": 1, "maximum": 16 }
+                        }
+                    })),
+                    "responses": {
+                        "201": json_response("Template created ({ok, id, template})"),
+                        "400": json_response("Invalid template field"),
+                        "409": json_response("Duplicate template name")
+                    }
+                }
+            },
+            "/api/output-templates/{id}": {
+                "get": {
+                    "summary": "Fetch one Output Configuration template",
+                    "parameters": [id_param("id", "Template id")],
+                    "responses": { "200": json_response("Template"), "400": json_response("Bad id"), "404": json_response("Template not found") }
+                },
+                "put": {
+                    "summary": "Update an Output Configuration template (partial fields, validated atomically)",
+                    "parameters": [id_param("id", "Template id")],
+                    "requestBody": json_body_schema(true, json!({ "type": "object" })),
+                    "responses": {
+                        "200": json_response("Template updated"),
+                        "400": json_response("Invalid field"),
+                        "404": json_response("Template not found"),
+                        "409": json_response("Duplicate template name")
+                    }
+                },
+                "delete": {
+                    "summary": "Delete an Output Configuration template (409 when referenced by a workflow or output template_id)",
+                    "parameters": [id_param("id", "Template id")],
+                    "responses": {
+                        "200": json_response("Template deleted"),
+                        "400": json_response("Bad id"),
+                        "404": json_response("Template not found"),
+                        "409": json_response("Template is referenced by a workflow")
+                    }
+                }
+            },
             "/api/openapi.json": {
                 "get": {
                     "summary": "This OpenAPI 3.1 document",
@@ -1474,6 +1548,9 @@ mod tests {
         ("/api/tape/capture/runs", &["get"]),
         ("/api/tape/capture/run/{id}/advance", &["post"]),
         ("/api/tape/capture/run/{id}/resume", &["post"]),
+        ("/api/tape/capture/run/{id}/cancel", &["post"]),
+        ("/api/output-templates", &["get", "post"]),
+        ("/api/output-templates/{id}", &["get", "put", "delete"]),
         ("/api/groups/{id}/probe", &["post"]),
         ("/api/channels/{id}/dai", &["post"]),
         ("/api/channels/{id}/caldav/event", &["post"]),
@@ -1545,7 +1622,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 76);
+        assert_eq!(EXPECTED.len(), 79);
     }
 
     #[test]

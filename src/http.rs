@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::console;
@@ -652,8 +652,12 @@ fn group_detail_json(engine: &CaptureEngine, g: &Group) -> Value {
             "connection": {
                 "address": g.address, "port": g.port, "peer_address": g.address,
                 "configured": true, "chiclet": connection_chiclet, "status": probe_status,
+                "probe_mode": g.probe_mode, "probe_interval_secs": g.probe_interval_secs,
                 "reachable": probe.map(|p| p.reachable),
+                "method": probe.map(|p| p.method.clone()),
+                "mode": probe.map(|p| p.mode.clone()),
                 "latency_ms": probe.and_then(|p| p.latency_ms),
+                "http_status": probe.and_then(|p| p.http_status),
                 "probed_at_epoch": probe.map(|p| p.probed_at_epoch),
                 "probe": probe.map(|p| p.to_json()),
             },
@@ -855,6 +859,67 @@ fn tape_workflow_id(engine: &CaptureEngine, o: &serde_json::Map<String, Value>) 
     }
 }
 
+/// Cancel a multi-tape capture run: stop the ingest worker, clear the channel back to Waiting,
+/// mark the job Complete and mark the run + remaining stages cancelled.
+fn tape_run_cancel(engine: &mut CaptureEngine, rid: u64) -> (u16, Value) {
+    let Some(pos) = engine.console.tape_runs.iter().position(|r| r.id == rid) else {
+        return (404, json!({"error": "capture run not found"}));
+    };
+    let snapshot = engine.console.tape_runs[pos].clone();
+    if snapshot.status != "recording" && snapshot.status != "waiting_for_tape" {
+        return (409, json!({"error": format!("capture run is {}; cannot cancel", snapshot.status)}));
+    }
+    let cid = snapshot.channel_id;
+    let jid = snapshot.job_id;
+    let stopped_ingest = stop_channel_worker(engine.instance_id, cid);
+    if engine.channel(cid).map(|c| c.state) == Some(ChannelState::Recording) {
+        let _ = engine.stop_channel(cid);
+    }
+    match engine.channel(cid).map(|c| c.state) {
+        Some(ChannelState::Pending) => {
+            let _ = engine.complete_channel(cid);
+            let _ = engine.reset_channel(cid);
+        }
+        Some(ChannelState::Complete) | Some(ChannelState::WaitingForTape) => {
+            let _ = engine.reset_channel(cid);
+        }
+        Some(ChannelState::Queued) => {
+            if let Some(ch) = engine.channels.iter_mut().find(|c| c.id == cid) {
+                ch.state = ChannelState::Waiting;
+            }
+        }
+        _ => {}
+    }
+    if let Some(j) = engine.jobs.iter_mut().find(|j| j.id == jid) {
+        j.state = ChannelState::Complete;
+    }
+    let run_after = {
+        let run = engine.console.tape_run_mut(rid).unwrap();
+        for (i, stage) in run.stages.iter_mut().enumerate() {
+            if i == run.current || stage.status == "pending" || stage.status == "recording" {
+                if stage.status != "captured" {
+                    stage.status = "cancelled".into();
+                }
+            }
+            if stage.status == "pending" || stage.status == "recording" {
+                stage.status = "cancelled".into();
+            }
+        }
+        run.status = "cancelled".into();
+        run.clone()
+    };
+    (200, json!({
+        "ok": true,
+        "action": "cancel",
+        "run_id": rid,
+        "run": run_after.to_json(),
+        "status": "cancelled",
+        "channel_state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+        "job_state": "Complete",
+        "stopped_ingest": stopped_ingest,
+    }))
+}
+
 fn mark_tape_stage_clips(
     engine: &mut CaptureEngine,
     run: &console::TapeCaptureRun,
@@ -866,25 +931,46 @@ fn mark_tape_stage_clips(
     let Some(stage) = run.stages.get(stage_index) else { return };
     let tape_name = stage.tape_name.clone();
     let ids = stage.clip_ids.clone();
+    let wf = engine.workflow(run.workflow_id).cloned();
+    let primary_eff = if primary_config.trim().is_empty() {
+        wf.as_ref().map(|w| workflow_output_config_name(engine, w, 0)).unwrap_or_default()
+    } else {
+        primary_config.to_string()
+    };
+    let secondary_eff = if secondary_config.trim().is_empty() {
+        wf.as_ref().map(|w| workflow_output_config_name(engine, w, 1)).unwrap_or_default()
+    } else {
+        secondary_config.to_string()
+    };
+    let policy = wf.as_ref().map(|w| tape_policy_json(w, false)).unwrap_or(Value::Null);
     for id in ids {
+        let clip_now = engine.console.clip(id).cloned();
+        let vars = wf.as_ref().map(|w| {
+            resolve_tape_variables(w, clip_now.as_ref(), run.job_id, &primary_eff, &secondary_eff, disable_secondary, w.tape_action.stitch_clips)
+        }).unwrap_or_default();
+        let filename = wf.as_ref().and_then(|w| render_tape_output_filename(w, &run.base_name, &vars));
+        let plan = match (wf.as_ref(), clip_now.as_ref()) {
+            (Some(w), Some(c)) => Some(clip_execution_plan(c, &w.tape_action)),
+            _ => None,
+        };
+        let mut base_meta = serde_json::Map::new();
+        base_meta.insert("mode".into(), json!("capture_clips"));
+        base_meta.insert("capture".into(), json!("Capture Clips"));
+        base_meta.insert("tape_name".into(), json!(tape_name));
+        base_meta.insert("workflow_id".into(), json!(run.workflow_id.to_string()));
+        base_meta.insert("job_id".into(), json!(run.job_id.to_string()));
+        base_meta.insert("run_id".into(), json!(run.id.to_string()));
+        base_meta.insert("stage_index".into(), json!(stage_index.to_string()));
+        base_meta.insert("base_name".into(), json!(run.base_name));
+        base_meta.insert("primary_configuration".into(), json!(primary_eff));
+        base_meta.insert("secondary_configuration".into(), json!(secondary_eff));
+        base_meta.insert("disable_secondary".into(), json!(disable_secondary.to_string()));
+        let enriched = enrich_clip_metadata(&base_meta, &policy, plan.as_ref(), &vars, filename.as_deref());
         let mut patch = serde_json::Map::new();
         if let Some(loc) = &run.output_location {
             patch.insert("output_location".into(), json!(loc));
         }
-        let meta = json!({
-            "mode": "capture_clips",
-            "capture": "Capture Clips",
-            "tape_name": tape_name,
-            "workflow_id": run.workflow_id.to_string(),
-            "job_id": run.job_id.to_string(),
-            "run_id": run.id.to_string(),
-            "stage_index": stage_index.to_string(),
-            "base_name": run.base_name,
-            "primary_configuration": primary_config,
-            "secondary_configuration": secondary_config,
-            "disable_secondary": disable_secondary.to_string(),
-        });
-        patch.insert("metadata".into(), meta);
+        patch.insert("metadata".into(), Value::Object(enriched));
         patch.insert("log".into(), json!({
             "capture": "Capture Clips", "base_name": run.base_name, "run_id": run.id.to_string(),
         }));
@@ -892,6 +978,9 @@ fn mark_tape_stage_clips(
         if let Some(slot) = engine.console.clips.iter_mut().find(|c| c.id == id) {
             slot.captured = true;
             slot.log.insert("captured".into(), "true".into());
+            if let Some(f) = &filename {
+                slot.log.insert("output_filename".into(), f.clone());
+            }
         }
     }
 }
@@ -1033,6 +1122,209 @@ fn tape_run_action(engine: &mut CaptureEngine, rid: u64, resume: bool) -> (u16, 
     }))
 }
 
+fn shift_tc_frames(tc: &str, delta_frames: i32) -> Result<String, String> {
+    let frames = crate::workflow::parse_timecode(tc)? as i64;
+    let day = 24 * 3600 * crate::workflow::TIMECODE_FPS as i64;
+    let shifted = ((frames + i64::from(delta_frames)) % day + day) % day;
+    Ok(crate::workflow::format_timecode(shifted as u64))
+}
+
+fn workflow_output_config_name(engine: &CaptureEngine, wf: &crate::spec::Workflow, index: usize) -> String {
+    let Some(o) = wf.outputs.get(index) else { return String::new() };
+    if !o.config_name.trim().is_empty() {
+        return o.config_name.clone();
+    }
+    if let Some(tid) = o.template_id {
+        if let Some(t) = engine.console.output_template(tid) {
+            return t.name.clone();
+        }
+    }
+    String::new()
+}
+
+/// Resolved Tape action policy for a capture (abort takes precedence over new-file on
+/// discontinuity, and is ignored for Whole Tape Capture).
+fn tape_policy_json(wf: &crate::spec::Workflow, whole: bool) -> Value {
+    let t = &wf.tape_action;
+    let abort_effective = t.abort_on_discontinuity && !whole;
+    let create_new_effective = t.create_new_file_on_discontinuity && !abort_effective;
+    json!({
+        "pre_roll_secs": t.pre_roll_secs,
+        "post_roll_secs": t.post_roll_secs,
+        "ignore_lost_frames": t.ignore_lost_frames,
+        "discontinuity_threshold": t.discontinuity_threshold,
+        "discontinuity_cooldown_enabled": t.discontinuity_cooldown_enabled,
+        "discontinuity_cooldown_secs": t.discontinuity_cooldown_secs,
+        "abort_on_discontinuity": abort_effective,
+        "abort_on_discontinuity_ignored": whole && t.abort_on_discontinuity,
+        "create_new_file_on_discontinuity": create_new_effective,
+        "ignore_frames_when_servo_not_locked": t.ignore_frames_when_servo_not_locked,
+        "create_new_file_when_servo_relocks": t.create_new_file_when_servo_relocks,
+        "use_duration_over_markout": t.use_duration_over_markout,
+        "treat_input_as_progressive": t.treat_input_as_progressive,
+        "rs422_timecode_delay_frames": t.rs422_timecode_delay,
+        "rewind_tape": t.rewind_tape,
+        "stitch_clips": t.stitch_clips,
+        "stitch_clip_base_name": t.stitch_clip_base_name,
+        "stitch_behavior": t.stitch_behavior,
+        "allow_secondary_output_disabled": t.allow_secondary_output_disabled,
+        "disable_tape_reel_name": t.disable_tape_reel_name,
+        "ignore_discontinuity": t.ignore_discontinuity,
+        "stop_at_end_of_tape": t.stop_at_end_of_tape,
+        "timecode_override_enable": t.timecode_override_enable,
+        "timecode_override": t.timecode_override,
+        "whole_tape": whole,
+    })
+}
+
+fn clip_execution_plan(clip: &console::Clip, t: &crate::spec::TapeActionSettings) -> Value {
+    let delay = t.rs422_timecode_delay;
+    let effective_in = clip.mark_in.as_deref().map(|tc| shift_tc_frames(tc, delay).unwrap_or_else(|_| tc.to_string()));
+    let mut effective_out = clip.mark_out.as_deref().map(|tc| shift_tc_frames(tc, delay).unwrap_or_else(|_| tc.to_string()));
+    let mut effective_duration = clip.duration_secs;
+    if t.use_duration_over_markout {
+        // Use Duration Over Markout: ignore the clip Mark Out and roll for the clip Duration.
+        if let (Some(in_tc), Some(d)) = (effective_in.as_deref(), clip.duration_secs) {
+            effective_out = crate::workflow::add_seconds_to_timecode(in_tc, d).ok();
+            effective_duration = Some(d);
+        }
+    } else if let (Some(i), Some(o)) = (effective_in.as_deref(), effective_out.as_deref()) {
+        if let Ok(d) = crate::workflow::timecode_span_secs(i, o) {
+            effective_duration = Some(d);
+        }
+    }
+    let roll_total = effective_duration.map(|d| d + u64::from(t.pre_roll_secs) + u64::from(t.post_roll_secs));
+    json!({
+        "clip_id": clip.id,
+        "clip_name": clip.name,
+        "mark_in": clip.mark_in,
+        "mark_out": clip.mark_out,
+        "rs422_timecode_delay_frames": delay,
+        "effective_mark_in": effective_in,
+        "effective_mark_out": effective_out,
+        "duration_secs": clip.duration_secs,
+        "effective_duration_secs": effective_duration,
+        "pre_roll_secs": t.pre_roll_secs,
+        "post_roll_secs": t.post_roll_secs,
+        "roll_total_secs": roll_total,
+        "use_duration_over_markout": t.use_duration_over_markout,
+    })
+}
+
+fn resolve_tape_variables(
+    wf: &crate::spec::Workflow,
+    clip: Option<&console::Clip>,
+    seed_id: u64,
+    primary_config: &str,
+    secondary_config: &str,
+    disable_secondary: bool,
+    stitch_enabled: bool,
+) -> BTreeMap<String, String> {
+    let mut all: BTreeMap<String, String> = BTreeMap::new();
+    all.insert("Is Output Stitched".into(), if stitch_enabled { "True" } else { "False" }.into());
+    all.insert("Primary Configuration".into(), if primary_config.is_empty() { "Default" } else { primary_config }.into());
+    all.insert(
+        "Secondary Configuration".into(),
+        if disable_secondary { "Disabled" } else if secondary_config.is_empty() { "Default" } else { secondary_config }.into(),
+    );
+    let lookup = |needle: &str, alt: &str| -> Option<String> {
+        clip.and_then(|c| {
+            c.metadata
+                .iter()
+                .find(|(k, _)| {
+                    let lower = k.to_ascii_lowercase();
+                    lower == needle.to_ascii_lowercase() || lower == alt.to_ascii_lowercase() || lower.ends_with(&format!(" {}", needle.to_ascii_lowercase()))
+                })
+                .map(|(_, v)| v.clone())
+        })
+    };
+    let seed = if seed_id == 0 { 1 } else { seed_id };
+    let master = lookup("Master Mob ID", "master_mob_id").unwrap_or_else(|| format!("master-{}-{seed:04}", wf.id));
+    let source = lookup("Source Mob ID", "source_mob_id").unwrap_or_else(|| format!("source-{}-{seed:04}", wf.id));
+    all.insert("Master Mob ID".into(), master);
+    all.insert("Source Mob ID".into(), source);
+    all.insert("Workflow Name".into(), wf.name.clone());
+    let mut out = BTreeMap::new();
+    for name in &wf.generate_variables {
+        if let Some(v) = all.get(name) {
+            out.insert(name.clone(), v.clone());
+        }
+    }
+    out
+}
+
+fn render_tape_output_filename(
+    wf: &crate::spec::Workflow,
+    base_name: &str,
+    variables: &BTreeMap<String, String>,
+) -> Option<String> {
+    let template = wf.outputs.first().map(|o| o.template.trim()).filter(|s| !s.is_empty()).unwrap_or("{base}");
+    let epoch_ms = (crate::workflow::unix_now_secs() * 1000.0).max(0.0) as u64;
+    crate::spec::render_filename_pattern(template, base_name, &wf.name, &wf.source, variables, epoch_ms).ok()
+}
+
+fn effective_stitch_timecode(engine: &CaptureEngine, wf: &crate::spec::Workflow) -> String {
+    let t = &wf.tape_action;
+    if t.timecode_override_enable && !t.timecode_override.trim().is_empty() {
+        t.timecode_override.clone()
+    } else {
+        engine.console.timecode_override_text()
+    }
+}
+
+fn stitch_plan_json(engine: &CaptureEngine, wf: &crate::spec::Workflow, clip_count: usize) -> Value {
+    let t = &wf.tape_action;
+    let names = if t.stitch_clips {
+        crate::tape::stitched_names(clip_count.max(1), &t.stitch_clip_base_name)
+    } else {
+        Vec::new()
+    };
+    json!({
+        "enabled": t.stitch_clips,
+        "base_name": t.stitch_clip_base_name,
+        "behavior": "Direct Convert",
+        "names": names,
+        "timecode_override": effective_stitch_timecode(engine, wf),
+    })
+}
+
+fn enrich_clip_metadata(
+    base: &serde_json::Map<String, Value>,
+    policy: &Value,
+    plan: Option<&Value>,
+    vars: &BTreeMap<String, String>,
+    output_filename: Option<&str>,
+) -> serde_json::Map<String, Value> {
+    let mut meta = base.clone();
+    let mut insert_scalar = |map: &mut serde_json::Map<String, Value>, key: &str, v: &Value| {
+        match v {
+            Value::String(s) => { map.insert(key.to_string(), json!(s)); }
+            Value::Bool(b) => { map.insert(key.to_string(), json!(b.to_string())); }
+            Value::Number(n) => { map.insert(key.to_string(), json!(n.to_string())); }
+            _ => {}
+        }
+    };
+    if let Some(po) = policy.as_object() {
+        for (k, v) in po {
+            insert_scalar(&mut meta, k, v);
+        }
+    }
+    if let Some(plan_obj) = plan.and_then(Value::as_object) {
+        for (k, v) in plan_obj {
+            if k == "clip_id" || k == "clip_name" { continue; }
+            insert_scalar(&mut meta, k, v);
+        }
+    }
+    if let Some(f) = output_filename {
+        meta.insert("output_filename".into(), json!(f));
+    }
+    for (k, v) in vars {
+        meta.insert(format!("variable.{k}"), json!(v));
+        meta.insert(k.clone(), json!(v));
+    }
+    meta
+}
+
 fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Value) {
     let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
     let Some(o) = v.as_object() else {
@@ -1051,6 +1343,10 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
     let wid = match tape_workflow_id(engine, o) {
         Ok(w) => w,
         Err(e) => return (400, json!({"error": e})),
+    };
+    let wf = match engine.workflow(wid).cloned() {
+        Some(w) => w,
+        None => return (404, json!({"error": "workflow not found"})),
     };
     if whole {
         let clip_name = match o.get("clip_name") {
@@ -1079,15 +1375,32 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
             Err(e) => return (409, json!({"error": e})),
         };
         let worker = ensure_channel_ingest(engine, cid);
-        let meta = json!({
-            "mode": "whole_tape",
-            "tape_name": tape.name,
-            "capture": "whole_tape",
-            "workflow_id": wid.to_string(),
-            "job_id": jid.to_string(),
-            "base_name": clip_name,
-            "primary_output": opts.primary_output.clone().unwrap_or_default(),
+        let primary_config_whole = workflow_output_config_name(engine, &wf, 0);
+        let secondary_config_whole = workflow_output_config_name(engine, &wf, 1);
+        let policy = tape_policy_json(&wf, true);
+        let vars = resolve_tape_variables(&wf, None, jid, &primary_config_whole, &secondary_config_whole, false, wf.tape_action.stitch_clips);
+        let output_filename = render_tape_output_filename(&wf, &clip_name, &vars);
+        let stitch = stitch_plan_json(engine, &wf, 1);
+        let roll = json!({"pre_roll_secs": wf.tape_action.pre_roll_secs, "post_roll_secs": wf.tape_action.post_roll_secs});
+        let plan_whole = json!({
+            "whole_tape": true,
+            "mark_in": "00:00:00:00", "mark_out": "23:59:59:00",
+            "effective_mark_in": "00:00:00:00", "effective_mark_out": "23:59:59:00",
+            "pre_roll_secs": wf.tape_action.pre_roll_secs,
+            "post_roll_secs": wf.tape_action.post_roll_secs,
+            "rs422_timecode_delay_frames": wf.tape_action.rs422_timecode_delay,
         });
+        let mut base_meta = serde_json::Map::new();
+        base_meta.insert("mode".into(), json!("whole_tape"));
+        base_meta.insert("tape_name".into(), json!(tape.name));
+        base_meta.insert("capture".into(), json!("whole_tape"));
+        base_meta.insert("workflow_id".into(), json!(wid.to_string()));
+        base_meta.insert("job_id".into(), json!(jid.to_string()));
+        base_meta.insert("base_name".into(), json!(clip_name));
+        base_meta.insert("primary_output".into(), json!(opts.primary_output.clone().unwrap_or_default()));
+        base_meta.insert("primary_configuration".into(), json!(primary_config_whole));
+        base_meta.insert("secondary_configuration".into(), json!(secondary_config_whole));
+        let meta = Value::Object(enrich_clip_metadata(&base_meta, &policy, Some(&plan_whole), &vars, output_filename.as_deref()));
         let log = json!({"capture": "Whole Tape Capture", "base_name": clip_name});
         let clip_body = json!({
             "tape_id": tape_id,
@@ -1137,6 +1450,14 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         if let Some(w) = worker {
             out["ingest"] = w;
         }
+        out["tape_action"] = policy;
+        out["variables"] = json!(vars);
+        out["output_filename"] = output_filename.map(Value::String).unwrap_or(Value::Null);
+        out["stitch"] = stitch;
+        out["roll"] = roll;
+        out["rs422_timecode_delay_frames"] = json!(wf.tape_action.rs422_timecode_delay);
+        out["rewind_tape"] = json!(wf.tape_action.rewind_tape);
+        out["capture_plan"] = json!([plan_whole]);
         return (200, out);
     }
 
@@ -1249,6 +1570,11 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
     };
     let primary_config = o.get("primary_configuration").or_else(|| o.get("primary_config")).and_then(Value::as_str).unwrap_or("").trim().to_string();
     let secondary_config = o.get("secondary_configuration").or_else(|| o.get("secondary_config")).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let primary_cfg_eff = if primary_config.is_empty() { workflow_output_config_name(engine, &wf, 0) } else { primary_config.clone() };
+    let secondary_cfg_eff = if secondary_config.is_empty() { workflow_output_config_name(engine, &wf, 1) } else { secondary_config.clone() };
+    let policy = tape_policy_json(&wf, false);
+    let stitch = stitch_plan_json(engine, &wf, selected.len());
+    let roll = json!({"pre_roll_secs": wf.tape_action.pre_roll_secs, "post_roll_secs": wf.tape_action.post_roll_secs});
     let (cid, jid) = match engine.run_workflow_with_options(wid, &opts) {
         Ok(r) => r,
         Err(e) => return (409, json!({"error": e})),
@@ -1266,6 +1592,10 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         let job = engine.job(jid).cloned();
         let run_json = run_now.to_json();
         let next_tape = run_json.get("next_tape").cloned().unwrap_or(Value::Null);
+        let first_clip = run_now.stages.first().and_then(|s| s.clip_ids.first()).and_then(|id| engine.console.clip(*id).cloned());
+        let vars = resolve_tape_variables(&wf, first_clip.as_ref(), jid, &primary_cfg_eff, &secondary_cfg_eff, disable_secondary, wf.tape_action.stitch_clips);
+        let output_filename = render_tape_output_filename(&wf, &opts.base_name, &vars);
+        let plan0 = first_clip.as_ref().map(|c| clip_execution_plan(c, &wf.tape_action));
         let mut out = json!({
             "ok": true,
             "action": "capture_clips",
@@ -1301,6 +1631,14 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         if let Some(w) = worker {
             out["ingest"] = w;
         }
+        out["tape_action"] = policy;
+        out["variables"] = json!(vars);
+        out["output_filename"] = output_filename.map(Value::String).unwrap_or(Value::Null);
+        out["stitch"] = stitch;
+        out["roll"] = roll;
+        out["rs422_timecode_delay_frames"] = json!(wf.tape_action.rs422_timecode_delay);
+        out["rewind_tape"] = json!(wf.tape_action.rewind_tape);
+        out["capture_plan"] = match plan0 { Some(p) => json!([p]), None => json!([]) };
         return (200, out);
     }
     // Apply stitch order for the captured clips, mark them captured and record capture metadata/log.
@@ -1308,22 +1646,30 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
     if let Err(e) = trial.set_clip_order(&selected, Some(tape_id)) {
         return (400, json!({"error": e}));
     }
+    let mut capture_plan: Vec<Value> = Vec::new();
     for id in &selected {
+        let clip_now = trial.clip(*id).cloned();
+        let vars = resolve_tape_variables(&wf, clip_now.as_ref(), jid, &primary_cfg_eff, &secondary_cfg_eff, disable_secondary, wf.tape_action.stitch_clips);
+        let filename = render_tape_output_filename(&wf, &opts.base_name, &vars);
+        let plan = clip_now.as_ref().map(|c| clip_execution_plan(c, &wf.tape_action));
+        if let Some(p) = &plan {
+            capture_plan.push(p.clone());
+        }
+        let mut base_meta = serde_json::Map::new();
+        base_meta.insert("mode".into(), json!("capture_clips"));
+        base_meta.insert("capture".into(), json!("Capture Clips"));
+        base_meta.insert("tape_name".into(), json!(tape.name));
+        base_meta.insert("workflow_id".into(), json!(wid.to_string()));
+        base_meta.insert("job_id".into(), json!(jid.to_string()));
+        base_meta.insert("base_name".into(), json!(opts.base_name));
+        base_meta.insert("primary_configuration".into(), json!(primary_cfg_eff));
+        base_meta.insert("secondary_configuration".into(), json!(secondary_cfg_eff));
+        base_meta.insert("disable_secondary".into(), json!(disable_secondary.to_string()));
+        let meta = Value::Object(enrich_clip_metadata(&base_meta, &policy, plan.as_ref(), &vars, filename.as_deref()));
         let mut patch = serde_json::Map::new();
         if let Some(loc) = &opts.primary_output {
             patch.insert("output_location".into(), json!(loc));
         }
-        let meta = json!({
-            "mode": "capture_clips",
-            "capture": "Capture Clips",
-            "tape_name": tape.name,
-            "workflow_id": wid.to_string(),
-            "job_id": jid.to_string(),
-            "base_name": opts.base_name,
-            "primary_configuration": primary_config,
-            "secondary_configuration": secondary_config,
-            "disable_secondary": disable_secondary.to_string(),
-        });
         patch.insert("metadata".into(), meta);
         let log = json!({"capture": "Capture Clips", "base_name": opts.base_name});
         patch.insert("log".into(), log);
@@ -1333,6 +1679,9 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         if let Some(slot) = trial.clips.iter_mut().find(|c| c.id == *id) {
             slot.captured = true;
             slot.log.insert("captured".into(), "true".into());
+            if let Some(f) = &filename {
+                slot.log.insert("output_filename".into(), f.clone());
+            }
         }
     }
     engine.console = trial;
@@ -1341,6 +1690,9 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         .filter_map(|id| engine.console.clip(*id).map(|c| c.to_json(Some(&tape.name))))
         .collect();
     let job = engine.job(jid).cloned();
+    let first_clip = selected.first().and_then(|id| engine.console.clip(*id).cloned());
+    let vars = resolve_tape_variables(&wf, first_clip.as_ref(), jid, &primary_cfg_eff, &secondary_cfg_eff, disable_secondary, wf.tape_action.stitch_clips);
+    let output_filename = render_tape_output_filename(&wf, &opts.base_name, &vars);
     let mut out = json!({
         "ok": true,
         "action": "capture_clips",
@@ -1359,6 +1711,14 @@ fn tape_capture(engine: &mut CaptureEngine, whole: bool, body: &str) -> (u16, Va
         "secondary_configuration": secondary_config,
         "disable_secondary": disable_secondary,
         "timecode_override": engine.console.timecode_override_text(),
+        "tape_action": policy,
+        "variables": json!(vars),
+        "output_filename": output_filename.map(Value::String).unwrap_or(Value::Null),
+        "stitch": stitch,
+        "roll": roll,
+        "rs422_timecode_delay_frames": json!(wf.tape_action.rs422_timecode_delay),
+        "rewind_tape": json!(wf.tape_action.rewind_tape),
+        "capture_plan": capture_plan,
     });
     if let Some(j) = job {
         out["job_state"] = json!(j.state.as_str());
@@ -1821,7 +2181,8 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             match *action {
                 "advance" => tape_run_action(engine, rid, false),
                 "resume" => tape_run_action(engine, rid, true),
-                _ => (404, json!({"error": "unknown capture run action (expected advance or resume)"})),
+                "cancel" => tape_run_cancel(engine, rid),
+                _ => (404, json!({"error": "unknown capture run action (expected advance, resume or cancel)"})),
             }
         }
         ("POST", ["api", "tape", "stitch"]) => {
@@ -2339,23 +2700,58 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             let Some(pos) = group_by_key(engine, key) else {
                 return (404, json!({"error": "group not found"}));
             };
-            let timeout_ms = if body.trim().is_empty() {
-                600u64
-            } else {
+            let mut timeout_ms = 600u64;
+            let mut mode_override: Option<String> = None;
+            let mut interval_override: Option<u32> = None;
+            if !body.trim().is_empty() {
                 let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
                 let Some(o) = v.as_object() else {
                     return (400, json!({"error": "probe body must be a JSON object"}));
                 };
-                match o.get("timeout_ms") {
-                    None | Some(Value::Null) => 600u64,
-                    Some(x) => match x.as_u64() {
-                        Some(n) if (50..=2000).contains(&n) => n,
-                        _ => return (400, json!({"error": "timeout_ms must be an integer 50..=2000"})),
-                    },
+                for key in o.keys() {
+                    if !["timeout_ms", "mode", "poll_interval_secs", "probe_interval_secs"].contains(&key.as_str()) {
+                        return (400, json!({"error": format!("unknown probe field '{key}'")}));
+                    }
                 }
-            };
-            let group = engine.groups[pos].clone();
-            let probe = console::probe_group_peer(&group.address, group.port, timeout_ms);
+                if let Some(x) = o.get("timeout_ms") {
+                    if !x.is_null() {
+                        match x.as_u64() {
+                            Some(n) if (50..=2000).contains(&n) => timeout_ms = n,
+                            _ => return (400, json!({"error": "timeout_ms must be an integer 50..=2000"})),
+                        }
+                    }
+                }
+                if let Some(x) = o.get("mode") {
+                    if !x.is_null() {
+                        let raw = match x.as_str() {
+                            Some(s) => s,
+                            None => return (400, json!({"error": "mode must be a string (auto, tcp, http or websocket)"})),
+                        };
+                        match console::normalize_probe_mode(raw) {
+                            Some(m) => mode_override = Some(m),
+                            None => return (400, json!({"error": "mode must be auto, tcp, http or websocket"})),
+                        }
+                    }
+                }
+                if let Some(x) = o.get("poll_interval_secs").or_else(|| o.get("probe_interval_secs")) {
+                    if !x.is_null() {
+                        match x.as_u64() {
+                            Some(0) => interval_override = Some(0),
+                            Some(n) if (5..=3600).contains(&n) => interval_override = Some(n as u32),
+                            _ => return (400, json!({"error": "poll_interval_secs must be 0 (disabled) or 5..=3600"})),
+                        }
+                    }
+                }
+            }
+            let mut group = engine.groups[pos].clone();
+            if let Some(m) = mode_override {
+                group.probe_mode = m;
+            }
+            if let Some(i) = interval_override {
+                group.probe_interval_secs = i;
+            }
+            engine.groups[pos] = group.clone();
+            let probe = console::probe_group_peer_mode(&group.address, group.port, timeout_ms, &group.probe_mode);
             engine.console.group_probes.insert(group.id, probe.clone());
             let detail = group_detail_json(engine, &group);
             (200, json!({
@@ -2380,10 +2776,16 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             };
             let mut merged = existing.to_json();
             if let Some(m) = merged.as_object_mut() {
-                for field in ["name", "address", "port", "users", "extra_servers", "inactive_specifications"] {
+                for field in [
+                    "name", "address", "port", "users", "extra_servers", "inactive_specifications",
+                    "probe_mode", "probe_interval_secs",
+                ] {
                     if let Some(value) = o.get(field) {
                         m.insert(field.to_string(), value.clone());
                     }
+                }
+                if let Some(value) = o.get("poll_interval_secs") {
+                    m.insert("probe_interval_secs".to_string(), value.clone());
                 }
             }
             let updated = match groups::parse_group(&merged, existing.id) {
@@ -2455,6 +2857,65 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     (200, out)
                 }
                 Err(e) => (400, json!({"error": e})),
+            }
+        }
+
+        // ---------------- Output configuration templates ----------------
+        ("GET", ["api", "output-templates"]) => {
+            let list: Vec<Value> = engine.console.output_templates.iter().map(|t| t.to_json()).collect();
+            let count = list.len();
+            (200, json!({"templates": list, "count": count}))
+        }
+        ("POST", ["api", "output-templates"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            match engine.console.add_output_template(&v) {
+                Ok(t) => (201, json!({"ok": true, "id": t.id, "template": t.to_json()})),
+                Err(e) if e.contains("already exists") => (409, json!({"error": e})),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("GET", ["api", "output-templates", id]) => {
+            let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad output template id"})); };
+            match engine.console.output_template(tid) {
+                Some(t) => (200, t.to_json()),
+                None => (404, json!({"error": "output template not found"})),
+            }
+        }
+        ("PUT", ["api", "output-templates", id]) => {
+            let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad output template id"})); };
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            match engine.console.update_output_template(tid, &v) {
+                Ok(t) => (200, json!({"ok": true, "id": t.id, "template": t.to_json()})),
+                Err(e) if e.contains("not found") => (404, json!({"error": e})),
+                Err(e) if e.contains("already exists") => (409, json!({"error": e})),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("DELETE", ["api", "output-templates", id]) => {
+            let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad output template id"})); };
+            if engine.console.output_template(tid).is_none() {
+                return (404, json!({"error": "output template not found"}));
+            }
+            let mut refs: Vec<String> = Vec::new();
+            for wf in &engine.workflows {
+                if wf.output_template_id == Some(tid) {
+                    refs.push(format!("workflow #{} '{}' output_template_id", wf.id, wf.name));
+                }
+                for o in &wf.outputs {
+                    if o.template_id == Some(tid) {
+                        refs.push(format!("workflow #{} '{}' output '{}' template_id", wf.id, wf.name, o.name));
+                    }
+                }
+            }
+            if !refs.is_empty() {
+                return (409, json!({
+                    "error": format!("output template {tid} is referenced by {}", refs.join(", ")),
+                    "referenced_by": refs,
+                }));
+            }
+            match engine.console.delete_output_template(tid) {
+                Some(t) => (200, json!({"ok": true, "deleted": tid, "name": t.name})),
+                None => (404, json!({"error": "output template not found"})),
             }
         }
 
@@ -3607,7 +4068,7 @@ fn read_http_request(stream: &mut TcpStream) -> (String, String) {
     (head, body)
 }
 
-fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine) {
+fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine, state_path: Option<&Path>) {
     let (head, body) = read_http_request(stream);
     let mut first = head.lines().next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("");
@@ -3627,6 +4088,11 @@ fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine) {
             },
         },
     };
+    if let Some(path) = state_path {
+        if let Err(e) = engine.save_state_file(path) {
+            eprintln!("opencapture: could not save state file {}: {e}", path.display());
+        }
+    }
     let reason = match status {
         200 => "OK", 201 => "Created", 400 => "Bad Request", 404 => "Not Found",
         405 => "Method Not Allowed", 409 => "Conflict", _ => "Error",
@@ -3643,20 +4109,56 @@ fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine) {
 /// Nonblocking accept loop: serves one HTTP request at a time, ticks the timed-recording
 /// scheduler (`CaptureEngine::tick_time`) with the current Unix epoch seconds and refreshes
 /// the SNMP agent view after every idle iteration, then sleeps ~200 ms before polling again.
+/// Run background probes for groups whose configured `probe_interval_secs` has elapsed since
+/// their last cached probe. Returns the probed group ids.
+pub fn poll_due_group_probes(engine: &mut CaptureEngine, now_epoch: u64) -> Vec<u32> {
+    let due: Vec<(u32, String, u16, String)> = engine
+        .groups
+        .iter()
+        .filter(|g| g.probe_interval_secs > 0)
+        .filter(|g| match engine.console.group_probes.get(&g.id) {
+            None => true,
+            Some(p) => now_epoch.saturating_sub(p.probed_at_epoch) >= u64::from(g.probe_interval_secs),
+        })
+        .map(|g| (g.id, g.address.clone(), g.port, g.probe_mode.clone()))
+        .collect();
+    let mut probed = Vec::new();
+    for (id, address, port, mode) in due {
+        let probe = console::probe_group_peer_mode(&address, port, 600, &mode);
+        engine.console.group_probes.insert(id, probe);
+        probed.push(id);
+    }
+    probed
+}
+
 pub fn serve(engine: &mut CaptureEngine, listener: TcpListener) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
     let _push_daemon = crate::push_daemon::maybe_spawn_from_env();
+    let state_path = std::env::var_os("OC_CAPTURE_STATE_FILE").map(PathBuf::from);
+    if let Some(path) = &state_path {
+        if path.exists() {
+            if let Err(e) = engine.load_state_file(path) {
+                eprintln!("opencapture: could not load state file {}: {e}", path.display());
+            }
+        }
+    }
     loop {
         match listener.accept() {
             Ok((mut s, _peer)) => {
                 let _ = s.set_nonblocking(false);
                 let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-                handle_client(&mut s, engine);
+                handle_client(&mut s, engine, state_path.as_deref());
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 let started = engine.tick_time(crate::workflow::unix_now_secs());
                 let _ = spawn_ingest_for_started_jobs(engine, &started);
+                let _ = poll_due_group_probes(engine, crate::workflow::unix_now_secs() as u64);
                 engine.snmp_agent.refresh(engine);
+                if !started.is_empty() {
+                    if let Some(path) = &state_path {
+                        let _ = engine.save_state_file(path);
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(200));
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,

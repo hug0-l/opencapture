@@ -770,6 +770,776 @@ fn serve_exposes_csv_edl_ui_assets_and_status_over_http() {
     let _ = child.wait();
 }
 
+fn wav_pcm16_stereo(sample_rate: u32, samples: &[(i16, i16)]) -> Vec<u8> {
+    let data_len = (samples.len() * 4) as u32;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // channels
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for (l, r) in samples {
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&r.to_le_bytes());
+    }
+    out
+}
+
+fn tone_frames(sample_rate: u32, secs: f64) -> Vec<(i16, i16)> {
+    let n = (sample_rate as f64 * secs) as usize;
+    (0..n).map(|i| {
+        let v = ((i as f64 * 2.0 * std::f64::consts::PI * 440.0 / sample_rate as f64).sin() * 9000.0) as i16;
+        (v, v)
+    }).collect()
+}
+
+fn silence_frames(sample_rate: u32, secs: f64) -> Vec<(i16, i16)> {
+    vec![(0, 0); (sample_rate as f64 * secs) as usize]
+}
+
+#[test]
+fn audio_near_live_tail_tracks_growing_wav_and_tone_silence_transitions() {
+    let tmp = std::env::temp_dir().join(format!("oc-audio-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let wav = tmp.join("growing.wav");
+    let sr = 8_000u32;
+    let mut e = CaptureEngine::new();
+    let cid = e.add_channel("Growing Audio", "SDI 1", opencapture_core::TriggerKind::Manual, 0).unwrap();
+    put(&mut e, &format!("/api/channels/{cid}"), json!({"capture_out": wav.to_string_lossy()})).0;
+    post(&mut e, &format!("/api/channels/{cid}/record"), json!({}));
+
+    // 1) 0.5 s tone -> analyzed as media and non-silent.
+    let tone_half = tone_frames(sr, 0.5);
+    std::fs::write(&wav, wav_pcm16_stereo(sr, &tone_half)).unwrap();
+    let (st, p1) = get(&mut e, &format!("/api/channels/{cid}/preview?now=100"));
+    assert_eq!(st, 200, "{p1}");
+    assert_eq!(p1["audio"]["source"], "media");
+    assert!(p1["audio"]["levels"].as_array().unwrap().iter().all(|l| l["left"].as_u64().unwrap() > 20), "{p1}");
+
+    // 2) Grow the same file: 0.5 s tone + 1.2 s silence -> last-second tail is silent.
+    let mut grown = tone_half.clone();
+    grown.extend(silence_frames(sr, 1.2));
+    std::fs::write(&wav, wav_pcm16_stereo(sr, &grown)).unwrap();
+    let (st, p2) = get(&mut e, &format!("/api/channels/{cid}/preview?now=101"));
+    assert_eq!(st, 200, "{p2}");
+    assert_eq!(p2["audio"]["source"], "media");
+    assert!(p2["audio"]["levels"].as_array().unwrap().iter().all(|l| l["left"] == 0 && l["right"] == 0), "tail should be silent: {p2}");
+
+    // 3) Grow again: append 1.2 s tone -> last-second tail is non-silent again.
+    grown.extend(tone_frames(sr, 1.2));
+    std::fs::write(&wav, wav_pcm16_stereo(sr, &grown)).unwrap();
+    let (st, p3) = get(&mut e, &format!("/api/channels/{cid}/preview?now=102"));
+    assert_eq!(st, 200, "{p3}");
+    assert_eq!(p3["audio"]["source"], "media");
+    assert!(p3["audio"]["levels"].as_array().unwrap().iter().all(|l| l["left"].as_u64().unwrap() > 20), "tail should be tone: {p3}");
+
+    // 4) Corrupt WAV (fails WAV + ffmpeg analysis) falls back to generated levels while Recording.
+    std::fs::write(&wav, b"RIFF\x10\x00\x00\x00WAVEgarbage-not-audio").unwrap();
+    let (st, p4) = get(&mut e, &format!("/api/channels/{cid}/preview?now=103"));
+    assert_eq!(st, 200, "{p4}");
+    assert_eq!(p4["audio"]["source"], "generated");
+    assert!(p4["audio"]["levels"].as_array().unwrap().iter().all(|l| l["left"].as_u64().unwrap() >= 35));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn audio_near_live_ts_tail_tracks_growing_transport_stream() {
+    use std::process::Command;
+    let tmp = std::env::temp_dir().join(format!("oc-audio-ts-tail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let ffmpeg = std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
+    let tone_ts = tmp.join("tone.ts");
+    let silence_ts = tmp.join("silence.ts");
+    let video = ["-f", "lavfi", "-i", "testsrc2=size=640x480:rate=25:duration=2"];
+    let enc = ["-c:v", "mpeg2video", "-b:v", "15M", "-minrate", "15M", "-maxrate", "15M", "-bufsize", "8M", "-g", "12", "-c:a", "mp2", "-f", "mpegts"];
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]).args(video)
+        .args(["-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:duration=2"]).args(enc).arg(&tone_ts);
+    assert!(cmd.status().expect("ffmpeg available").success());
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]).args(video)
+        .args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "2"]).args(enc).arg(&silence_ts);
+    assert!(cmd.status().expect("ffmpeg available").success());
+    let tone_bytes = std::fs::read(&tone_ts).unwrap();
+    let silence_bytes = std::fs::read(&silence_ts).unwrap();
+    assert!(tone_bytes.len() > 524_288, "tone TS must exceed the 512 KiB tail window: {}", tone_bytes.len());
+    assert!(silence_bytes.len() > 524_288, "silence TS must exceed the 512 KiB tail window: {}", silence_bytes.len());
+
+    let mut e = CaptureEngine::new();
+    let cid = e.add_channel("Growing TS", "SDI 1", opencapture_core::TriggerKind::Manual, 0).unwrap();
+    put(&mut e, &format!("/api/channels/{cid}"), json!({"capture_out": tone_ts.to_string_lossy()})).0;
+    post(&mut e, &format!("/api/channels/{cid}/record"), json!({}));
+    let (_, p1) = get(&mut e, &format!("/api/channels/{cid}/preview?now=100"));
+    assert_eq!(p1["audio"]["source"], "media");
+    assert!(p1["audio"]["levels"].as_array().unwrap().iter().all(|l| l["left"].as_u64().unwrap() > 20), "{p1}");
+
+    // Grow the transport stream by appending a silent segment; the aligned tail is silent.
+    let mut grown = tone_bytes.clone();
+    grown.extend_from_slice(&silence_bytes);
+    std::fs::write(&tone_ts, &grown).unwrap();
+    let (_, p2) = get(&mut e, &format!("/api/channels/{cid}/preview?now=101"));
+    assert_eq!(p2["audio"]["source"], "media");
+    assert!(p2["audio"]["levels"].as_array().unwrap().iter().all(|l| l["left"] == 0 && l["right"] == 0), "TS tail should be silent: {p2}");
+
+    // Append a tone segment again; the tail becomes non-silent once more.
+    grown.extend_from_slice(&tone_bytes);
+    std::fs::write(&tone_ts, &grown).unwrap();
+    let (_, p3) = get(&mut e, &format!("/api/channels/{cid}/preview?now=102"));
+    assert_eq!(p3["audio"]["source"], "media");
+    assert!(p3["audio"]["levels"].as_array().unwrap().iter().all(|l| l["left"].as_u64().unwrap() > 20), "TS tail should be tone again: {p3}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn output_templates_crud_workflow_references_and_preview() {
+    let mut e = CaptureEngine::new();
+    let (st, t1) = post(&mut e, "/api/output-templates", json!({
+        "name": "MP4 Main", "container": "mp4", "video_codec": "h264", "video_bitrate": "12M",
+        "resolution": "1920x1080", "audio_codec": "aac", "audio_bitrate": "192k", "audio_channels": 2
+    }));
+    assert_eq!(st, 201, "{t1}");
+    let tid = t1["id"].as_u64().unwrap();
+    assert_eq!(t1["template"]["resolution"], "1920x1080");
+    assert_eq!(t1["template"]["width"], 1920);
+    assert_eq!(t1["template"]["video_bitrate"], "12M");
+    assert_eq!(t1["template"]["audio_channels"], 2);
+    assert_eq!(post(&mut e, "/api/output-templates", json!({"name": "MP4 Main", "container": "mp4"})).0, 409);
+    let (st, t2) = post(&mut e, "/api/output-templates", json!({
+        "config_name": "TS Proxy", "container": "ts", "video_codec": "mpeg2video", "video_bitrate": "8M",
+        "resolution": "1280x720", "audio_codec": "mp2", "audio_bitrate": "128k", "audio_channels": 4
+    }));
+    assert_eq!(st, 201, "{t2}");
+    assert_eq!(t2["template"]["name"], "TS Proxy");
+    assert_eq!(t2["template"]["config_name"], "TS Proxy");
+    let tid2 = t2["id"].as_u64().unwrap();
+    for bad in [
+        json!({}),
+        json!({"name": ""}),
+        json!({"name": "Bad", "container": "bogus"}),
+        json!({"name": "Bad", "container": "mp4", "resolution": "1920"}),
+        json!({"name": "Bad", "container": "mp4", "resolution": "1920x4321"}),
+        json!({"name": "Bad", "container": "mp4", "video_bitrate": "fast"}),
+        json!({"name": "Bad", "container": "mp4", "video_bitrate": "1k"}),
+        json!({"name": "Bad", "container": "mp4", "audio_bitrate": "1k"}),
+        json!({"name": "Bad", "container": "mp4", "audio_channels": 17}),
+        json!({"name": "Bad", "container": "mp4", "video_codec": "bad codec"}),
+        json!({"name": "Bad", "container": "mp4", "unknown": 1}),
+    ] {
+        let (st, out) = post(&mut e, "/api/output-templates", bad.clone());
+        assert_eq!(st, 400, "{bad} -> {out}");
+    }
+    let (st, list) = get(&mut e, "/api/output-templates");
+    assert_eq!(st, 200);
+    assert_eq!(list["count"], 2);
+    assert_eq!(list["templates"][0]["name"], "MP4 Main");
+    let (st, got) = get(&mut e, &format!("/api/output-templates/{tid}"));
+    assert_eq!(st, 200);
+    assert_eq!(got["container"], "mp4");
+    // Update partial fields; duplicate rename rejected; invalid values rejected.
+    let (st, upd) = put(&mut e, &format!("/api/output-templates/{tid}"), json!({
+        "video_bitrate": "8M", "resolution": "1280x720", "audio_channels": 4
+    }));
+    assert_eq!(st, 200, "{upd}");
+    assert_eq!(upd["template"]["video_bitrate"], "8M");
+    assert_eq!(upd["template"]["resolution"], "1280x720");
+    assert_eq!(upd["template"]["audio_channels"], 4);
+    assert_eq!(upd["template"]["container"], "mp4");
+    assert_eq!(put(&mut e, &format!("/api/output-templates/{tid2}"), json!({"name": "MP4 Main"})).0, 409);
+    assert_eq!(put(&mut e, &format!("/api/output-templates/{tid}"), json!({"resolution": "bad"})).0, 400);
+    assert_eq!(put(&mut e, "/api/output-templates/999", json!({"video_bitrate": "8M"})).0, 404);
+    assert_eq!(get(&mut e, "/api/output-templates/abc").0, 400);
+    assert_eq!(get(&mut e, "/api/output-templates/999").0, 404);
+
+    // Workflow and output reference template ids; missing references are rejected.
+    let mut doc = json!({
+        "name": "Template Flow", "source": "SDI 1", "trigger": "Manual", "actions": ["Capture"],
+        "output_template_id": tid,
+        "outputs": [{"name": "Primary", "kind": "File", "template": "{base}", "location": "/media/out", "template_id": tid}]
+    });
+    let (st, created) = post(&mut e, "/api/workflows", doc.clone());
+    assert_eq!(st, 201, "{created}");
+    let wid = created["id"].as_u64().unwrap();
+    assert_eq!(created["workflow"]["output_template_id"], tid);
+    assert_eq!(created["workflow"]["outputs"][0]["template_id"], tid);
+    doc["outputs"][0]["template_id"] = json!(999);
+    assert_eq!(post(&mut e, "/api/workflows", doc.clone()).0, 400, "missing output template ref");
+    doc["outputs"][0]["template_id"] = json!(tid);
+    doc["output_template_id"] = json!(999);
+    assert_eq!(post(&mut e, "/api/workflows", doc.clone()).0, 400, "missing workflow template ref");
+    doc["output_template_id"] = json!(tid);
+    // DELETE referenced template -> 409; unreferenced template deletes cleanly.
+    let (st, out) = route(&mut e, "DELETE", &format!("/api/output-templates/{tid}"));
+    assert_eq!(st, 409, "{out}");
+    assert!(out["error"].as_str().unwrap().contains("referenced"));
+    let (st, del) = route(&mut e, "DELETE", &format!("/api/output-templates/{tid2}"));
+    assert_eq!(st, 200, "{del}");
+    assert_eq!(get(&mut e, &format!("/api/output-templates/{tid2}")).0, 404);
+
+    // Run workflow and verify preview resolves the referenced template.
+    let (st, run) = post(&mut e, &format!("/api/workflows/{wid}/run"), json!({"base_name": "TplTake"}));
+    assert_eq!(st, 200, "{run}");
+    let cid = run["channel_id"].as_u64().unwrap();
+    let (_, p) = get(&mut e, &format!("/api/channels/{cid}/preview?now=100"));
+    assert_eq!(p["outputs"]["primary"]["template_id"], tid);
+    assert_eq!(p["outputs"]["primary"]["output_template"]["name"], "MP4 Main");
+    assert_eq!(p["outputs"]["primary"]["output_template"]["container"], "mp4");
+    assert_eq!(p["outputs"]["primary"]["output_template"]["video_bitrate"], "8M");
+    assert_eq!(p["outputs"]["primary"]["output_template"]["resolution"], "1280x720");
+    // Removing the workflow releases the template; persisted snapshot keeps templates/workflows.
+    let (st, delwf) = route(&mut e, "DELETE", &format!("/api/workflows/{wid}"));
+    assert_eq!(st, 200, "{delwf}");
+    let (st, del) = route(&mut e, "DELETE", &format!("/api/output-templates/{tid}"));
+    assert_eq!(st, 200, "{del}");
+    assert_eq!(get(&mut e, "/api/output-templates").1["count"], 0);
+}
+
+#[test]
+fn tape_action_settings_drive_execution_plan_policy_and_variables() {
+    let mut e = CaptureEngine::new();
+    let (st, wf) = post(&mut e, "/api/workflows", json!({
+        "name": "TapeFlow", "source": "VTR 9", "trigger": "Manual", "actions": ["Tape"],
+        "labels": ["Operator"],
+        "generate_variables": ["Is Output Stitched", "Primary Configuration", "Secondary Configuration", "Master Mob ID", "Source Mob ID", "Workflow Name"],
+        "outputs": [
+            {"name": "Primary", "kind": "File", "template": "{workflow}_{var:Is Output Stitched}_{var:Master Mob ID}_{base}", "location": "/media/primary"},
+            {"name": "Secondary", "kind": "File", "template": "{base}_proxy", "location": "/media/secondary", "config_name": "Proxy Cfg"}
+        ],
+        "tape_action": {
+            "ignore_lost_frames": true, "pre_roll_secs": 4, "post_roll_secs": 2,
+            "timecode_override_enable": true, "timecode_override": "02:00:00:00",
+            "discontinuity_threshold": 5, "discontinuity_cooldown_enabled": true, "discontinuity_cooldown_secs": 12,
+            "create_new_file_on_discontinuity": true, "abort_on_discontinuity": false,
+            "ignore_frames_when_servo_not_locked": true, "create_new_file_when_servo_relocks": true,
+            "use_duration_over_markout": true, "treat_input_as_progressive": true,
+            "rs422_timecode_delay": 2, "rewind_tape": true, "stitch_clips": true,
+            "stitch_clip_base_name": "MyStitch", "stitch_behavior": "Direct Convert",
+            "allow_secondary_output_disabled": true, "disable_tape_reel_name": true,
+            "ignore_discontinuity": true, "stop_at_end_of_tape": false
+        }
+    }));
+    assert_eq!(st, 201, "{wf}");
+    let wid = wf["id"].as_u64().unwrap();
+    let (_, tape) = post(&mut e, "/api/tape/tapes", json!({"name": "Reel Meta"}));
+    let taut = tape["id"].as_u64().unwrap();
+    let (st, clip) = post(&mut e, "/api/tape/clips", json!({
+        "tape_id": taut, "name": "Meta Clip", "mark_in": "01:00:00:00", "mark_out": "01:00:30:00",
+        "metadata": {"Master Mob ID": "M-123", "Source Mob ID": "S-456"}
+    }));
+    assert_eq!(st, 201, "{clip}");
+    let cid_clip = clip["id"].as_u64().unwrap();
+    // Simulate a stored duration that differs from Mark Out (Use Duration Over Markout).
+    if let Some(slot) = e.console.clips.iter_mut().find(|c| c.id == cid_clip as u32) {
+        slot.duration_secs = Some(10);
+    }
+    let (st, cap) = post(&mut e, "/api/tape/capture/clips", json!({
+        "tape_id": taut, "clip_ids": [cid_clip], "workflow_id": wid, "base_name": "ClipBase",
+        "primary_configuration": "MP4 Main", "secondary_configuration": "Proxy"
+    }));
+    assert_eq!(st, 200, "{cap}");
+    assert_eq!(cap["variables"]["Is Output Stitched"], "True");
+    assert_eq!(cap["variables"]["Primary Configuration"], "MP4 Main");
+    assert_eq!(cap["variables"]["Secondary Configuration"], "Proxy");
+    assert_eq!(cap["variables"]["Master Mob ID"], "M-123");
+    assert_eq!(cap["variables"]["Source Mob ID"], "S-456");
+    assert_eq!(cap["variables"]["Workflow Name"], "TapeFlow");
+    assert_eq!(cap["output_filename"], "TapeFlow_True_M-123_ClipBase");
+    let plan = &cap["capture_plan"][0];
+    assert_eq!(plan["rs422_timecode_delay_frames"], 2);
+    assert_eq!(plan["effective_mark_in"], "01:00:00:02");
+    assert_eq!(plan["effective_mark_out"], "01:00:10:02");
+    assert_eq!(plan["effective_duration_secs"], 10);
+    assert_eq!(plan["pre_roll_secs"], 4);
+    assert_eq!(plan["post_roll_secs"], 2);
+    assert_eq!(plan["roll_total_secs"], 16);
+    assert_eq!(plan["use_duration_over_markout"], true);
+    assert_eq!(cap["roll"]["pre_roll_secs"], 4);
+    assert_eq!(cap["roll"]["post_roll_secs"], 2);
+    assert_eq!(cap["rs422_timecode_delay_frames"], 2);
+    assert_eq!(cap["rewind_tape"], true);
+    assert_eq!(cap["stitch"]["enabled"], true);
+    assert_eq!(cap["stitch"]["base_name"], "MyStitch");
+    assert_eq!(cap["stitch"]["behavior"], "Direct Convert");
+    assert_eq!(cap["stitch"]["names"], json!(["MyStitch_StitchedPrimary"]));
+    assert_eq!(cap["stitch"]["timecode_override"], "02:00:00:00");
+    assert_eq!(cap["tape_action"]["pre_roll_secs"], 4);
+    assert_eq!(cap["tape_action"]["post_roll_secs"], 2);
+    assert_eq!(cap["tape_action"]["use_duration_over_markout"], true);
+    assert_eq!(cap["tape_action"]["create_new_file_on_discontinuity"], true);
+    assert_eq!(cap["tape_action"]["abort_on_discontinuity"], false);
+    assert_eq!(cap["tape_action"]["rewind_tape"], true);
+    assert_eq!(cap["tape_action"]["stitch_clips"], true);
+    assert_eq!(cap["tape_action"]["rs422_timecode_delay_frames"], 2);
+    assert_eq!(cap["tape_action"]["ignore_lost_frames"], true);
+
+    // The captured clip metadata carries the applied policy, plan and generated variables.
+    let (_, clips) = get(&mut e, &format!("/api/tape/clips?tape_id={taut}"));
+    let saved = &clips["clips"][0];
+    let meta = &saved["metadata"];
+    assert_eq!(meta["pre_roll_secs"], "4");
+    assert_eq!(meta["post_roll_secs"], "2");
+    assert_eq!(meta["effective_mark_in"], "01:00:00:02");
+    assert_eq!(meta["effective_mark_out"], "01:00:10:02");
+    assert_eq!(meta["use_duration_over_markout"], "true");
+    assert_eq!(meta["rs422_timecode_delay_frames"], "2");
+    assert_eq!(meta["output_filename"], "TapeFlow_True_M-123_ClipBase");
+    assert_eq!(meta["Is Output Stitched"], "True");
+    assert_eq!(meta["Master Mob ID"], "M-123");
+    assert_eq!(meta["variable.Workflow Name"], "TapeFlow");
+    assert_eq!(saved["log"]["output_filename"], "TapeFlow_True_M-123_ClipBase");
+
+    // Stop/reset channel, then verify Abort precedence on clips vs Whole Tape Capture.
+    let ch = cap["channel_id"].as_u64().unwrap();
+    post(&mut e, &format!("/api/channels/{ch}/stop"), json!({}));
+    post(&mut e, &format!("/api/channels/{ch}/complete"), json!({}));
+    post(&mut e, &format!("/api/channels/{ch}/reset"), json!({}));
+    let (st, wf2) = post(&mut e, "/api/workflows", json!({
+        "name": "AbortFlow", "source": "VTR 8", "trigger": "Manual", "actions": ["Tape"],
+        "generate_variables": ["Is Output Stitched", "Primary Configuration", "Secondary Configuration", "Workflow Name"],
+        "outputs": [{"name": "Primary", "kind": "File", "template": "{base}.mxf", "location": "/media/abort"}],
+        "tape_action": {
+            "abort_on_discontinuity": true, "create_new_file_on_discontinuity": true,
+            "pre_roll_secs": 0, "post_roll_secs": 0, "rs422_timecode_delay": -3
+        }
+    }));
+    assert_eq!(st, 201, "{wf2}");
+    let wid2 = wf2["id"].as_u64().unwrap();
+    let (st, cap2) = post(&mut e, "/api/tape/capture/clips", json!({
+        "tape_id": taut, "clip_ids": [cid_clip], "workflow_id": wid2, "disable_secondary": true,
+        "primary_configuration": "", "output_location": "/media/abort"
+    }));
+    assert_eq!(st, 200, "{cap2}");
+    assert_eq!(cap2["tape_action"]["abort_on_discontinuity"], true);
+    assert_eq!(cap2["tape_action"]["create_new_file_on_discontinuity"], false, "abort takes precedence");
+    assert_eq!(cap2["variables"]["Secondary Configuration"], "Disabled");
+    assert_eq!(cap2["variables"]["Primary Configuration"], "Default");
+    assert_eq!(cap2["capture_plan"][0]["rs422_timecode_delay_frames"], -3);
+    assert_eq!(cap2["stitch"]["enabled"], false);
+    assert_eq!(cap2["stitch"]["names"], json!([]));
+    let ch2 = cap2["channel_id"].as_u64().unwrap();
+    post(&mut e, &format!("/api/channels/{ch2}/stop"), json!({}));
+    post(&mut e, &format!("/api/channels/{ch2}/complete"), json!({}));
+    post(&mut e, &format!("/api/channels/{ch2}/reset"), json!({}));
+    let (st, whole) = post(&mut e, "/api/tape/capture/whole", json!({
+        "tape_id": taut, "workflow_id": wid2, "clip_name": "Whole Take", "output_location": "/media/abort"
+    }));
+    assert_eq!(st, 200, "{whole}");
+    assert_eq!(whole["tape_action"]["abort_on_discontinuity"], false, "ignored for whole tape");
+    assert_eq!(whole["tape_action"]["abort_on_discontinuity_ignored"], true);
+    assert_eq!(whole["tape_action"]["create_new_file_on_discontinuity"], true);
+    assert_eq!(whole["variables"]["Is Output Stitched"], "False");
+    assert_eq!(whole["variables"]["Workflow Name"], "AbortFlow");
+    assert_eq!(whole["output_filename"], "Whole Take.mxf");
+    assert_eq!(whole["clip"]["metadata"]["output_filename"], "Whole Take.mxf");
+    assert_eq!(whole["clip"]["metadata"]["Is Output Stitched"], "False");
+    assert_eq!(whole["clip"]["metadata"]["Workflow Name"], "AbortFlow");
+    assert_eq!(whole["clip"]["metadata"]["whole_tape"], "true");
+}
+
+#[test]
+fn multi_tape_run_snapshot_restart_and_cancel() {
+    let tmp = std::env::temp_dir().join(format!("oc-state-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let state_file = tmp.join("state.json");
+    let mut e = CaptureEngine::new();
+    // Persisted template + workflow + tapes/clips.
+    let (st, tpl) = post(&mut e, "/api/output-templates", json!({"name": "Persist MP4", "container": "mp4"}));
+    assert_eq!(st, 201, "{tpl}");
+    let tpl_id = tpl["id"].as_u64().unwrap();
+    let (st, wf) = post(&mut e, "/api/workflows", json!({
+        "name": "Persist Flow", "source": "VTR 7", "trigger": "Manual", "actions": ["Tape"],
+        "outputs": [{"name": "Primary", "kind": "File", "template": "{base}.mxf", "location": "/media/persist", "template_id": tpl_id}],
+        "tape_action": {"pre_roll_secs": 1, "post_roll_secs": 1, "stitch_clips": true}
+    }));
+    assert_eq!(st, 201, "{wf}");
+    let wid = wf["id"].as_u64().unwrap();
+    let (_, t1) = post(&mut e, "/api/tape/tapes", json!({"name": "R1"}));
+    let (_, t2) = post(&mut e, "/api/tape/tapes", json!({"name": "R2"}));
+    let (_, c1) = post(&mut e, "/api/tape/clips", json!({"tape_id": t1["id"], "name": "C1", "mark_in": "00:00:00:00", "mark_out": "00:00:05:00"}));
+    let (_, c2) = post(&mut e, "/api/tape/clips", json!({"tape_id": t2["id"], "name": "C2", "mark_in": "00:00:00:00", "mark_out": "00:00:05:00"}));
+    let c1_id = c1["id"].as_u64().unwrap();
+    let c2_id = c2["id"].as_u64().unwrap();
+    let (st, started) = post(&mut e, "/api/tape/capture/clips", json!({
+        "tape_id": t1["id"], "clip_ids": [c1_id, c2_id], "workflow_id": wid, "multi_tape": true, "base_name": "PersistRun"
+    }));
+    assert_eq!(st, 200, "{started}");
+    let run_id = started["run_id"].as_u64().unwrap();
+    let cid = started["channel_id"].as_u64().unwrap();
+    let (_, adv) = post(&mut e, &format!("/api/tape/capture/run/{run_id}/advance"), json!({}));
+    assert_eq!(adv["status"], "waiting_for_tape");
+
+    // Save engine state to disk, load into a fresh engine ("restart") and resume the run.
+    e.save_state_file(&state_file).expect("save state file");
+    assert!(state_file.is_file());
+    let mut restarted = CaptureEngine::new();
+    restarted.load_state_file(&state_file).expect("load state file");
+    let (st, runs) = get(&mut restarted, "/api/tape/capture/runs");
+    assert_eq!(st, 200, "{runs}");
+    assert_eq!(runs["waiting"]["id"], run_id);
+    assert_eq!(runs["waiting"]["status"], "waiting_for_tape");
+    assert_eq!(runs["waiting"]["next_tape"], "R2");
+    assert_eq!(get(&mut restarted, &format!("/api/channels/{cid}")).1["state"], "WaitingForTape");
+    assert_eq!(get(&mut restarted, "/api/output-templates").1["count"], 1);
+    assert_eq!(get(&mut restarted, &format!("/api/workflows/{wid}")).1["outputs"][0]["template_id"], tpl_id);
+    let (st, resumed) = post(&mut restarted, &format!("/api/tape/capture/run/{run_id}/resume"), json!({}));
+    assert_eq!(st, 200, "{resumed}");
+    assert_eq!(resumed["status"], "recording");
+    assert_eq!(resumed["channel_state"], "Recording");
+    assert_eq!(get(&mut restarted, &format!("/api/channels/{cid}")).1["state"], "Recording");
+    let (st, done) = post(&mut restarted, &format!("/api/tape/capture/run/{run_id}/advance"), json!({}));
+    assert_eq!(st, 200, "{done}");
+    assert_eq!(done["status"], "complete");
+    assert_eq!(done["job_state"], "Complete");
+    // Snapshot serialize/restore roundtrip on the engine API directly.
+    let snap = restarted.snapshot_state();
+    assert_eq!(snap["version"], 1);
+    assert!(snap["console"]["tape_runs"].as_array().unwrap().iter().any(|r| r["id"] == run_id && r["status"] == "complete"));
+    let mut restored = CaptureEngine::new();
+    restored.restore_state(&snap).expect("restore snapshot");
+    assert_eq!(post(&mut restored, &format!("/api/tape/capture/run/{run_id}/advance"), json!({})).0, 409);
+    assert_eq!(get(&mut restored, &format!("/api/tape/capture/run/{run_id}/advance")).0, 404);
+    // Malformed snapshots leave the engine unchanged.
+    let before = restored.snapshot_state();
+    assert!(restored.restore_state(&json!({"channels": "bad"})).is_err());
+    assert_eq!(restored.snapshot_state(), before);
+
+    // Cancel while recording: stops ingest, returns channel to Waiting, marks job Complete + run cancelled.
+    let (st, started2) = post(&mut restarted, "/api/tape/capture/clips", json!({
+        "tape_id": t1["id"], "clip_ids": [c1_id, c2_id], "workflow_id": wid, "base_name": "CancelRun"
+    }));
+    assert_eq!(st, 200, "{started2}");
+    let run2 = started2["run_id"].as_u64().unwrap();
+    let cid2 = started2["channel_id"].as_u64().unwrap();
+    let (st, cancelled) = post(&mut restarted, &format!("/api/tape/capture/run/{run2}/cancel"), json!({}));
+    assert_eq!(st, 200, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["run"]["status"], "cancelled");
+    assert_eq!(cancelled["channel_state"], "Waiting");
+    assert_eq!(cancelled["job_state"], "Complete");
+    assert_eq!(cancelled["run"]["stages"][0]["status"], "cancelled");
+    assert_eq!(cancelled["run"]["stages"][1]["status"], "cancelled");
+    assert_eq!(get(&mut restarted, &format!("/api/channels/{cid2}")).1["state"], "Waiting");
+    assert_eq!(post(&mut restarted, &format!("/api/tape/capture/run/{run2}/advance"), json!({})).0, 409);
+    assert_eq!(post(&mut restarted, &format!("/api/tape/capture/run/{run2}/resume"), json!({})).0, 409);
+    assert_eq!(post(&mut restarted, &format!("/api/tape/capture/run/{run2}/cancel"), json!({})).0, 409);
+    // Cancel while waiting for the next tape: earlier captured stage stays captured, pending stage cancelled.
+    let (st, started3) = post(&mut restarted, "/api/tape/capture/clips", json!({
+        "tape_id": t1["id"], "clip_ids": [c1_id, c2_id], "workflow_id": wid, "base_name": "CancelWait"
+    }));
+    assert_eq!(st, 200, "{started3}");
+    let run3 = started3["run_id"].as_u64().unwrap();
+    let (_, w3) = post(&mut restarted, &format!("/api/tape/capture/run/{run3}/advance"), json!({}));
+    assert_eq!(w3["status"], "waiting_for_tape");
+    let (st, c3) = post(&mut restarted, &format!("/api/tape/capture/run/{run3}/cancel"), json!({}));
+    assert_eq!(st, 200, "{c3}");
+    assert_eq!(c3["run"]["status"], "cancelled");
+    assert_eq!(c3["run"]["stages"][0]["status"], "captured");
+    assert_eq!(c3["run"]["stages"][1]["status"], "cancelled");
+    assert_eq!(c3["channel_state"], "Waiting");
+    assert_eq!(post(&mut restarted, "/api/tape/capture/run/999/cancel", json!({})).0, 404);
+    assert_eq!(post(&mut restarted, "/api/tape/capture/run/abc/cancel", json!({})).0, 400);
+    assert_eq!(get(&mut restarted, "/api/tape/capture/runs").1["waiting"], Value::Null);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn spawn_probe_mock(responses: usize) -> (u16, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut served = 0usize;
+        while served < responses && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                    let mut buf = [0u8; 4096];
+                    let mut n = 0usize;
+                    loop {
+                        match s.read(&mut buf[n..]) {
+                            Ok(0) => break,
+                            Ok(k) => {
+                                n += k;
+                                if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") || n >= buf.len() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let resp = if req.starts_with("GET /health ") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+                    } else if req.starts_with("GET /live/Test ") && req.to_ascii_lowercase().contains("upgrade: websocket") {
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".to_string()
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.flush();
+                    served += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, handle)
+}
+
+fn spawn_raw_tcp_mock(accepts: usize) -> (u16, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut count = 0usize;
+        while count < accepts && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((s, _)) => {
+                    drop(s);
+                    count += 1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, handle)
+}
+
+#[test]
+fn group_probe_modes_http_websocket_auto_fallback_and_polling() {
+    let (http_port, http_handle) = spawn_probe_mock(5);
+    let mut e = CaptureEngine::new();
+    // Invalid probe configuration is rejected on group create/update.
+    for bad in [
+        json!({"name": "BadProbe", "address": "127.0.0.1", "probe_mode": "icmp"}),
+        json!({"name": "BadProbe", "address": "127.0.0.1", "probe_interval_secs": 3}),
+        json!({"name": "BadProbe", "address": "127.0.0.1", "probe_interval_secs": 4}),
+        json!({"name": "BadProbe", "address": "127.0.0.1", "probe_interval_secs": "5"}),
+    ] {
+        let (st, out) = post(&mut e, "/api/groups", bad.clone());
+        assert_eq!(st, 400, "{bad} -> {out}");
+    }
+
+    // 1) Explicit HTTP /health probe (persisted via mode override from tcp -> http).
+    let (st, g1) = post(&mut e, "/api/groups", json!({"name": "Http Group", "address": "127.0.0.1", "port": http_port, "probe_mode": "tcp"}));
+    assert_eq!(st, 201, "{g1}");
+    let g1_id = g1["id"].as_u64().unwrap();
+    let (st, p1) = post(&mut e, &format!("/api/groups/{g1_id}/probe"), json!({"mode": "http"}));
+    assert_eq!(st, 200, "{p1}");
+    assert_eq!(p1["probe"]["reachable"], true);
+    assert_eq!(p1["probe"]["method"], "http");
+    assert_eq!(p1["probe"]["mode"], "http");
+    assert_eq!(p1["probe"]["http_status"], 200);
+    assert_eq!(p1["probe"]["fallback"], false);
+    assert_eq!(p1["details"]["connection"]["chiclet"], "Online");
+    assert_eq!(p1["details"]["connection"]["method"], "http");
+    assert_eq!(p1["details"]["connection"]["http_status"], 200);
+    let (_, detail1) = get(&mut e, &format!("/api/groups/{g1_id}"));
+    assert_eq!(detail1["group"]["probe_mode"], "http", "probe mode override persisted");
+    assert_eq!(detail1["details"]["connection"]["chiclet"], "Online");
+
+    // 2) Explicit WebSocket /live/Test upgrade probe.
+    let (st, g2) = post(&mut e, "/api/groups", json!({"name": "Ws Group", "address": "127.0.0.1", "port": http_port, "probe_mode": "websocket"}));
+    assert_eq!(st, 201, "{g2}");
+    let g2_id = g2["id"].as_u64().unwrap();
+    let (st, p2) = post(&mut e, &format!("/api/groups/{g2_id}/probe"), json!({}));
+    assert_eq!(st, 200, "{p2}");
+    assert_eq!(p2["probe"]["reachable"], true);
+    assert_eq!(p2["probe"]["method"], "websocket");
+    assert_eq!(p2["probe"]["http_status"], 101);
+    assert_eq!(p2["probe"]["mode"], "websocket");
+    assert_eq!(p2["details"]["connection"]["chiclet"], "Online");
+
+    // 3) Auto mode prefers HTTP /health.
+    let (st, g3) = post(&mut e, "/api/groups", json!({"name": "Auto Group", "address": "127.0.0.1", "port": http_port, "probe_mode": "auto"}));
+    assert_eq!(st, 201, "{g3}");
+    let g3_id = g3["id"].as_u64().unwrap();
+    let (st, p3) = post(&mut e, &format!("/api/groups/{g3_id}/probe"), json!({}));
+    assert_eq!(st, 200, "{p3}");
+    assert_eq!(p3["probe"]["reachable"], true);
+    assert_eq!(p3["probe"]["method"], "http");
+    assert_eq!(p3["probe"]["mode"], "auto");
+    assert_eq!(p3["probe"]["fallback"], false);
+
+    // 4) Background polling: a group configured with probe_interval_secs=5 is probed when due.
+    let (st, g4) = post(&mut e, "/api/groups", json!({
+        "name": "Poll Group", "address": "127.0.0.1", "port": http_port, "probe_mode": "http", "probe_interval_secs": 5
+    }));
+    assert_eq!(st, 201, "{g4}");
+    let g4_id = g4["id"].as_u64().unwrap();
+    let g4_key = g4_id as u32;
+    let now = opencapture_core::workflow::unix_now_secs() as u64;
+    let probed = opencapture_core::http::poll_due_group_probes(&mut e, now);
+    assert_eq!(probed, vec![g4_key]);
+    let cached = get(&mut e, &format!("/api/groups/{g4_id}")).1;
+    assert_eq!(cached["details"]["connection"]["chiclet"], "Online");
+    assert_eq!(cached["details"]["connection"]["mode"], "http");
+    let last_at = e.console.group_probes.get(&g4_key).unwrap().probed_at_epoch;
+    assert_eq!(opencapture_core::http::poll_due_group_probes(&mut e, last_at + 4), Vec::<u32>::new());
+    assert_eq!(opencapture_core::http::poll_due_group_probes(&mut e, last_at + 5), vec![g4_key]);
+    assert_eq!(e.console.group_probes.get(&g4_key).unwrap().method, "http");
+    http_handle.join().unwrap();
+
+    // 5) Auto mode falls back to plain TCP when HTTP/WebSocket are not spoken.
+    let (raw_port, raw_handle) = spawn_raw_tcp_mock(3);
+    let (st, g5) = post(&mut e, "/api/groups", json!({"name": "Raw Group", "address": "127.0.0.1", "port": raw_port, "probe_mode": "auto"}));
+    assert_eq!(st, 201, "{g5}");
+    let g5_id = g5["id"].as_u64().unwrap();
+    let (st, p5) = post(&mut e, &format!("/api/groups/{g5_id}/probe"), json!({"timeout_ms": 400}));
+    assert_eq!(st, 200, "{p5}");
+    assert_eq!(p5["probe"]["reachable"], true);
+    assert_eq!(p5["probe"]["method"], "tcp");
+    assert_eq!(p5["probe"]["mode"], "auto");
+    assert_eq!(p5["probe"]["fallback"], true);
+    assert_eq!(p5["probe"]["http_status"], Value::Null);
+    assert_eq!(p5["details"]["connection"]["chiclet"], "Online");
+    raw_handle.join().unwrap();
+
+    // 6) Explicit HTTP against a closed port -> Offline via http.
+    let closed_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = l.local_addr().unwrap().port();
+        drop(l);
+        p
+    };
+    let (st, g6) = post(&mut e, "/api/groups", json!({"name": "Off Group", "address": "127.0.0.1", "port": closed_port, "probe_mode": "http"}));
+    assert_eq!(st, 201, "{g6}");
+    let g6_id = g6["id"].as_u64().unwrap();
+    let (st, p6) = post(&mut e, &format!("/api/groups/{g6_id}/probe"), json!({"timeout_ms": 250}));
+    assert_eq!(st, 200, "{p6}");
+    assert_eq!(p6["probe"]["reachable"], false);
+    assert_eq!(p6["probe"]["status"], "offline");
+    assert_eq!(p6["probe"]["method"], "http");
+    assert_eq!(p6["details"]["connection"]["chiclet"], "Offline");
+    // Invalid probe bodies.
+    for bad in [
+        json!({"mode": "icmp"}),
+        json!({"mode": 5}),
+        json!({"timeout_ms": 10}),
+        json!({"poll_interval_secs": 3}),
+        json!({"unknown": true}),
+    ] {
+        let (st, out) = post(&mut e, &format!("/api/groups/{g1_id}/probe"), bad.clone());
+        assert_eq!(st, 400, "{bad} -> {out}");
+    }
+}
+
+#[test]
+fn serve_persists_multi_tape_run_across_restart_with_state_file() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn spawn_with_state(state_file: &std::path::Path) -> (Child, u16) {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_opencapture"))
+            .args(["serve", &port.to_string()])
+            .env("OC_CAPTURE_STATE_FILE", state_file)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap();
+        let start = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            if start.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("server did not start");
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        (child, port)
+    }
+    fn http(port: u16, method: &str, path: &str, body: &str) -> (u16, Value) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut text = String::new();
+        let _ = s.read_to_string(&mut text);
+        let status = text.split_whitespace().nth(1).and_then(|x| x.parse().ok()).unwrap_or(0);
+        let resp = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        (status, serde_json::from_str(resp).unwrap_or(Value::Null))
+    }
+
+    let tmp = std::env::temp_dir().join(format!("oc-serve-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let state_file = tmp.join("engine-state.json");
+    let (mut child, port) = spawn_with_state(&state_file);
+    let (st, wf) = http(port, "POST", "/api/workflows", r#"{"name":"Restart Flow","source":"VTR 5","trigger":"Manual","actions":["Tape"],"outputs":[{"name":"Primary","kind":"File","template":"{base}.mxf","location":"/media/r"}]}"#);
+    assert_eq!(st, 201, "{wf}");
+    let wid = wf["id"].as_u64().unwrap();
+    let (st, t1) = http(port, "POST", "/api/tape/tapes", r#"{"name":"Restart A"}"#);
+    assert_eq!(st, 201, "{t1}");
+    let (st, t2) = http(port, "POST", "/api/tape/tapes", r#"{"name":"Restart B"}"#);
+    assert_eq!(st, 201, "{t2}");
+    let (_, c1) = http(port, "POST", "/api/tape/clips", &json!({"tape_id": t1["id"], "name": "RA", "mark_in": "00:00:00:00", "mark_out": "00:00:05:00"}).to_string());
+    let (_, c2) = http(port, "POST", "/api/tape/clips", &json!({"tape_id": t2["id"], "name": "RB", "mark_in": "00:00:00:00", "mark_out": "00:00:05:00"}).to_string());
+    let c1_id = c1["id"].as_u64().unwrap();
+    let c2_id = c2["id"].as_u64().unwrap();
+    let (st, started) = http(port, "POST", "/api/tape/capture/clips", &json!({
+        "tape_id": t1["id"], "clip_ids": [c1_id, c2_id], "workflow_id": wid, "multi_tape": true, "base_name": "RestartRun"
+    }).to_string());
+    assert_eq!(st, 200, "{started}");
+    let run_id = started["run_id"].as_u64().unwrap();
+    let (st, adv) = http(port, "POST", &format!("/api/tape/capture/run/{run_id}/advance"), "{}");
+    assert_eq!(st, 200, "{adv}");
+    assert_eq!(adv["status"], "waiting_for_tape");
+    assert!(state_file.is_file(), "state file must be written before the response returns");
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // Restart a new server process with the same state file: the waiting run survives.
+    let (mut child2, port2) = spawn_with_state(&state_file);
+    let (st, runs) = http(port2, "GET", "/api/tape/capture/runs", "");
+    assert_eq!(st, 200, "{runs}");
+    assert_eq!(runs["waiting"]["id"], run_id);
+    assert_eq!(runs["waiting"]["next_tape"], "Restart B");
+    assert_eq!(http(port2, "GET", &format!("/api/workflows/{wid}"), "").1["name"], "Restart Flow");
+    let (st, resumed) = http(port2, "POST", &format!("/api/tape/capture/run/{run_id}/resume"), "{}");
+    assert_eq!(st, 200, "{resumed}");
+    assert_eq!(resumed["status"], "recording");
+    assert_eq!(resumed["tape_name"], "Restart B");
+    let (st, done) = http(port2, "POST", &format!("/api/tape/capture/run/{run_id}/advance"), "{}");
+    assert_eq!(st, 200, "{done}");
+    assert_eq!(done["status"], "complete");
+    // Cancel a fresh run over HTTP after restart.
+    let (st, started2) = http(port2, "POST", "/api/tape/capture/clips", &json!({
+        "tape_id": t1["id"], "clip_ids": [c1_id, c2_id], "workflow_id": wid, "base_name": "RestartCancel"
+    }).to_string());
+    assert_eq!(st, 200, "{started2}");
+    let run2 = started2["run_id"].as_u64().unwrap();
+    let (st, cancelled) = http(port2, "POST", &format!("/api/tape/capture/run/{run2}/cancel"), "{}");
+    assert_eq!(st, 200, "{cancelled}");
+    assert_eq!(cancelled["status"], "cancelled");
+    let _ = child2.kill();
+    let _ = child2.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn audio_meters_use_real_media_and_fallback() {
     use std::process::Command;

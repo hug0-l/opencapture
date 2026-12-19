@@ -195,7 +195,7 @@ pub fn filename_tokens_json() -> Value {
 
 /* ---------------------------- Output settings ----------------------------- */
 
-fn parse_bitrate_kbps(raw: &str, key: &str) -> Result<u64, String> {
+pub fn parse_bitrate_kbps(raw: &str, key: &str) -> Result<u64, String> {
     let text = raw.trim();
     if text.is_empty() {
         return Err(format!("{key} is required"));
@@ -481,6 +481,8 @@ pub struct Output {
     pub audio_codec: String,
     pub mimir: Option<MimirOutputConfig>,
     pub srt: Option<SrtOutputConfig>,
+    /// Optional reference to a persisted `OutputTemplate` id.
+    pub template_id: Option<u32>,
 }
 
 impl Output {
@@ -496,6 +498,7 @@ impl Output {
             "audio_codec": self.audio_codec,
             "mimir": self.mimir.as_ref().map(MimirOutputConfig::to_json),
             "srt": self.srt.as_ref().map(SrtOutputConfig::to_json),
+            "template_id": self.template_id,
         })
     }
 }
@@ -582,12 +585,19 @@ fn parse_output(oo: &serde_json::Map<String, Value>) -> Result<Output, String> {
         }
         Some(v) => Some(SrtOutputConfig::parse(v).map_err(|e| format!("output '{name}': {e}"))?),
     };
+    let template_id = match oo.get("template_id").or_else(|| oo.get("config_template_id")) {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(id) if id >= 1 => Some(id),
+            _ => return Err(format!("output '{name}' template_id must be a positive integer")),
+        },
+    };
     if (kind == "SRT" || has_srt) && location.is_empty() {
         return Err(format!("output '{name}' requires a file-based output location for SRT streaming"));
     }
     Ok(Output {
         name, kind, template, location, config_name, container, video_codec, audio_codec,
-        mimir: mimir_cfg, srt: srt_cfg,
+        mimir: mimir_cfg, srt: srt_cfg, template_id,
     })
 }
 
@@ -1108,7 +1118,7 @@ fn parse_variable_list(v: &Value, label: &str, allowed: &[&str]) -> Result<Vec<S
     for entry in arr {
         let raw = entry.as_str().ok_or_else(|| format!("{label} entries must be strings"))?;
         let t = raw.trim();
-        let canon = allowed.iter().find(|x| **x == t)
+        let canon = allowed.iter().find(|x| **x == t || t.ends_with(**x))
             .ok_or_else(|| format!("unknown variable '{t}' in {label} (allowed: {allowed:?})"))?;
         if out.iter().any(|x| x == canon) {
             return Err(format!("duplicate variable '{t}' in {label}"));
@@ -1153,6 +1163,8 @@ pub struct Workflow {
     pub tape_action: TapeActionSettings,
     pub burn_in: BurnInSettings,
     pub output_configurations: Vec<OutputConfiguration>,
+    /// Optional workflow-level default reference to a persisted `OutputTemplate` id.
+    pub output_template_id: Option<u32>,
 }
 
 impl Workflow {
@@ -1174,6 +1186,7 @@ impl Workflow {
             "tape_action": self.tape_action.to_json(),
             "burn_in": self.burn_in.to_json(),
             "output_configurations": self.output_configurations.iter().map(OutputConfiguration::to_json).collect::<Vec<_>>(),
+            "output_template_id": self.output_template_id,
         })
     }
 }
@@ -1322,20 +1335,31 @@ pub fn parse_workflow(v: &Value, id: u32) -> Result<Workflow, String> {
         }
     }
 
+    let output_template_id = match o.get("output_template_id").or_else(|| o.get("template_id")) {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(id) if id >= 1 => Some(id),
+            _ => return Err("output_template_id must be a positive integer".into()),
+        },
+    };
     Ok(Workflow {
         id, name, source, trigger, segment_minutes, actions, outputs, channel_group, labels,
-        program, generate_variables, tape_action, burn_in, output_configurations,
+        program, generate_variables, tape_action, burn_in, output_configurations, output_template_id,
     })
 }
 
 impl CaptureEngine {
     /// Parse, validate and store a workflow document.  Workflow names are unique per host.
     pub fn add_workflow_json(&mut self, v: &Value) -> Result<Workflow, String> {
-        let id = self.alloc_workflow_id();
-        let wf = parse_workflow(v, id)?;
+        let preview_id = self.next_workflow.saturating_add(1);
+        let wf = parse_workflow(v, preview_id)?;
         if self.workflows.iter().any(|w| w.name == wf.name) {
             return Err(format!("workflow name '{}' already exists", wf.name));
         }
+        self.validate_workflow_template_refs(&wf)?;
+        let id = self.alloc_workflow_id();
+        let mut wf = wf;
+        wf.id = id;
         self.workflows.push(wf.clone());
         Ok(wf)
     }
@@ -1351,6 +1375,7 @@ impl CaptureEngine {
         if self.workflows.iter().any(|w| w.id != id && w.name == wf.name) {
             return Err(format!("workflow name '{}' already exists", wf.name));
         }
+        self.validate_workflow_template_refs(&wf)?;
         match self.workflows.iter_mut().find(|w| w.id == id) {
             Some(slot) => {
                 *slot = wf.clone();

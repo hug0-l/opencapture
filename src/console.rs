@@ -6,10 +6,11 @@
 //!   stitch order, CSV EDL import/export;
 //! - persisted resource report state used by Notification Settings warnings.
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -33,8 +34,13 @@ const AUDIO_SAMPLE_RATE: u32 = 48_000;
 const AUDIO_SAMPLE_SECS: u32 = 1;
 const AUDIO_MAX_BYTES: usize = (AUDIO_SAMPLE_RATE as usize) * 2 * 2 * (AUDIO_SAMPLE_SECS as usize);
 const AUDIO_PROCESS_TIMEOUT_MS: u64 = 2_500;
+/// Near-live sampling reuses an unchanged analysis for at most 250 ms and reads the
+/// trailing 512 KiB window of growing transport-stream outputs.
+const AUDIO_CACHE_TTL_MS: u64 = 250;
+const AUDIO_TAIL_WINDOW_BYTES: u64 = 512 * 1024;
+static AUDIO_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Audio readings derived from a real media file through bounded ffmpeg decoding.
+/// Audio readings derived from a real media file (tail window for growing outputs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaAudio {
     /// 8 stereo pair readings (left, right) in 0..=100 meter units.
@@ -46,9 +52,10 @@ pub struct MediaAudio {
 struct AudioCacheEntry {
     key: (String, u64, u64),
     levels: Option<Vec<(u64, u64)>>,
+    at: Instant,
 }
 
-/// Cached bounded TCP peer probe result for Group Portal connection chiclets.
+/// Cached bounded remote probe result for Group Portal connection chiclets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupProbe {
     pub reachable: bool,
@@ -57,7 +64,13 @@ pub struct GroupProbe {
     pub error: Option<String>,
     pub target: String,
     pub port: u16,
+    /// Successful probe method: `tcp`, `http` or `websocket`.
     pub method: String,
+    /// Requested mode: `auto`, `tcp`, `http` or `websocket`.
+    pub mode: String,
+    /// True when `auto` fell back to plain TCP after HTTP/WebSocket probes failed.
+    pub fallback: bool,
+    pub http_status: Option<u16>,
     pub probed_at_epoch: u64,
 }
 
@@ -71,8 +84,194 @@ impl GroupProbe {
             "target": self.target,
             "port": self.port,
             "method": self.method,
+            "mode": self.mode,
+            "fallback": self.fallback,
+            "http_status": self.http_status,
             "probed_at_epoch": self.probed_at_epoch,
         })
+    }
+}
+
+/// Persistent output configuration template (container, video/audio codec, bitrate, resolution).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputTemplate {
+    pub id: u32,
+    pub name: String,
+    pub container: String,
+    pub video_codec: String,
+    pub video_bitrate: String,
+    pub width: u32,
+    pub height: u32,
+    pub audio_codec: String,
+    pub audio_bitrate: String,
+    pub audio_channels: u32,
+}
+
+impl OutputTemplate {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "config_name": self.name,
+            "container": self.container,
+            "video_codec": self.video_codec,
+            "video_bitrate": self.video_bitrate,
+            "resolution": format!("{}x{}", self.width, self.height),
+            "width": self.width,
+            "height": self.height,
+            "audio_codec": self.audio_codec,
+            "audio_bitrate": self.audio_bitrate,
+            "audio_channels": self.audio_channels,
+        })
+    }
+
+    pub fn parse(v: &Value, id: u32) -> Result<Self, String> {
+        let o = v.as_object().ok_or_else(|| "output template must be a JSON object".to_string())?;
+        for key in o.keys() {
+            if ![
+                "name", "config_name", "container", "video_codec", "video_bitrate", "resolution", "width", "height",
+                "audio_codec", "audio_bitrate", "audio_channels",
+            ]
+            .contains(&key.as_str())
+            {
+                return Err(format!("unknown output template field '{key}'"));
+            }
+        }
+        let mut t = Self {
+            id,
+            name: String::new(),
+            container: "mxf".into(),
+            video_codec: "mpeg2video".into(),
+            video_bitrate: "10M".into(),
+            width: 1920,
+            height: 1080,
+            audio_codec: "mp2".into(),
+            audio_bitrate: "192k".into(),
+            audio_channels: 2,
+        };
+        t.apply_fields(o)?;
+        Ok(t)
+    }
+
+    pub fn apply_patch(&mut self, v: &Value) -> Result<(), String> {
+        let o = v.as_object().ok_or_else(|| "output template update must be a JSON object".to_string())?;
+        for key in o.keys() {
+            if ![
+                "name", "config_name", "container", "video_codec", "video_bitrate", "resolution", "width", "height",
+                "audio_codec", "audio_bitrate", "audio_channels",
+            ]
+            .contains(&key.as_str())
+            {
+                return Err(format!("unknown output template field '{key}'"));
+            }
+        }
+        let mut next = self.clone();
+        next.apply_fields(o)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn apply_fields(&mut self, o: &serde_json::Map<String, Value>) -> Result<(), String> {
+        let read_str = |key: &str| -> Result<Option<String>, String> {
+            match o.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.trim().to_string())),
+                Some(_) => Err(format!("output template {key} must be a string")),
+            }
+        };
+        let name_value = match (read_str("name")?, read_str("config_name")?) {
+            (Some(n), _) => Some(n),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+        if let Some(name) = name_value {
+            if name.is_empty() || name.chars().count() > 120 || name.chars().any(|c| c.is_control()) {
+                return Err("output template name is required (at most 120 characters without control characters)".into());
+            }
+            self.name = name;
+        }
+        if self.name.is_empty() {
+            return Err("output template name is required".into());
+        }
+        if let Some(container) = read_str("container")? {
+            if !crate::spec::CONTAINER_CHOICES.contains(&container.as_str()) {
+                return Err(format!("output template container '{container}' must be one of {:?}", crate::spec::CONTAINER_CHOICES));
+            }
+            self.container = container;
+        }
+        let codec = |key: &str, current: &str, default: &str| -> Result<String, String> {
+            match read_str(key)? {
+                None => Ok(if current.is_empty() { default.to_string() } else { current.to_string() }),
+                Some(v) => {
+                    if v.is_empty() || v.chars().count() > 40 || !v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+                        return Err(format!("output template {key} is invalid"));
+                    }
+                    Ok(v)
+                }
+            }
+        };
+        self.video_codec = codec("video_codec", &self.video_codec, "mpeg2video")?;
+        self.audio_codec = codec("audio_codec", &self.audio_codec, "mp2")?;
+        if let Some(raw) = read_str("video_bitrate")? {
+            if !raw.is_empty() {
+                let kbps = crate::spec::parse_bitrate_kbps(&raw, "output template video_bitrate")?;
+                if !(100..=1_000_000).contains(&kbps) {
+                    return Err("output template video_bitrate must be 100..=1000000 kbps".into());
+                }
+                self.video_bitrate = raw;
+            }
+        }
+        if let Some(raw) = read_str("audio_bitrate")? {
+            if !raw.is_empty() {
+                let kbps = crate::spec::parse_bitrate_kbps(&raw, "output template audio_bitrate")?;
+                if !(16..=4_096).contains(&kbps) {
+                    return Err("output template audio_bitrate must be 16..=4096 kbps".into());
+                }
+                self.audio_bitrate = raw;
+            }
+        }
+        if let Some(v) = o.get("resolution") {
+            match v {
+                Value::Null => {}
+                Value::String(s) => {
+                    let text = s.trim().to_ascii_lowercase();
+                    let Some((w, h)) = text.split_once('x') else {
+                        return Err("output template resolution must be WIDTHxHEIGHT (e.g. 1920x1080)".into());
+                    };
+                    let (w, h) = match (w.trim().parse::<u32>(), h.trim().parse::<u32>()) {
+                        (Ok(w), Ok(h)) => (w, h),
+                        _ => return Err("output template resolution must be WIDTHxHEIGHT (e.g. 1920x1080)".into()),
+                    };
+                    if !(16..=7_680).contains(&w) || !(16..=4_320).contains(&h) {
+                        return Err("output template resolution must be 16..=7680 by 16..=4320".into());
+                    }
+                    self.width = w;
+                    self.height = h;
+                }
+                _ => return Err("output template resolution must be a string WIDTHxHEIGHT".into()),
+            }
+        }
+        for (key, lo, hi, slot) in [("width", 16u32, 7_680u32, &mut self.width), ("height", 16u32, 4_320u32, &mut self.height)] {
+            if let Some(v) = o.get(key) {
+                if !v.is_null() {
+                    let n = v.as_u64().ok_or_else(|| format!("output template {key} must be a non-negative integer"))?;
+                    if !(lo as u64..=hi as u64).contains(&n) {
+                        return Err(format!("output template {key} must be {lo}..={hi}"));
+                    }
+                    *slot = n as u32;
+                }
+            }
+        }
+        if let Some(v) = o.get("audio_channels") {
+            if !v.is_null() {
+                let n = v.as_u64().ok_or_else(|| "output template audio_channels must be 1..=16".to_string())?;
+                if !(1..=16).contains(&n) {
+                    return Err("output template audio_channels must be 1..=16".into());
+                }
+                self.audio_channels = n as u32;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -414,19 +613,65 @@ fn local_capture_input(c: &Channel) -> Option<PathBuf> {
     Some(PathBuf::from(raw))
 }
 
-fn analyze_media_file(path: &Path) -> Result<Vec<(u64, u64)>, String> {
+fn pcm16_to_pairs(bytes: &[u8], channels: usize) -> Result<Vec<(u64, u64)>, String> {
+    if !(channels == 1 || channels == 2) {
+        return Err("only mono/stereo 16-bit PCM is supported".into());
+    }
+    let frame_size = channels * 2;
+    let usable = bytes.len() - (bytes.len() % frame_size);
+    let frames = usable / frame_size;
+    if frames == 0 {
+        return Err("no audio samples decoded".into());
+    }
+    let mut pairs = Vec::with_capacity(AUDIO_PAIRS as usize);
+    for seg in 0..AUDIO_PAIRS as usize {
+        let start = seg * frames / AUDIO_PAIRS as usize;
+        let end = (seg + 1) * frames / AUDIO_PAIRS as usize;
+        let mut sum_l = 0.0f64;
+        let mut sum_r = 0.0f64;
+        let count = end.saturating_sub(start).max(1);
+        for f in start..end {
+            let off = f * frame_size;
+            if off + frame_size > bytes.len() {
+                break;
+            }
+            let l = i16::from_le_bytes([bytes[off], bytes[off + 1]]) as f64 / 32768.0;
+            let r = if channels == 2 {
+                i16::from_le_bytes([bytes[off + 2], bytes[off + 3]]) as f64 / 32768.0
+            } else {
+                l
+            };
+            sum_l += l * l;
+            sum_r += r * r;
+        }
+        let rms_db = |sum: f64| -> f64 {
+            let rms = (sum / count as f64).sqrt();
+            if rms <= 1e-9 { -120.0 } else { 20.0 * rms.log10() }
+        };
+        let meter = |db: f64| -> u64 {
+            if db <= -60.0 { 0 } else { (((db + 60.0) / 60.0) * 100.0).clamp(0.0, 100.0).round() as u64 }
+        };
+        pairs.push((meter(rms_db(sum_l)), meter(rms_db(sum_r))));
+    }
+    Ok(pairs)
+}
+
+fn analyze_media_file(path: &Path, tail_seek: bool) -> Result<Vec<(u64, u64)>, String> {
     let ffmpeg = std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
-    let mut child = Command::new(&ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-t", "1", "-i"])
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if tail_seek {
+        cmd.args(["-sseof", "-1"]);
+    }
+    cmd.args(["-t", "1", "-i"])
         .arg(path)
         .args([
             "-vn", "-ac", "2", "-ar", &AUDIO_SAMPLE_RATE.to_string(), "-f", "s16le", "-",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("failed to run ffmpeg: {e}"))?;
     let stdout = child.stdout.take().ok_or_else(|| "ffmpeg stdout unavailable".to_string())?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::with_capacity(AUDIO_MAX_BYTES.min(128 * 1024));
@@ -459,46 +704,165 @@ fn analyze_media_file(path: &Path) -> Result<Vec<(u64, u64)>, String> {
             return Err("ffmpeg audio decode failed".into());
         }
     }
-    let usable = bytes.len() - (bytes.len() % 4);
-    let frames = usable / 4;
-    if frames == 0 {
-        return Err("no audio samples decoded".into());
+    pcm16_to_pairs(&bytes, 2)
+}
+
+fn analyze_wav_tail(path: &Path, file_size: u64) -> Result<Vec<(u64, u64)>, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open wav: {e}"))?;
+    let mut riff = [0u8; 12];
+    f.read_exact(&mut riff).map_err(|_| "not a RIFF/WAVE file".to_string())?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return Err("not a RIFF/WAVE file".into());
     }
-    let mut pairs = Vec::with_capacity(AUDIO_PAIRS as usize);
-    for seg in 0..AUDIO_PAIRS as usize {
-        let start = seg * frames / AUDIO_PAIRS as usize;
-        let end = (seg + 1) * frames / AUDIO_PAIRS as usize;
-        let mut sum_l = 0.0f64;
-        let mut sum_r = 0.0f64;
-        let count = end.saturating_sub(start).max(1);
-        for f in start..end {
-            let off = f * 4;
-            if off + 4 > bytes.len() {
-                break;
-            }
-            let l = i16::from_le_bytes([bytes[off], bytes[off + 1]]) as f64 / 32768.0;
-            let r = i16::from_le_bytes([bytes[off + 2], bytes[off + 3]]) as f64 / 32768.0;
-            sum_l += l * l;
-            sum_r += r * r;
+    let mut pos = 12u64;
+    let mut format = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits = 0u16;
+    let mut data_start: Option<u64> = None;
+    let mut data_end = file_size;
+    while pos.saturating_add(8) <= file_size {
+        f.seek(SeekFrom::Start(pos)).map_err(|e| format!("seek wav: {e}"))?;
+        let mut ch = [0u8; 8];
+        if f.read_exact(&mut ch).is_err() {
+            break;
         }
-        let rms_db = |sum: f64| -> f64 {
-            let rms = (sum / count as f64).sqrt();
-            if rms <= 1e-9 { -120.0 } else { 20.0 * rms.log10() }
-        };
-        let meter = |db: f64| -> u64 {
-            if db <= -60.0 { 0 } else { (((db + 60.0) / 60.0) * 100.0).clamp(0.0, 100.0).round() as u64 }
-        };
-        let l = meter(rms_db(sum_l));
-        let r = meter(rms_db(sum_r));
-        pairs.push((l, r));
+        let id = [ch[0], ch[1], ch[2], ch[3]];
+        let size = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]) as u64;
+        let body = pos + 8;
+        if &id == b"fmt " {
+            let read_len = size.min(64) as usize;
+            if read_len < 16 {
+                return Err("wav fmt chunk is too small".into());
+            }
+            let mut fmt = vec![0u8; read_len];
+            f.read_exact(&mut fmt).map_err(|e| format!("read wav fmt: {e}"))?;
+            format = u16::from_le_bytes([fmt[0], fmt[1]]);
+            channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+            sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+            bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+        } else if &id == b"data" {
+            data_start = Some(body);
+            data_end = if size == 0 || size == 0xFFFF_FFFF || body.saturating_add(size) > file_size {
+                // Growing WAV writers may keep a placeholder size while appending frames.
+                file_size
+            } else {
+                body + size
+            };
+            break;
+        }
+        let advance = size + (size & 1);
+        match body.checked_add(advance) {
+            Some(next) if next > pos => pos = next,
+            _ => break,
+        }
     }
-    Ok(pairs)
+    let Some(data_start) = data_start else { return Err("wav data chunk not found".into()) };
+    if format != 1 {
+        return Err("only PCM WAV audio is supported".into());
+    }
+    if channels != 1 && channels != 2 {
+        return Err("only mono/stereo WAV audio is supported".into());
+    }
+    if bits != 16 {
+        return Err("only 16-bit PCM WAV audio is supported".into());
+    }
+    if !(8_000..=192_000).contains(&sample_rate) {
+        return Err("wav sample rate must be 8000..=192000".into());
+    }
+    let avail = data_end.saturating_sub(data_start);
+    let frame_size = u64::from(channels) * 2;
+    let frames = avail / frame_size;
+    if frames == 0 {
+        return Err("wav data chunk has no complete frames".into());
+    }
+    // Near-live tail: inspect at most the last second of PCM frames.
+    let take = u64::from(sample_rate).min(frames);
+    let skip_frames = frames - take;
+    let start_byte = data_start + skip_frames * frame_size;
+    let read_len = (take * frame_size) as usize;
+    f.seek(SeekFrom::Start(start_byte)).map_err(|e| format!("seek wav data: {e}"))?;
+    let mut buf = vec![0u8; read_len];
+    f.read_exact(&mut buf).map_err(|e| format!("read wav data: {e}"))?;
+    pcm16_to_pairs(&buf, channels as usize)
+}
+
+fn is_mpeg_ts(path: &Path, size: u64) -> bool {
+    if size < 188 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut b = [0u8; 1];
+    if f.read_exact(&mut b).is_err() || b[0] != 0x47 {
+        return false;
+    }
+    if size >= 377 {
+        if f.seek(SeekFrom::Start(188)).is_err() || f.read_exact(&mut b).is_err() || b[0] != 0x47 {
+            return false;
+        }
+    }
+    true
+}
+
+fn analyze_ts_tail(path: &Path, size: u64) -> Result<Vec<(u64, u64)>, String> {
+    if size <= AUDIO_TAIL_WINDOW_BYTES {
+        return analyze_media_file(path, false);
+    }
+    let window_start = ((size - AUDIO_TAIL_WINDOW_BYTES) / 188) * 188;
+    let want = (size - window_start) as usize;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open ts: {e}"))?;
+    f.seek(SeekFrom::Start(window_start)).map_err(|e| format!("seek ts: {e}"))?;
+    let mut buf = vec![0u8; want];
+    let mut filled = 0usize;
+    while filled < want {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read ts tail: {e}")),
+        }
+    }
+    if filled == 0 {
+        return Err("no bytes read from ts tail".into());
+    }
+    buf.truncate(filled);
+    let tmp = std::env::temp_dir().join(format!(
+        "oc-audio-tail-{}-{}.ts",
+        std::process::id(),
+        AUDIO_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, &buf).map_err(|e| format!("write ts tail sample: {e}"))?;
+    let res = analyze_media_file(&tmp, false);
+    let _ = std::fs::remove_file(&tmp);
+    res
+}
+
+fn analyze_near_live(path: &Path, size: u64) -> Result<Vec<(u64, u64)>, String> {
+    let mut magic = [0u8; 4];
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let _ = f.read_exact(&mut magic);
+    }
+    if &magic[0..4] == b"RIFF" {
+        if let Ok(levels) = analyze_wav_tail(path, size) {
+            return Ok(levels);
+        }
+    }
+    if is_mpeg_ts(path, size) {
+        return analyze_ts_tail(path, size);
+    }
+    if size > AUDIO_TAIL_WINDOW_BYTES {
+        if let Ok(levels) = analyze_media_file(path, true) {
+            return Ok(levels);
+        }
+    }
+    analyze_media_file(path, false)
 }
 
 impl ConsoleState {
-    /// Analyze actual channel media (capture output or a local capture input file) with a
-    /// bounded ffmpeg decode, caching by path/size/mtime per channel. Returns `None` when no
-    /// readable media with audio exists so callers fall back to generated state levels.
+    /// Near-live channel audio: analyze the trailing window of actual media (capture output or
+    /// a local capture input file) with a bounded decode. Results are cached per channel by
+    /// path/size/mtime for at most 250 ms, so growing outputs refresh quickly; returns `None`
+    /// when no readable media/audio exists so callers fall back to generated state levels.
     pub fn channel_media_audio(&mut self, c: &Channel, _now_epoch: f64) -> Option<MediaAudio> {
         let mut candidates: Vec<PathBuf> = vec![channel_media_path(c)];
         if let Some(input) = local_capture_input(c) {
@@ -520,15 +884,15 @@ impl ConsoleState {
                 .unwrap_or(0);
             let key = (path.display().to_string(), size, mtime_ns);
             if let Some(entry) = self.audio_cache.get(&c.id) {
-                if entry.key == key {
+                if entry.key == key && entry.at.elapsed() < Duration::from_millis(AUDIO_CACHE_TTL_MS) {
                     if let Some(levels) = &entry.levels {
                         return Some(MediaAudio { pairs: levels.clone(), path: entry.key.0.clone() });
                     }
                     continue;
                 }
             }
-            let analyzed = analyze_media_file(&path).ok();
-            self.audio_cache.insert(c.id, AudioCacheEntry { key: key.clone(), levels: analyzed.clone() });
+            let analyzed = analyze_near_live(&path, size).ok();
+            self.audio_cache.insert(c.id, AudioCacheEntry { key: key.clone(), levels: analyzed.clone(), at: Instant::now() });
             if let Some(levels) = analyzed {
                 return Some(MediaAudio { pairs: levels, path: key.0 });
             }
@@ -585,13 +949,16 @@ fn output_info(engine: &CaptureEngine, c: &Channel, index: usize, override_locat
             let text = if location.is_empty() {
                 format!("{} {} {}", o.kind, o.name, o.template)
             } else {
-                format!("{} Â· {} {}", location, o.kind, o.name)
+                format!("{} · {} {}", location, o.kind, o.name)
             };
+            let output_template = o.template_id.and_then(|id| engine.console.output_template(id));
             json!({
                 "name": o.name, "kind": o.kind, "template": o.template,
                 "location": location, "text": text.trim().to_string(), "configured": true,
                 "config_name": o.config_name, "container": o.container,
                 "video_codec": o.video_codec, "audio_codec": o.audio_codec,
+                "template_id": o.template_id,
+                "output_template": output_template.map(|t| t.to_json()),
                 "mimir": o.mimir.as_ref().map(|m| m.to_json()),
                 "srt": o.srt.as_ref().map(|s| s.to_json()),
             })
@@ -944,14 +1311,220 @@ pub struct ConsoleState {
     pub clips: Vec<Clip>,
     pub tape_timecode_override: Option<String>,
     pub tape_runs: Vec<TapeCaptureRun>,
+    pub output_templates: Vec<OutputTemplate>,
     pub group_probes: BTreeMap<u32, GroupProbe>,
     next_tape_id: u32,
     next_clip_id: u32,
     next_run_id: u64,
+    next_template_id: u32,
     audio_cache: BTreeMap<u32, AudioCacheEntry>,
 }
 
 impl ConsoleState {
+    pub fn output_template(&self, id: u32) -> Option<&OutputTemplate> {
+        self.output_templates.iter().find(|t| t.id == id)
+    }
+
+    pub fn add_output_template(&mut self, v: &Value) -> Result<OutputTemplate, String> {
+        self.next_template_id += 1;
+        let id = self.next_template_id;
+        let t = OutputTemplate::parse(v, id)?;
+        if self.output_templates.iter().any(|x| x.name.eq_ignore_ascii_case(&t.name)) {
+            self.next_template_id -= 1;
+            return Err(format!("output template '{}' already exists", t.name));
+        }
+        self.output_templates.push(t.clone());
+        Ok(t)
+    }
+
+    pub fn update_output_template(&mut self, id: u32, v: &Value) -> Result<OutputTemplate, String> {
+        let pos = self.output_templates.iter().position(|t| t.id == id).ok_or_else(|| "output template not found".to_string())?;
+        let mut next = self.output_templates[pos].clone();
+        next.apply_patch(v)?;
+        if self.output_templates.iter().any(|t| t.id != id && t.name.eq_ignore_ascii_case(&next.name)) {
+            return Err(format!("output template '{}' already exists", next.name));
+        }
+        self.output_templates[pos] = next.clone();
+        Ok(next)
+    }
+
+    pub fn delete_output_template(&mut self, id: u32) -> Option<OutputTemplate> {
+        let pos = self.output_templates.iter().position(|t| t.id == id)?;
+        Some(self.output_templates.remove(pos))
+    }
+
+    /// Persisted console snapshot (tapes/clips/runs/templates/options/probes).
+    pub fn snapshot_json(&self) -> Value {
+        let clips: Vec<Value> = self.clips.iter().map(|c| c.to_json(None)).collect();
+        let runs: Vec<Value> = self.tape_runs.iter().map(|r| r.to_json()).collect();
+        let templates: Vec<Value> = self.output_templates.iter().map(|t| t.to_json()).collect();
+        let mut options = serde_json::Map::new();
+        for (cid, opts) in &self.channel_options {
+            options.insert(cid.to_string(), opts.to_json());
+        }
+        let mut probes = serde_json::Map::new();
+        for (gid, probe) in &self.group_probes {
+            probes.insert(gid.to_string(), probe.to_json());
+        }
+        json!({
+            "tapes": self.tapes.iter().map(|t| t.to_json()).collect::<Vec<_>>(),
+            "clips": clips,
+            "tape_runs": runs,
+            "tape_timecode_override": self.tape_timecode_override,
+            "output_templates": templates,
+            "channel_options": options,
+            "group_probes": probes,
+            "next_tape_id": self.next_tape_id,
+            "next_clip_id": self.next_clip_id,
+            "next_run_id": self.next_run_id,
+            "next_template_id": self.next_template_id,
+        })
+    }
+
+    /// Restore a snapshot produced by `snapshot_json` atomically (a malformed snapshot leaves
+    /// the current state unchanged).
+    pub fn restore_snapshot(&mut self, v: &Value) -> Result<(), String> {
+        let o = v.as_object().ok_or_else(|| "console snapshot must be a JSON object".to_string())?;
+        let mut next = ConsoleState::default();
+        let arr = |key: &str| -> Result<Vec<Value>, String> {
+            match o.get(key) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::Array(a)) => Ok(a.clone()),
+                Some(_) => Err(format!("console snapshot {key} must be an array")),
+            }
+        };
+        let u32_field = |obj: &serde_json::Map<String, Value>, key: &str| -> Result<u32, String> {
+            obj.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| format!("console snapshot missing/invalid integer '{key}'"))
+        };
+        for t in arr("tapes")? {
+            let to = t.as_object().ok_or_else(|| "console snapshot tape must be an object".to_string())?;
+            let id = u32_field(to, "id")?;
+            let name = to.get("name").and_then(Value::as_str).ok_or_else(|| "console snapshot tape name required".to_string())?.to_string();
+            let trashed = to.get("trashed").and_then(Value::as_bool).unwrap_or(false);
+            next.tapes.push(Tape { id, name, trashed });
+            next.next_tape_id = next.next_tape_id.max(id);
+        }
+        for c in arr("clips")? {
+            let co = c.as_object().ok_or_else(|| "console snapshot clip must be an object".to_string())?;
+            let id = u32_field(co, "id")?;
+            let tape_id = match co.get("tape_id") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| "console snapshot clip tape_id invalid".to_string())?),
+            };
+            let name = co.get("name").and_then(Value::as_str).ok_or_else(|| "console snapshot clip name required".to_string())?.to_string();
+            let mark_in = co.get("mark_in").and_then(Value::as_str).map(str::to_string);
+            let mark_out = co.get("mark_out").and_then(Value::as_str).map(str::to_string);
+            let duration_secs = co.get("duration_secs").and_then(Value::as_u64);
+            let duration_locked = co.get("duration_locked").and_then(Value::as_bool).unwrap_or(false);
+            let metadata = match co.get("metadata") {
+                Some(Value::Object(m)) => {
+                    let mut out = BTreeMap::new();
+                    for (k, v) in m {
+                        if let Some(s) = v.as_str() { out.insert(k.clone(), s.to_string()); }
+                    }
+                    out
+                }
+                _ => BTreeMap::new(),
+            };
+            let log = match co.get("log") {
+                Some(Value::Object(m)) => {
+                    let mut out = BTreeMap::new();
+                    for (k, v) in m {
+                        if let Some(s) = v.as_str() { out.insert(k.clone(), s.to_string()); }
+                    }
+                    out
+                }
+                _ => BTreeMap::new(),
+            };
+            let order = co.get("order").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let trashed = co.get("trashed").and_then(Value::as_bool).unwrap_or(false);
+            let captured = co.get("captured").and_then(Value::as_bool).unwrap_or(false);
+            let thumbnail = co.get("thumbnail").and_then(Value::as_bool).unwrap_or(false);
+            let output_location = co.get("output_location").and_then(Value::as_str).map(str::to_string);
+            next.clips.push(Clip {
+                id, tape_id, name, mark_in, mark_out, duration_secs, duration_locked, metadata, log,
+                order, trashed, captured, thumbnail, output_location,
+            });
+            next.next_clip_id = next.next_clip_id.max(id);
+        }
+        for r in arr("tape_runs")? {
+            let ro = r.as_object().ok_or_else(|| "console snapshot run must be an object".to_string())?;
+            let id = ro.get("id").and_then(Value::as_u64).ok_or_else(|| "console snapshot run id required".to_string())?;
+            let workflow_id = u32_field(ro, "workflow_id")?;
+            let channel_id = u32_field(ro, "channel_id")?;
+            let job_id = ro.get("job_id").and_then(Value::as_u64).ok_or_else(|| "console snapshot run job_id required".to_string())?;
+            let base_name = ro.get("base_name").and_then(Value::as_str).unwrap_or("").to_string();
+            let output_location = ro.get("output_location").and_then(Value::as_str).map(str::to_string);
+            let mut stages = Vec::new();
+            if let Some(arr) = ro.get("stages").and_then(Value::as_array) {
+                for st in arr {
+                    let so = st.as_object().ok_or_else(|| "console snapshot run stage must be an object".to_string())?;
+                    let tape_id = u32_field(so, "tape_id")?;
+                    let tape_name = so.get("tape_name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let clip_ids: Vec<u32> = so.get("clip_ids").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok())).collect()).unwrap_or_default();
+                    let status = so.get("status").and_then(Value::as_str).unwrap_or("pending").to_string();
+                    stages.push(TapeCaptureStage { tape_id, tape_name, clip_ids, status });
+                }
+            }
+            let current = ro.get("current").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let status = ro.get("status").and_then(Value::as_str).unwrap_or("recording").to_string();
+            let resumes = ro.get("resumes").and_then(Value::as_u64).unwrap_or(0) as u32;
+            next.tape_runs.push(TapeCaptureRun { id, workflow_id, channel_id, job_id, base_name, output_location, stages, current, status, resumes });
+            next.next_run_id = next.next_run_id.max(id);
+        }
+        next.tape_timecode_override = o.get("tape_timecode_override").and_then(Value::as_str).map(str::to_string);
+        for t in arr("output_templates")? {
+            let to = t.as_object().ok_or_else(|| "console snapshot output template must be an object".to_string())?;
+            let id = u32_field(to, "id")?;
+            let mut parsed = OutputTemplate::parse(&Value::Object({
+                let mut m = to.clone();
+                m.remove("id");
+                m
+            }), id)?;
+            parsed.id = id;
+            next.output_templates.push(parsed);
+            next.next_template_id = next.next_template_id.max(id);
+        }
+        if let Some(Value::Object(map)) = o.get("channel_options") {
+            for (cid, opts) in map {
+                if let Ok(id) = cid.parse::<u32>() {
+                    let mut options = ChannelOptions::default();
+                    if let Err(e) = options.apply_patch(opts) {
+                        return Err(format!("console snapshot channel_options.{cid}: {e}"));
+                    }
+                    next.channel_options.insert(id, options);
+                }
+            }
+        }
+        if let Some(Value::Object(map)) = o.get("group_probes") {
+            for (gid, pv) in map {
+                if let (Ok(id), Some(po)) = (gid.parse::<u32>(), pv.as_object()) {
+                    let probe = GroupProbe {
+                        reachable: po.get("reachable").and_then(Value::as_bool).unwrap_or(false),
+                        status: po.get("status").and_then(Value::as_str).unwrap_or("offline").to_string(),
+                        latency_ms: po.get("latency_ms").and_then(Value::as_u64),
+                        error: po.get("error").and_then(Value::as_str).map(str::to_string),
+                        target: po.get("target").and_then(Value::as_str).unwrap_or("").to_string(),
+                        port: po.get("port").and_then(Value::as_u64).unwrap_or(0) as u16,
+                        method: po.get("method").and_then(Value::as_str).unwrap_or("tcp").to_string(),
+                        mode: po.get("mode").and_then(Value::as_str).unwrap_or("auto").to_string(),
+                        fallback: po.get("fallback").and_then(Value::as_bool).unwrap_or(false),
+                        http_status: po.get("http_status").and_then(Value::as_u64).map(|n| n as u16),
+                        probed_at_epoch: po.get("probed_at_epoch").and_then(Value::as_u64).unwrap_or(0),
+                    };
+                    next.group_probes.insert(id, probe);
+                }
+            }
+        }
+        if let Some(n) = o.get("next_tape_id").and_then(Value::as_u64) { next.next_tape_id = next.next_tape_id.max(n as u32); }
+        if let Some(n) = o.get("next_clip_id").and_then(Value::as_u64) { next.next_clip_id = next.next_clip_id.max(n as u32); }
+        if let Some(n) = o.get("next_run_id").and_then(Value::as_u64) { next.next_run_id = next.next_run_id.max(n); }
+        if let Some(n) = o.get("next_template_id").and_then(Value::as_u64) { next.next_template_id = next.next_template_id.max(n as u32); }
+        *self = next;
+        Ok(())
+    }
+
     pub fn options(&self, channel_id: u32) -> ChannelOptions {
         self.channel_options.get(&channel_id).cloned().unwrap_or_default()
     }
@@ -1540,41 +2113,32 @@ pub fn parse_edl_csv(csv: &str) -> Result<Vec<EdlRow>, String> {
     Ok(rows)
 }
 
-/// Bounded TCP peer probe used by Group Portal connection chiclets. Connects to the group's
-/// configured address/port within `timeout_ms` (clamped to 50..=2000 ms) and reports latency;
-/// never blocks longer than the bounded timeout and never panics on resolution/connect errors.
-pub fn probe_group_peer(address: &str, port: u16, timeout_ms: u64) -> GroupProbe {
-    let now_epoch = crate::workflow::unix_now_secs() as u64;
+/// Normalize a Group Portal probe mode: `auto`, `tcp`, `http` or `websocket`.
+pub fn normalize_probe_mode(mode: &str) -> Option<String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Some("auto".into()),
+        "tcp" | "connect" => Some("tcp".into()),
+        "http" | "health" => Some("http".into()),
+        "websocket" | "ws" => Some("websocket".into()),
+        _ => None,
+    }
+}
+
+fn probe_host(address: &str) -> &str {
     let raw = address.trim();
     let without_scheme = match raw.find("://") {
         Some(pos) => &raw[pos + 3..],
         None => raw,
     };
     let host = without_scheme.split(['/', '?', '#']).next().unwrap_or("").trim();
-    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').trim();
-    let target = format!("{host}:{port}");
-    let offline = |error: String| GroupProbe {
-        reachable: false,
-        status: "offline".into(),
-        latency_ms: None,
-        error: Some(error),
-        target: target.clone(),
-        port,
-        method: "tcp".into(),
-        probed_at_epoch: now_epoch,
-    };
-    if host.is_empty() {
-        return offline("group address is empty".into());
-    }
-    let bounded = timeout_ms.clamp(50, 2_000);
-    let timeout = Duration::from_millis(bounded);
+    host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').trim()
+}
+
+fn connect_peer(host: &str, port: u16, timeout: Duration) -> Result<(TcpStream, u64), String> {
     let start = Instant::now();
-    let addrs: Vec<_> = match (host, port).to_socket_addrs() {
-        Ok(iter) => iter.collect(),
-        Err(e) => return offline(format!("resolve failed: {e}")),
-    };
+    let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("resolve failed: {e}"))?.collect();
     if addrs.is_empty() {
-        return offline("no addresses resolved".into());
+        return Err("no addresses resolved".into());
     }
     let mut last_error = "connection timed out".to_string();
     for addr in addrs {
@@ -1585,21 +2149,162 @@ pub fn probe_group_peer(address: &str, port: u16, timeout_ms: u64) -> GroupProbe
         match TcpStream::connect_timeout(&addr, remaining.max(Duration::from_millis(1))) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
-                return GroupProbe {
-                    reachable: true,
-                    status: "online".into(),
-                    latency_ms: Some(start.elapsed().as_millis() as u64),
-                    error: None,
-                    target: target.clone(),
-                    port,
-                    method: "tcp".into(),
-                    probed_at_epoch: now_epoch,
-                };
+                return Ok((stream, start.elapsed().as_millis() as u64));
             }
             Err(e) => last_error = e.to_string(),
         }
     }
-    offline(last_error)
+    Err(last_error)
+}
+
+fn http_or_ws_check(stream: &mut TcpStream, host: &str, port: u16, timeout: Duration, websocket: bool) -> Result<u16, String> {
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let request = if websocket {
+        format!(
+            "GET /live/Test HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+    } else {
+        format!("GET /health HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nUser-Agent: OpenCapture-Probe\r\n\r\n")
+    };
+    stream.write_all(request.as_bytes()).map_err(|e| format!("write request failed: {e}"))?;
+    let _ = stream.flush();
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    let deadline = Instant::now() + timeout;
+    loop {
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= 8192 || Instant::now() >= deadline {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+        if websocket && buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let status_line = text.lines().next().unwrap_or("");
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    if !version.to_ascii_uppercase().starts_with("HTTP/") {
+        return Err(if text.is_empty() { "empty HTTP response".into() } else { format!("invalid HTTP response: {status_line}") });
+    }
+    let code: u16 = parts.next().and_then(|c| c.parse().ok()).ok_or_else(|| format!("invalid HTTP status line: {status_line}"))?;
+    if websocket {
+        if code != 101 {
+            return Err(format!("expected 101 Switching Protocols from /live/Test, got {code}"));
+        }
+        let lower = text.to_ascii_lowercase();
+        if !lower.contains("upgrade:") || !lower.contains("websocket") {
+            return Err("101 response missing WebSocket upgrade headers".into());
+        }
+        Ok(code)
+    } else {
+        if (200..=299).contains(&code) {
+            Ok(code)
+        } else {
+            Err(format!("GET /health returned HTTP {code}"))
+        }
+    }
+}
+
+/// Bounded peer probe supporting plain TCP, HTTP `GET /health` and WebSocket `/live/Test`
+/// upgrade (`auto` tries HTTP, then WebSocket, then plain TCP fallback). Never blocks longer
+/// than the bounded timeout and never panics on resolution/connect/read errors.
+pub fn probe_group_peer_mode(address: &str, port: u16, timeout_ms: u64, mode: &str) -> GroupProbe {
+    let now_epoch = crate::workflow::unix_now_secs() as u64;
+    let requested = normalize_probe_mode(mode).unwrap_or_else(|| "auto".into());
+    let host = probe_host(address).to_string();
+    let target = format!("{host}:{port}");
+    let offline = |error: String, method: &str, fallback: bool, http_status: Option<u16>| GroupProbe {
+        reachable: false,
+        status: "offline".into(),
+        latency_ms: None,
+        error: Some(error),
+        target: target.clone(),
+        port,
+        method: method.to_string(),
+        mode: requested.clone(),
+        fallback,
+        http_status,
+        probed_at_epoch: now_epoch,
+    };
+    if host.is_empty() {
+        return offline("group address is empty".into(), "tcp", false, None);
+    }
+    let timeout = Duration::from_millis(timeout_ms.clamp(50, 2_000));
+    let methods: &[&str] = match requested.as_str() {
+        "tcp" => &["tcp"],
+        "http" => &["http"],
+        "websocket" => &["websocket"],
+        _ => &["http", "websocket", "tcp"],
+    };
+    let start = Instant::now();
+    let mut last_error = "connection timed out".to_string();
+    let mut last_method = methods[methods.len() - 1];
+    for (idx, method) in methods.iter().enumerate() {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        last_method = method;
+        if *method == "tcp" {
+            match connect_peer(&host, port, remaining) {
+                Ok((_stream, _latency)) => {
+                    return GroupProbe {
+                        reachable: true,
+                        status: "online".into(),
+                        latency_ms: Some(start.elapsed().as_millis() as u64),
+                        error: None,
+                        target: target.clone(),
+                        port,
+                        method: "tcp".into(),
+                        mode: requested.clone(),
+                        fallback: requested == "auto" && idx > 0,
+                        http_status: None,
+                        probed_at_epoch: now_epoch,
+                    };
+                }
+                Err(e) => last_error = e,
+            }
+            continue;
+        }
+        let websocket = *method == "websocket";
+        match connect_peer(&host, port, remaining) {
+            Ok((mut stream, _connect_latency)) => {
+                let io_timeout = timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(1));
+                match http_or_ws_check(&mut stream, &host, port, io_timeout, websocket) {
+                    Ok(code) => {
+                        return GroupProbe {
+                            reachable: true,
+                            status: "online".into(),
+                            latency_ms: Some(start.elapsed().as_millis() as u64),
+                            error: None,
+                            target: target.clone(),
+                            port,
+                            method: (*method).to_string(),
+                            mode: requested.clone(),
+                            fallback: false,
+                            http_status: Some(code),
+                            probed_at_epoch: now_epoch,
+                        };
+                    }
+                    Err(e) => last_error = if *method == "http" { e } else { format!("websocket probe failed: {e}") },
+                }
+            }
+            Err(e) => last_error = e,
+        }
+    }
+    offline(last_error, last_method, false, None)
+}
+
+/// Plain TCP probe (kept as the convenience wrapper).
+pub fn probe_group_peer(address: &str, port: u16, timeout_ms: u64) -> GroupProbe {
+    probe_group_peer_mode(address, port, timeout_ms, "tcp")
 }
 
 #[cfg(test)]

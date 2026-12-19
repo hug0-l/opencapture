@@ -399,15 +399,38 @@ pub fn evaluate_resources(n: &NotificationSettings, m: &ResourceMetrics) -> Vec<
     out
 }
 
-/// Read real host metrics with std / OS APIs: disk usage of the configured drive, CPU load
-/// and memory load. GPU/NIC readings need a host agent report and stay `None` here.
+/// Read real host metrics with std / OS APIs: disk usage of the configured drive, CPU load,
+/// memory load, and (where OS counters exist) GPU utilization, GPU memory and NIC load.
+/// Missing counters stay `None` and can be supplied by `POST /api/resources/report`.
 pub fn host_metrics(file_drive: &str) -> ResourceMetrics {
     host::metrics(file_drive)
 }
 
+/// GPU memory percentage from used bytes over dedicated capacity (0..=100).
+pub fn gpu_memory_percent(used_bytes: f64, capacity_bytes: u64) -> Option<f64> {
+    if !used_bytes.is_finite() || used_bytes < 0.0 || capacity_bytes == 0 {
+        return None;
+    }
+    Some(((used_bytes / capacity_bytes as f64) * 100.0).clamp(0.0, 100.0))
+}
+
+/// NIC utilization percentage from `(bytes_per_sec, bandwidth_bps)` interface readings. Returns
+/// the busiest interface, or `None` when no interface has a positive bandwidth.
+pub fn nic_utilization_percent(interfaces: &[(f64, f64)]) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for (rate, bandwidth) in interfaces {
+        if !rate.is_finite() || !bandwidth.is_finite() || *rate <= 0.0 || *bandwidth <= 0.0 {
+            continue;
+        }
+        let pct = (rate * 8.0 / bandwidth * 100.0).clamp(0.0, 100.0);
+        best = Some(best.map_or(pct, |b: f64| b.max(pct)));
+    }
+    best
+}
+
 #[cfg(windows)]
 mod host {
-    use super::ResourceMetrics;
+    use super::{gpu_memory_percent, nic_utilization_percent, ResourceMetrics};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
@@ -459,12 +482,41 @@ mod host {
         fn PdhRemoveCounter(h_counter: isize) -> u32;
         fn PdhCloseQuery(h_query: isize) -> u32;
     }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(hkey: isize, lpsubkey: *const u16, uloptions: u32, samdesired: u32, phkresult: *mut isize) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+        fn RegEnumKeyExW(
+            hkey: isize,
+            dwindex: u32,
+            lpname: *mut u16,
+            lpcchname: *mut u32,
+            lpreserved: *mut u32,
+            lpclass: *mut u16,
+            lpcchclass: *mut u32,
+            lpftlastwritetime: *mut u8,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            lpvaluename: *const u16,
+            lpreserved: *mut u32,
+            lptype: *mut u32,
+            lpdata: *mut u8,
+            lpcbdata: *mut u32,
+        ) -> i32;
+    }
 
     static LAST_CPU: Mutex<Option<(u64, u64)>> = Mutex::new(None);
     static GPU_CACHE: Mutex<Option<(Instant, Option<f64>)>> = Mutex::new(None);
+    static GPU_MEM_CACHE: Mutex<Option<(Instant, Option<f64>)>> = Mutex::new(None);
     static NIC_CACHE: Mutex<Option<(Instant, Option<f64>)>> = Mutex::new(None);
     const PDH_MORE_DATA: u32 = 0x8000_07D2;
     const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002usize as isize;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_QWORD: u32 = 11;
+    const REG_DWORD: u32 = 4;
+    const REG_BINARY: u32 = 3;
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -638,8 +690,111 @@ mod host {
         value
     }
 
+    fn reg_query_u64(hkey: isize, value_name: &str) -> Option<u64> {
+        let w = wide(value_name);
+        let mut typ = 0u32;
+        let mut data = [0u8; 16];
+        let mut cb = data.len() as u32;
+        let rc = unsafe {
+            RegQueryValueExW(hkey, w.as_ptr(), std::ptr::null_mut(), &mut typ, data.as_mut_ptr(), &mut cb)
+        };
+        if rc != 0 {
+            return None;
+        }
+        let n = cb as usize;
+        let le_u64 = || -> Option<u64> { data.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()).map(u64::from_le_bytes) };
+        let le_u32 = || -> Option<u64> { data.get(0..4).and_then(|s| <[u8; 4]>::try_from(s).ok()).map(|b| u32::from_le_bytes(b) as u64) };
+        match typ {
+            REG_QWORD if n >= 8 => le_u64(),
+            REG_DWORD if n >= 4 => le_u32(),
+            REG_BINARY if n >= 8 => le_u64(),
+            REG_BINARY if n >= 4 => le_u32(),
+            _ => None,
+        }
+    }
+
+    /// Sum the dedicated GPU memory capacity advertised by Windows display-class adapters.
+    fn gpu_capacity_bytes() -> u64 {
+        static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *CAP.get_or_init(|| unsafe {
+            let sub = wide(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
+            let mut root: isize = 0;
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_READ, &mut root) != 0 {
+                return 0;
+            }
+            let mut total = 0u64;
+            let mut idx = 0u32;
+            loop {
+                let mut name = [0u16; 256];
+                let mut len = name.len() as u32;
+                let rc = RegEnumKeyExW(
+                    root, idx, name.as_mut_ptr(), &mut len, std::ptr::null_mut(),
+                    std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+                );
+                if rc != 0 {
+                    break;
+                }
+                idx += 1;
+                let key = String::from_utf16_lossy(&name[..len as usize]);
+                if key.len() == 4 && key.chars().all(|c| c.is_ascii_digit()) {
+                    let subkey = wide(&key);
+                    let mut hk: isize = 0;
+                    if RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &mut hk) == 0 {
+                        let mem = reg_query_u64(hk, "HardwareInformation.qwMemorySize")
+                            .filter(|v| *v > 0)
+                            .or_else(|| reg_query_u64(hk, "HardwareInformation.MemorySize").filter(|v| *v > 0))
+                            .unwrap_or(0);
+                        if mem > 0 && mem <= (1u64 << 50) {
+                            total = total.saturating_add(mem);
+                        }
+                        let _ = RegCloseKey(hk);
+                    }
+                }
+            }
+            let _ = RegCloseKey(root);
+            total
+        })
+    }
+
+    /// GPU memory usage from PDH `GPU Adapter Memory(*)\Dedicated Usage` (falling back to
+    /// `GPU Process Memory(*)\Dedicated Usage`) relative to the adapter capacity from the
+    /// display-class registry. Cached briefly; `None` when counters/capacity are unavailable.
+    fn gpu_mem_pct() -> Option<f64> {
+        let mut guard = GPU_MEM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, value)) = *guard {
+            if at.elapsed() < Duration::from_millis(1_500) {
+                return value;
+            }
+        }
+        let value = (|| -> Option<f64> {
+            let capacity = gpu_capacity_bytes();
+            if capacity == 0 {
+                return None;
+            }
+            let sum_items = |items: Vec<(String, f64)>| -> f64 {
+                items.into_iter()
+                    .filter(|(_, v)| v.is_finite() && *v > 0.0)
+                    .map(|(_, v)| v)
+                    .sum::<f64>()
+            };
+            let adapter = sample_pdh(&[r"\GPU Adapter Memory(*)\Dedicated Usage"])
+                .and_then(|mut arrays| arrays.pop())
+                .map(sum_items);
+            let used = match adapter {
+                Some(v) => v,
+                None => sample_pdh(&[r"\GPU Process Memory(*)\Dedicated Usage"])
+                    .and_then(|mut arrays| arrays.pop())
+                    .map(sum_items)?,
+            };
+            gpu_memory_percent(used, capacity)
+        })();
+        *guard = Some((Instant::now(), value));
+        value
+    }
+
     /// NIC utilization from PDH `Network Interface(*)\Bytes Total/sec` against
-    /// `Network Interface(*)\Current Bandwidth` (max interface percentage). Cached briefly.
+    /// `Network Interface(*)\Current Bandwidth` (max interface percentage). Interface names
+    /// are matched case-insensitively/trimmed, with positional fallback when arrays align.
     fn nic_pct() -> Option<f64> {
         let mut guard = NIC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, value)) = *guard {
@@ -654,19 +809,21 @@ mod host {
             ])?;
             let bytes = arrays.first()?;
             let bandwidth = arrays.get(1)?;
-            let mut best: f64 = 0.0;
+            let mut pairs: Vec<(f64, f64)> = Vec::new();
             for (name, rate) in bytes {
-                if !rate.is_finite() || *rate <= 0.0 {
-                    continue;
-                }
-                if let Some((_, speed)) = bandwidth.iter().find(|(n, _)| n == name) {
-                    if speed.is_finite() && *speed > 0.0 {
-                        let pct = (rate * 8.0) / speed * 100.0;
-                        best = best.max(pct);
-                    }
+                if let Some((_, speed)) = bandwidth
+                    .iter()
+                    .find(|(n, _)| n.trim().eq_ignore_ascii_case(name.trim()))
+                {
+                    pairs.push((*rate, *speed));
                 }
             }
-            Some(best.clamp(0.0, 100.0))
+            if pairs.is_empty() && bytes.len() == bandwidth.len() && !bytes.is_empty() {
+                for (i, (_, rate)) in bytes.iter().enumerate() {
+                    pairs.push((*rate, bandwidth[i].1));
+                }
+            }
+            nic_utilization_percent(&pairs)
         })();
         *guard = Some((Instant::now(), value));
         value
@@ -677,7 +834,7 @@ mod host {
             disk_pct: disk_pct(file_drive),
             cpu_pct: cpu_pct(),
             gpu_util_pct: gpu_util_pct(),
-            gpu_mem_pct: None,
+            gpu_mem_pct: gpu_mem_pct(),
             memory_pct: memory_pct(),
             nic_pct: nic_pct(),
         }
@@ -686,10 +843,10 @@ mod host {
 
 #[cfg(all(unix, not(windows)))]
 mod host {
-    use super::ResourceMetrics;
+    use super::{gpu_memory_percent, ResourceMetrics};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     static LAST_CPU: Mutex<Option<(u64, u64)>> = Mutex::new(None);
     static LAST_NIC: Mutex<Option<(Instant, BTreeMap<String, u64>, u64)>> = Mutex::new(None);
@@ -742,7 +899,34 @@ mod host {
         best.map(|v| v.clamp(0.0, 100.0))
     }
 
-    fn nic_pct() -> Option<f64> {
+    /// GPU memory from DRM sysfs VRAM counters (`mem_info_vram_used` / `mem_info_vram_total`)
+    /// summed across cards; `None` when the driver does not expose them (macOS falls back to
+    /// report-only `None`).
+    fn gpu_mem_pct() -> Option<f64> {
+        let dir = std::fs::read_dir("/sys/class/drm").ok()?;
+        let mut used_total = 0.0f64;
+        let mut cap_total = 0u64;
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let device = entry.path().join("device");
+            let used = std::fs::read_to_string(device.join("mem_info_vram_used")).ok()
+                .and_then(|s| s.trim().parse::<f64>().ok());
+            let total = std::fs::read_to_string(device.join("mem_info_vram_total")).ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            if let (Some(u), Some(c)) = (used, total) {
+                if c > 0 && u.is_finite() && u >= 0.0 {
+                    used_total += u;
+                    cap_total = cap_total.saturating_add(c);
+                }
+            }
+        }
+        gpu_memory_percent(used_total, cap_total)
+    }
+
+    fn read_nic_counters() -> Option<(BTreeMap<String, u64>, BTreeMap<String, f64>)> {
         let text = std::fs::read_to_string("/proc/net/dev").ok()?;
         let mut counters: BTreeMap<String, u64> = BTreeMap::new();
         let mut speeds: BTreeMap<String, f64> = BTreeMap::new();
@@ -763,30 +947,51 @@ mod host {
                 }
             }
         }
+        Some((counters, speeds))
+    }
+
+    fn nic_util(prev: &BTreeMap<String, u64>, cur: &BTreeMap<String, u64>, speeds: &BTreeMap<String, f64>, elapsed: f64) -> Option<f64> {
         let total_bps: u64 = speeds.values().map(|v| *v as u64).sum();
-        let mut guard = LAST_NIC.lock().unwrap_or_else(|e| e.into_inner());
-        let result = match guard.as_ref() {
-            Some((prev_at, prev, _)) => {
-                let elapsed = prev_at.elapsed().as_secs_f64();
-                let mut delta = 0u64;
-                for (iface, speed) in &speeds {
-                    if let (Some(cur), Some(old)) = (counters.get(iface), prev.get(iface)) {
-                        if *speed > 0.0 && cur >= old {
-                            delta = delta.saturating_add(cur - old);
-                        }
-                    }
-                }
-                if elapsed > 0.05 && total_bps > 0 {
-                    let util = (delta as f64 * 8.0 / elapsed) / total_bps as f64 * 100.0;
-                    Some(util.clamp(0.0, 100.0))
-                } else {
-                    None
+        if total_bps == 0 || elapsed <= 0.05 {
+            return None;
+        }
+        let mut delta = 0u64;
+        for iface in speeds.keys() {
+            if let (Some(c), Some(p)) = (cur.get(iface), prev.get(iface)) {
+                if c >= p {
+                    delta = delta.saturating_add(c - p);
                 }
             }
-            None => None,
-        };
-        *guard = Some((Instant::now(), counters, total_bps));
-        result
+        }
+        let util = (delta as f64 * 8.0 / elapsed) / total_bps as f64 * 100.0;
+        Some(util.clamp(0.0, 100.0))
+    }
+
+    fn nic_pct() -> Option<f64> {
+        let (counters, speeds) = read_nic_counters()?;
+        let total_bps: u64 = speeds.values().map(|v| *v as u64).sum();
+        if total_bps == 0 {
+            return None;
+        }
+        let mut guard = LAST_NIC.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((prev_at, prev, _)) = guard.as_ref() {
+            let elapsed = prev_at.elapsed().as_secs_f64();
+            let util = nic_util(prev, &counters, &speeds, elapsed);
+            *guard = Some((Instant::now(), counters, total_bps));
+            return util;
+        }
+        // First call: take a bounded 100 ms second sample so a reading is available immediately.
+        let first = counters.clone();
+        let t0 = Instant::now();
+        *guard = Some((t0, counters, total_bps));
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(100));
+        let (counters2, speeds2) = read_nic_counters()?;
+        let total2: u64 = speeds2.values().map(|v| *v as u64).sum();
+        let util = nic_util(&first, &counters2, &speeds2, t0.elapsed().as_secs_f64());
+        let mut guard = LAST_NIC.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), counters2, total2));
+        util
     }
 
     pub fn metrics(_file_drive: &str) -> ResourceMetrics {
@@ -794,7 +999,7 @@ mod host {
             disk_pct: None,
             cpu_pct: cpu_pct(),
             gpu_util_pct: gpu_util_pct(),
-            gpu_mem_pct: None,
+            gpu_mem_pct: gpu_mem_pct(),
             memory_pct: memory_pct(),
             nic_pct: nic_pct(),
         }
@@ -1187,5 +1392,23 @@ mod tests {
         assert_eq!(merged.gpu_mem_pct, Some(44.0));
         assert_eq!(merged.memory_pct, Some(55.0));
         assert_eq!(merged.nic_pct, Some(66.0));
+    }
+
+    #[test]
+    fn host_metric_parsers_bound_gpu_memory_and_nic_utilization() {
+        assert_eq!(gpu_memory_percent(0.0, 0), None);
+        assert_eq!(gpu_memory_percent(-1.0, 100), None);
+        assert_eq!(gpu_memory_percent(f64::NAN, 100), None);
+        assert_eq!(gpu_memory_percent(512.0, 1024), Some(50.0));
+        assert_eq!(gpu_memory_percent(2048.0, 1024), Some(100.0));
+        assert_eq!(nic_utilization_percent(&[]), None);
+        assert_eq!(nic_utilization_percent(&[(0.0, 1_000_000_000.0)]), None);
+        assert_eq!(nic_utilization_percent(&[(1_000_000.0, 0.0)]), None);
+        assert_eq!(nic_utilization_percent(&[(f64::NAN, 1.0)]), None);
+        // 12.5 MB/s on a 1 Gbit/s link = 10%; second interface (1 MB/s on 100 Mbit/s = 8%) does not win max.
+        assert!((nic_utilization_percent(&[(12_500_000.0, 1_000_000_000.0)]).unwrap() - 10.0).abs() < 1e-9);
+        assert!((nic_utilization_percent(&[(12_500_000.0, 1_000_000_000.0), (1_000_000.0, 100_000_000.0)]).unwrap() - 10.0).abs() < 1e-9);
+        // Saturating rate clamps to 100%.
+        assert_eq!(nic_utilization_percent(&[(1_000_000_000.0, 1_000_000_000.0)]), Some(100.0));
     }
 }
