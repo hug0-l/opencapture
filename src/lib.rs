@@ -5,6 +5,7 @@ pub mod mimir;
 pub mod mimir_writer;
 pub mod openapi;
 pub mod rules;
+pub mod schedule;
 pub mod snmp;
 pub mod sources;
 pub mod spec;
