@@ -155,6 +155,18 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             let list: Vec<Value> = engine.workflows.iter().map(|w| w.to_json()).collect();
             (200, json!({"workflows": list}))
         }
+        ("POST", ["api", "jobs", id, "start"]) => {
+            let Ok(jid) = id.parse::<u64>() else { return (400, json!({"error": "bad job id"})); };
+            match engine.start_job(jid) {
+                Ok(()) => {
+                    let st = engine.jobs.iter().find(|j| j.id == jid).map(|j| j.state.as_str()).unwrap_or("");
+                    let cid = engine.jobs.iter().find(|j| j.id == jid).map(|j| j.channel_id);
+                    let cstate = cid.and_then(|c| engine.channel(c)).map(|c| c.state.as_str()).unwrap_or("");
+                    (200, json!({"ok": true, "job": jid, "state": st, "channel_state": cstate}))
+                }
+                Err(e) => (409, json!({"error": e})),
+            }
+        }
         ("POST", ["api", "workflows"]) => {
             if body.trim().is_empty() { return (400, json!({"error": "request body is empty"})); }
             let v: Value = match serde_json::from_str(body) {
@@ -200,6 +212,12 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             if engine.channel(cid).is_none() { return (404, json!({"error": "channel not found"})); }
             let res = match *action {
                 "record" => engine.start_channel_now(cid).map(|jid| json!({"ok": true, "job": jid, "state": engine.channel(cid).unwrap().state.as_str()})),
+                "queue" => {
+                    let base = serde_json::from_str::<Value>(body).ok()
+                        .and_then(|v| v.get("base_name").and_then(Value::as_str).map(str::to_string))
+                        .unwrap_or_default();
+                    engine.queue_job(cid, &base).map(|jid| json!({"ok": true, "job": jid, "state": engine.channel(cid).unwrap().state.as_str()}))
+                }
                 "stop" => engine.stop_channel(cid).map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str()})),
                 "complete" => engine.complete_channel(cid).map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str()})),
                 "reset" => engine.reset_channel(cid).map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str()})),

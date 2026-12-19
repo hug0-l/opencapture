@@ -219,6 +219,16 @@ pub fn document() -> Value {
                     "responses": { "200": json_response("Source kinds with per-kind defaults and SRT defaults") }
                 }
             },
+            "/api/jobs/{id}/start": {
+                "post": {
+                    "summary": "Start a queued job (moves its channel Queued -> Recording)",
+                    "responses": {
+                        "200": json_response("Job started"),
+                        "400": json_response("Bad job id"),
+                        "409": json_response("Job cannot start or not found")
+                    }
+                }
+            },
             "/api/schedule-info": {
                 "get": {
                     "summary": "Trigger ports, reserved Web Service ports, CalDAV limits/window and recurring segment bounds",
@@ -245,7 +255,7 @@ mod tests {
         assert_eq!(doc["openapi"], "3.1.0");
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(doc["paths"].as_object().unwrap().len(), 14);
+        assert_eq!(doc["paths"].as_object().unwrap().len(), 15);
     }
 
     #[test]
@@ -266,6 +276,7 @@ mod tests {
             ("/api/workflows/{id}/run", &["post"]),
             ("/api/source-types", &["get"]),
             ("/api/schedule-info", &["get"]),
+            ("/api/jobs/{id}/start", &["post"]),
             ("/api/openapi.json", &["get"]),
         ];
         for (path, methods) in expected {
