@@ -127,3 +127,32 @@ Status updates for section 5 questions:
   HKLM\Software\Telestream\Live\Persistence=etcd); NDI removed from any required v1 source list.
 - Files: livesource-catalog.tsv, livesource-config-etcd.md, livesource-rest-routes.tsv,
   livesource-etcd-keys.tsv, livesource-web-api.md.
+
+## 8. Addendum 2 — 2026-12-19 REST/WS/DTO schema pass (G3)
+
+Evidence: `livesource-rest-schemas.tsv` (23 methods), `livesource-ws-command-fields.tsv`
+(73 wire commands), `livesource-dto-fields.tsv` (1,017 properties / 218 types), summary
+`livesource-schemas.md`.
+
+- REST (`Source.dll`): 23 public methods across `SourceController` (20), `DownloadController` (2),
+  `SupportController` (1); 21 routable (15 GET / 6 POST); 12 Swagger-visible, 9 IgnoreApi, 2
+  [NonAction]; exact CLR signatures/params/bindings/returns/attributes and IL validation/status
+  behaviour recovered (NotFound, BadRequest, StatusCode(500...), "Success"/"success"); the 23rd
+  method `SetUrlConfigurationValue(YamlMappingNode, string, string)` [NonAction] was previously
+  omitted. SourceController returns `ActionResult<T>` directly; only Download returns
+  `Task<IActionResult>`.
+- WebSocket: all 73 send-sites mapped (Source Manager 37/37, Group Portal 36/36) with payload
+  fields, context fields, identifier overrides and response commands/shapes. SM sessions: root
+  `/api` (9 commands), per-machine `/api` (2), per-machine source session (26); GP: one
+  `ws://<Address>:<Port>/live/Test` per group. Auth/subscription sequences captured (zero-GUID auth
+  user, `source_manager_authentication_token`, admin role `c5459bac-e007-4292-8049-0fc0b89ca8cb`,
+  5 s GP reconnect loop, entitlement checks). GP variable commands resolved: ActivateLicense /
+  ActivateLicenseOffline, EnableRedundancyMode / DisableRedundancyMode.
+- DTO/schema: 186 MediaFramework + 30 VantageCorePortable core + 2 persistence aggregates; JSON/wire
+  overrides e.g. `Briefs.Items -> "Briefs"`, `ValueWrapper.Value -> "value"`, etcd
+  `PhysicalMachines -> "PysicalMachine"` typo; JS casing anomalies (lowercase Selection/Category);
+  64/82 JS VocabularyType wire types mapped to property-bearing .NET types. Source config model,
+  SourceType 0-10, CardType (14 values), parameter/selection payload assembly rules, key GUIDs from
+  the 92-entry Ev.Identifiers catalog documented.
+- Gaps: runtime validation of payload schemas; 18 no-member/other-assembly JS types; XML etcd
+  item schemas; runtime auth/error envelopes.

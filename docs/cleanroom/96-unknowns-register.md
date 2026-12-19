@@ -117,3 +117,7 @@ yet close any `LS-Q`/`LV-Q` row above; the specs (`40-*`/`50-*`) remain the owne
   config identifiers (evidence/livestream-*-schemas.tsv, -dto-*, -ws-*, -config-identifiers.tsv).
 - Other G1-G5 outputs are recorded in the respective spec addenda and evidence files listed in
   evidence/evidence-qa-report.md and evidence/RE-2026-12-18-consolidated-findings.md.
+- LS-Q-01/04: advanced by G3 — 23 REST methods with signatures/bindings/returns, 73 WS wire
+  commands with payloads/context/response shapes, 1,017 DTO properties over 218 types, SourceType
+  + CardType enums, JSON wire overrides (livesource-rest-schemas.tsv, -ws-command-fields.tsv,
+  -dto-fields.tsv, -schemas.md).
