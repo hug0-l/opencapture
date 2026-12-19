@@ -17,6 +17,20 @@ fn ffmpeg() -> String {
 /// are copied without re-encoding (must already be MPEG-TS compatible); otherwise
 /// they are transcoded to MPEG-2 video + MP2 audio.
 pub fn record_input(input: &str, out: &Path, seconds: f64, copy: bool) -> Result<Value, String> {
+    record_input_with_options(input, out, seconds, copy, &crate::hwaccel::EncodeOptions::default())
+}
+
+/// Record a bounded capture with optional hardware-accelerated encode policy.
+/// `opts.codec` (`h264`/`hevc`/`av1`) selects a real encoder; when omitted the
+/// legacy MPEG-2/MP2 software encode is kept. `force_gpu` fails instead of
+/// falling back to CPU when no usable hardware encoder matches.
+pub fn record_input_with_options(
+    input: &str,
+    out: &Path,
+    seconds: f64,
+    copy: bool,
+    opts: &crate::hwaccel::EncodeOptions,
+) -> Result<Value, String> {
     let input = input.trim();
     if input.is_empty() {
         return Err("input is required".into());
@@ -29,26 +43,72 @@ pub fn record_input(input: &str, out: &Path, seconds: f64, copy: bool) -> Result
             std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
     }
-    let mut cmd = Command::new(ffmpeg());
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-    if let Some(spec) = input.strip_prefix("lavfi:") {
-        cmd.args(["-re", "-f", "lavfi", "-i", spec]);
+    let codec_choice = if copy {
+        None
+    } else if let Some(codec) = opts.codec.as_deref() {
+        Some((codec.to_string(), crate::hwaccel::resolve_encoder(codec, opts)?))
     } else {
-        cmd.args(["-re", "-i", input]);
-    }
-    cmd.arg("-t").arg(format!("{seconds}"));
-    if copy {
-        cmd.args(["-c", "copy"]);
-    } else {
-        cmd.args(["-c:v", "mpeg2video", "-c:a", "mp2"]);
-    }
-    if out.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("ts")).unwrap_or(true) {
-        cmd.args(["-f", "mpegts"]);
-    }
-    cmd.arg(out);
-    let output = cmd.output().map_err(|e| format!("run ffmpeg: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("ffmpeg ingest failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        None
+    };
+    let _slot = crate::hwaccel::acquire_job_slot(crate::hwaccel::max_jobs());
+    let build_and_run = |encoder: Option<&str>, hardware: bool| -> Result<(), String> {
+        let mut cmd = Command::new(crate::hwaccel::ffmpeg_bin());
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        for arg in opts.global_args() {
+            cmd.arg(arg);
+        }
+        if let Some(spec) = input.strip_prefix("lavfi:") {
+            cmd.args(["-re", "-f", "lavfi", "-i", spec]);
+        } else {
+            cmd.args(["-re", "-i", input]);
+        }
+        cmd.arg("-t").arg(format!("{seconds}"));
+        if copy {
+            cmd.args(["-c", "copy"]);
+        } else if let Some(enc) = encoder {
+            cmd.args(["-c:v", enc, "-c:a", "mp2"]);
+            if !hardware && (enc == "libx264" || enc == "libx265") {
+                cmd.args(["-preset", "veryfast", "-pix_fmt", "yuv420p"]);
+            }
+            if let Some(bitrate) = &opts.bitrate {
+                cmd.args(["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate]);
+            }
+        } else {
+            cmd.args(["-c:v", "mpeg2video", "-c:a", "mp2"]);
+        }
+        cmd.args(["-threads", &opts.threads.max(1).to_string()]);
+        if out.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("ts")).unwrap_or(true) {
+            cmd.args(["-f", "mpegts"]);
+        }
+        cmd.arg(out);
+        crate::hwaccel::apply_low_priority(&mut cmd, opts.low_priority);
+        let output = cmd.output().map_err(|e| format!("run ffmpeg: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("ffmpeg ingest failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        Ok(())
+    };
+    let mut used_encoder: Option<String> = None;
+    let mut used_hw = false;
+    let mut used_vendor = "cpu".to_string();
+    match &codec_choice {
+        Some((codec, (enc, hw, vendor))) => {
+            used_encoder = Some(enc.clone());
+            used_hw = *hw;
+            used_vendor = vendor.clone();
+            if let Err(first_err) = build_and_run(Some(enc), *hw) {
+                if *hw && !opts.force_gpu {
+                    let cpu = crate::hwaccel::cpu_encoder(codec).to_string();
+                    build_and_run(Some(&cpu), false)?;
+                    used_encoder = Some(cpu);
+                    used_hw = false;
+                    used_vendor = "cpu".into();
+                } else {
+                    return Err(first_err);
+                }
+            }
+        }
+        None => build_and_run(None, false)?,
     }
     let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
     if size == 0 {
@@ -62,6 +122,13 @@ pub fn record_input(input: &str, out: &Path, seconds: f64, copy: bool) -> Result
         "seconds": seconds,
         "copy": copy,
         "size_bytes": size,
+        "encoder": used_encoder.unwrap_or_else(|| if copy { "copy".into() } else { "mpeg2video".into() }),
+        "hardware": used_hw,
+        "vendor": if codec_choice.is_some() { used_vendor } else { "cpu".into() },
+        "threads": opts.threads,
+        "filter_threads": opts.filter_threads,
+        "force_gpu": opts.force_gpu,
+        "low_priority": opts.low_priority,
     }))
 }
 
@@ -72,11 +139,28 @@ pub struct IngestProcess {
     pub input: String,
     pub out: std::path::PathBuf,
     pub pid: u32,
+    pub encoder: String,
+    pub hardware: bool,
+    pub vendor: String,
     child: std::process::Child,
 }
 
 impl IngestProcess {
     pub fn start(channel_id: u32, input: &str, out: &Path, seconds: Option<f64>, copy: bool) -> Result<Self, String> {
+        Self::start_with_options(channel_id, input, out, seconds, copy, &crate::hwaccel::EncodeOptions::default())
+    }
+
+    /// Start a background capture with optional hardware-accelerated encode
+    /// policy. An early hardware init failure falls back to CPU unless
+    /// `force_gpu` is set.
+    pub fn start_with_options(
+        channel_id: u32,
+        input: &str,
+        out: &Path,
+        seconds: Option<f64>,
+        copy: bool,
+        opts: &crate::hwaccel::EncodeOptions,
+    ) -> Result<Self, String> {
         let input = input.trim();
         if input.is_empty() {
             return Err("input is required".into());
@@ -86,25 +170,86 @@ impl IngestProcess {
                 std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
             }
         }
-        let mut cmd = Command::new(ffmpeg());
-        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-        if let Some(spec) = input.strip_prefix("lavfi:") {
-            cmd.args(["-re", "-f", "lavfi", "-i", spec]);
+        let codec_choice = if copy {
+            None
+        } else if let Some(codec) = opts.codec.as_deref() {
+            Some((codec.to_string(), crate::hwaccel::resolve_encoder(codec, opts)?))
         } else {
-            cmd.args(["-re", "-i", input]);
+            None
+        };
+        let spawn_once = |enc: Option<&str>, hw: bool| -> Result<(std::process::Child, String, bool, String), String> {
+            let mut cmd = Command::new(crate::hwaccel::ffmpeg_bin());
+            cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+            for arg in opts.global_args() {
+                cmd.arg(arg);
+            }
+            if let Some(spec) = input.strip_prefix("lavfi:") {
+                cmd.args(["-re", "-f", "lavfi", "-i", spec]);
+            } else {
+                cmd.args(["-re", "-i", input]);
+            }
+            if let Some(s) = seconds {
+                cmd.arg("-t").arg(format!("{s}"));
+            }
+            let enc_name;
+            if copy {
+                cmd.args(["-c", "copy"]);
+                enc_name = "copy".to_string();
+            } else if let Some(enc) = enc {
+                cmd.args(["-c:v", enc, "-c:a", "mp2"]);
+                if !hw && (enc == "libx264" || enc == "libx265") {
+                    cmd.args(["-preset", "veryfast", "-pix_fmt", "yuv420p"]);
+                }
+                if let Some(bitrate) = &opts.bitrate {
+                    cmd.args(["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate]);
+                }
+                enc_name = enc.to_string();
+            } else {
+                cmd.args(["-c:v", "mpeg2video", "-c:a", "mp2"]);
+                enc_name = "mpeg2video".to_string();
+            }
+            cmd.args(["-threads", &opts.threads.max(1).to_string()]);
+            cmd.args(["-f", "mpegts", "-flush_packets", "1"]).arg(out);
+            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            crate::hwaccel::apply_low_priority(&mut cmd, opts.low_priority);
+            let child = cmd.spawn().map_err(|e| format!("spawn ffmpeg: {e}"))?;
+            Ok((child, enc_name, hw, if hw { String::new() } else { "cpu".into() }))
+        };
+        let (mut child, mut encoder, mut hardware, mut vendor) = match &codec_choice {
+            Some((_, (enc, hw, ven))) => {
+                let (child, name, h, v) = spawn_once(Some(enc), *hw)?;
+                (child, name, h, if h { ven.clone() } else { v })
+            }
+            None => spawn_once(None, false)?,
+        };
+        if hardware {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
+            let mut exited = None;
+            while std::time::Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited = Some(status);
+                        break;
+                    }
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
+                    Err(_) => break,
+                }
+            }
+            if let Some(status) = exited {
+                if opts.force_gpu {
+                    return Err(format!("forced GPU ingest encoder {encoder} exited during startup ({status})"));
+                }
+                let codec = codec_choice.as_ref().map(|(c, _)| c.as_str()).unwrap_or("h264");
+                let cpu = crate::hwaccel::cpu_encoder(codec).to_string();
+                let (child2, name, _, _) = spawn_once(Some(&cpu), false)?;
+                child = child2;
+                encoder = name;
+                hardware = false;
+                vendor = "cpu".into();
+            }
         }
-        if let Some(s) = seconds {
-            cmd.arg("-t").arg(format!("{s}"));
-        }
-        if copy {
-            cmd.args(["-c", "copy"]);
-        } else {
-            cmd.args(["-c:v", "mpeg2video", "-c:a", "mp2"]);
-        }
-        cmd.args(["-f", "mpegts", "-flush_packets", "1"]).arg(out);
-        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let child = cmd.spawn().map_err(|e| format!("spawn ffmpeg: {e}"))?;
-        Ok(Self { channel_id, input: input.to_string(), out: out.to_path_buf(), pid: child.id(), child })
+        let pid = child.id();
+        Ok(Self { channel_id, input: input.to_string(), out: out.to_path_buf(), pid, encoder, hardware, vendor, child })
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -125,6 +270,9 @@ impl IngestProcess {
             "pid": self.pid,
             "running": self.is_running(),
             "size_bytes": size,
+            "encoder": self.encoder,
+            "hardware": self.hardware,
+            "vendor": self.vendor,
         })
     }
 }

@@ -7,6 +7,7 @@ pub mod dib;
 pub mod graph;
 pub mod groups;
 pub mod hardware;
+pub mod hwaccel;
 pub mod http;
 pub mod ingest;
 pub mod mimir;

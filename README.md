@@ -261,3 +261,25 @@ mock (`push_daemon`), and filter-graph clip trim/concat/canvas renders (`assembl
   InformRequest; Trapv2 send is one-shot) and per-source indexed tables (MIB defines scalars only)
 - [ ] OS disk-usage probing (Live Store `used_pct` is operator-reported input) and live video
   preview (the preview pane shows generated slate artwork, not decoded media)
+
+## Hardware acceleration
+
+- `GET /api/hwaccel` and `GET /api/hwaccel/probe` report the selected encoder per codec
+  (`h264`/`hevc`/`av1`), listed hardware encoders (Intel QSV, AMD AMF, NVIDIA NVENC, Microsoft MF,
+  VAAPI) with active-probe usability, and the resource policy (`threads`, `filter_threads`,
+  `low_priority`).
+- Capture encode paths accept optional policy fields (top-level or inside an `encode` object):
+  `codec` (`h264`/`hevc`/`av1`; omit or `mpeg2`/`copy` for the legacy path), `prefer`
+  (`auto`/`nvidia`/`amd`/`intel`/`microsoft`/`vaapi`/`cpu`), `force_gpu`, `threads`,
+  `filter_threads`, `bitrate`, `low_priority`.
+  - `POST /api/ingest/capture` and `POST /api/ingest/worker` (`action: "start"`) use them for the
+    ffmpeg capture encode.
+  - `POST /api/mimir/start` and `/api/mimir/record` use them for the 640x360 webproxy rendition
+    (the pipeline snapshot returns `encoder`, `hardware`, `vendor`).
+  - `POST /api/assemble/render` uses them for the sub-clip concat render.
+- `force_gpu: true` fails (HTTP 400) when no usable hardware encoder matches, rather than silently
+  using the CPU. Without it, hardware init/runtime failures fall back to the CPU encoder. One-shot
+  capture/assemble/webproxy jobs are bounded by a global semaphore (`OC_HWACCEL_MAX_JOBS`, default
+  1), ffmpeg receives `-threads`/`-filter_threads` (defaults: half the logical CPUs clamped to
+  `1..=4`, filter threads 1; env `OC_ENCODE_THREADS` / `OC_FILTER_THREADS`) and runs at Windows
+  below-normal priority unless `OC_ENCODE_LOW_PRIORITY=0`.

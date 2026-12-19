@@ -452,6 +452,31 @@ fn stop_channel_worker(engine_id: u64, cid: u32) -> bool {
 }
 
 /// Start (or replace) the ingest worker registered for `(engine_id, channel_id)`.
+/// Parse optional hardware-acceleration / resource policy from a JSON body.
+/// Accepts either an `encode` object or the policy keys at the top level.
+fn parse_encode_options(
+    o: &serde_json::Map<String, Value>,
+) -> Result<Option<crate::hwaccel::EncodeOptions>, String> {
+    if let Some(v) = o.get("encode") {
+        return match v {
+            Value::Null => Ok(None),
+            Value::Object(map) => crate::hwaccel::EncodeOptions::from_json(map).map(Some),
+            _ => Err("field 'encode' must be an object".into()),
+        };
+    }
+    let mut policy = serde_json::Map::new();
+    for key in ["codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate", "low_priority"] {
+        if let Some(v) = o.get(key) {
+            policy.insert(key.to_string(), v.clone());
+        }
+    }
+    if policy.is_empty() {
+        Ok(None)
+    } else {
+        crate::hwaccel::EncodeOptions::from_json(&policy).map(Some)
+    }
+}
+
 fn start_channel_worker(
     engine_id: u64,
     cid: u32,
@@ -460,11 +485,31 @@ fn start_channel_worker(
     seconds: Option<f64>,
     copy: bool,
 ) -> Result<Value, String> {
+    start_channel_worker_with_options(
+        engine_id,
+        cid,
+        input,
+        out,
+        seconds,
+        copy,
+        &crate::hwaccel::EncodeOptions::default(),
+    )
+}
+
+fn start_channel_worker_with_options(
+    engine_id: u64,
+    cid: u32,
+    input: &str,
+    out: &std::path::Path,
+    seconds: Option<f64>,
+    copy: bool,
+    opts: &crate::hwaccel::EncodeOptions,
+) -> Result<Value, String> {
     let mut guard = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(mut old) = guard.remove(&(engine_id, cid)) {
         old.stop();
     }
-    match crate::ingest::IngestProcess::start(cid, input, out, seconds, copy) {
+    match crate::ingest::IngestProcess::start_with_options(cid, input, out, seconds, copy, opts) {
         Ok(mut worker) => {
             let snapshot = worker.to_json();
             guard.insert((engine_id, cid), worker);
@@ -591,7 +636,11 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     };
                     let seconds = o.get("seconds").and_then(Value::as_f64);
                     let copy = o.get("copy").and_then(Value::as_bool).unwrap_or(true);
-                    match start_channel_worker(engine.instance_id, cid, input, &out, seconds, copy) {
+                    let encode_opts = match parse_encode_options(o) {
+                        Ok(v) => v.unwrap_or_default(),
+                        Err(e) => return (400, json!({"error": e})),
+                    };
+                    match start_channel_worker_with_options(engine.instance_id, cid, input, &out, seconds, copy, &encode_opts) {
                         Ok(snapshot) => (200, json!({"ok": true, "worker": snapshot})),
                         Err(e) => (400, json!({"error": e})),
                     }
@@ -631,7 +680,11 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 },
             };
             let copy = o.get("copy").and_then(Value::as_bool).unwrap_or(true);
-            match crate::ingest::record_input(input, std::path::Path::new(out), seconds, copy) {
+            let encode_opts = match parse_encode_options(o) {
+                Ok(v) => v.unwrap_or_default(),
+                Err(e) => return (400, json!({"error": e})),
+            };
+            match crate::ingest::record_input_with_options(input, std::path::Path::new(out), seconds, copy, &encode_opts) {
                 Ok(report) => (200, report),
                 Err(e) => (400, json!({"error": e})),
             }
@@ -664,7 +717,12 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 Ok(x) => x,
                 Err(e) => return (400, json!({"error": e})),
             };
-            match crate::assemble::render_segments(&segments, &out) {
+            let encode_opts = match v.as_object().map(parse_encode_options) {
+                Some(Ok(v)) => v.unwrap_or_default(),
+                Some(Err(e)) => return (400, json!({"error": e})),
+                None => crate::hwaccel::EncodeOptions::default(),
+            };
+            match crate::assemble::render_segments_with_options(&segments, &out, &encode_opts) {
                 Ok(report) => (200, report),
                 Err(e) => {
                     let status = if e.contains("not found") || e.contains("requires at least") || e.contains("empty") { 400 } else { 502 };
@@ -708,7 +766,11 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 Some(d) => std::path::PathBuf::from(d.trim()),
                 None => std::path::PathBuf::from("data").join("mimir").join(base),
             };
-            match crate::mimir_exec::record_mimir(std::path::Path::new(source), &out_dir, base) {
+            let encode_opts = match parse_encode_options(o) {
+                Ok(v) => v.unwrap_or_default(),
+                Err(e) => return (400, json!({"error": e})),
+            };
+            match crate::mimir_exec::record_mimir_with_options(std::path::Path::new(source), &out_dir, base, &encode_opts) {
                 Ok(report) => (200, report),
                 Err(e) => (400, json!({"error": e})),
             }
@@ -777,6 +839,8 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
         }
 
         // ---------------- Capture hardware bridge (avio) ----------------
+        ("GET", ["api", "hwaccel"]) => (200, crate::hwaccel::capabilities_json(false)),
+        ("GET", ["api", "hwaccel", "probe"]) => (200, crate::hwaccel::capabilities_json(true)),
         ("GET", ["api", "hardware"]) => {
             let caps = hardware::capabilities();
             let auto = hardware::resolve_auto_device(&caps);
@@ -1589,11 +1653,16 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     Some(d) => std::path::PathBuf::from(d.trim()),
                     None => std::path::PathBuf::from("data").join("mimir").join(&base_name),
                 };
-                match crate::mimir_exec::record_mimir(std::path::Path::new(source), &out_dir, &base_name) {
+                let encode_opts = match parse_encode_options(o) {
+                    Ok(v) => v.unwrap_or_default(),
+                    Err(e) => return (400, json!({"error": e})),
+                };
+                match crate::mimir_exec::record_mimir_with_options(std::path::Path::new(source), &out_dir, &base_name, &encode_opts) {
                     Ok(report) => real_report = Some(report),
                     Err(e) => return (400, json!({"error": e})),
                 }
             }
+            engine.mimir_real_base = engine.mimir.next_index;
             engine.mimir.start(&base_name);
             engine.mimir_real = real_report.clone();
             let mut out = engine.mimir.to_json();
@@ -1610,7 +1679,7 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 let mut out = seg.to_json();
                 if let Some(real) = &engine.mimir_real {
                     if let Some(obj) = out.as_object_mut() {
-                        let idx = seg.index as usize;
+                        let idx = (seg.index as usize).saturating_sub(engine.mimir_real_base as usize);
                         obj.insert("file".into(), real["segments"].get(idx).cloned().unwrap_or(Value::Null));
                         obj.insert("webproxy_file".into(), real["webproxy_segments"].get(idx).cloned().unwrap_or(Value::Null));
                         obj.insert("thumbnail_file".into(), real["thumbnails"].get(idx).cloned().unwrap_or(Value::Null));

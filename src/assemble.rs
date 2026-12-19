@@ -238,6 +238,17 @@ pub fn parse_render_request(v: &Value) -> Result<(Vec<RenderSegment>, PathBuf), 
 /// canvas (scale + pad, 25 fps yuv420p) with stereo 48 kHz audio, optional canvas
 /// fillers become black/silent segments, and the result is encoded as H.264/AAC.
 pub fn render_segments(segments: &[RenderSegment], out: &Path) -> Result<Value, String> {
+    render_segments_with_options(segments, out, &crate::hwaccel::EncodeOptions::default())
+}
+
+/// Render assembled sub-clips with optional hardware-acceleration / resource
+/// policy. Resolves the video encoder (`h264`/`hevc`/`av1`), caps threads,
+/// runs at below-normal priority and falls back to CPU unless `force_gpu`.
+pub fn render_segments_with_options(
+    segments: &[RenderSegment],
+    out: &Path,
+    opts: &crate::hwaccel::EncodeOptions,
+) -> Result<Value, String> {
     if segments.is_empty() {
         return Err("assemble requires at least one segment".into());
     }
@@ -267,13 +278,9 @@ pub fn render_segments(segments: &[RenderSegment], out: &Path) -> Result<Value, 
             RenderSegment::Canvas { .. } => probes.push(None),
         }
     }
-    let mut cmd = Command::new(ffmpeg_bin());
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
-    for seg in segments {
-        if let RenderSegment::Clip(c) = seg {
-            cmd.arg("-i").arg(&c.path);
-        }
-    }
+    let codec = opts.codec.clone().unwrap_or_else(|| "h264".into());
+    let (mut encoder, mut hardware, mut vendor) = crate::hwaccel::resolve_encoder(&codec, opts)?;
+    let _slot = crate::hwaccel::acquire_job_slot(crate::hwaccel::max_jobs());
     let mut filters: Vec<String> = Vec::new();
     let mut concat_inputs = String::new();
     let mut expected = 0.0f64;
@@ -337,16 +344,43 @@ pub fn render_segments(segments: &[RenderSegment], out: &Path) -> Result<Value, 
             std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
     }
-    cmd.arg("-filter_complex").arg(filters.join(";"));
-    cmd.args([
-        "-map", "[vout]", "-map", "[aout]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "128k",
-    ]);
-    cmd.arg(out);
-    let output = cmd.output().map_err(|e| format!("run ffmpeg assemble: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("ffmpeg assemble failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    let run = |encoder: &str, hardware: bool| -> Result<(), String> {
+        let mut cmd = Command::new(ffmpeg_bin());
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        for arg in opts.global_args() {
+            cmd.arg(arg);
+        }
+        for seg in segments {
+            if let RenderSegment::Clip(c) = seg {
+                cmd.arg("-i").arg(&c.path);
+            }
+        }
+        cmd.arg("-filter_complex").arg(filters.join(";"));
+        cmd.args(["-map", "[vout]", "-map", "[aout]", "-c:v", encoder]);
+        if !hardware && (encoder == "libx264" || encoder == "libx265") {
+            cmd.args(["-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"]);
+        }
+        if let Some(bitrate) = &opts.bitrate {
+            cmd.args(["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate]);
+        }
+        cmd.args(["-c:a", "aac", "-b:a", "128k", "-threads", &opts.threads.max(1).to_string()]);
+        cmd.arg(out);
+        crate::hwaccel::apply_low_priority(&mut cmd, opts.low_priority);
+        let output = cmd.output().map_err(|e| format!("run ffmpeg assemble: {e}"))?;
+        if !output.status.success() {
+            return Err(format!("ffmpeg assemble failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        Ok(())
+    };
+    if let Err(first_err) = run(&encoder, hardware) {
+        if hardware && !opts.force_gpu {
+            encoder = crate::hwaccel::cpu_encoder(&codec).to_string();
+            hardware = false;
+            vendor = "cpu".into();
+            run(&encoder, hardware)?;
+        } else {
+            return Err(first_err);
+        }
     }
     let size = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
     if size == 0 {
@@ -363,13 +397,36 @@ pub fn render_segments(segments: &[RenderSegment], out: &Path) -> Result<Value, 
         "canvas": {"width": canvas_w, "height": canvas_h},
         "expected_duration_secs": (expected * 1000.0).round() / 1000.0,
         "duration_secs": duration,
+        "codec": codec,
+        "encoder": encoder,
+        "vendor": vendor,
+        "hardware": hardware,
+        "force_gpu": opts.force_gpu,
+        "threads": opts.threads,
+        "filter_threads": opts.filter_threads,
+        "low_priority": opts.low_priority,
     }))
+}
+
+fn encode_options_from_json(v: &Value) -> Result<crate::hwaccel::EncodeOptions, String> {
+    let Some(o) = v.as_object() else {
+        return Ok(crate::hwaccel::EncodeOptions::default());
+    };
+    if let Some(enc) = o.get("encode") {
+        return match enc {
+            Value::Null => Ok(crate::hwaccel::EncodeOptions::default()),
+            Value::Object(map) => crate::hwaccel::EncodeOptions::from_json(map),
+            _ => Err("field 'encode' must be an object".into()),
+        };
+    }
+    crate::hwaccel::EncodeOptions::from_json(o)
 }
 
 /// Parse and render in one step (used by `POST /api/assemble/render`).
 pub fn render_from_json(v: &Value) -> Result<Value, String> {
     let (segments, out) = parse_render_request(v)?;
-    render_segments(&segments, &out)
+    let opts = encode_options_from_json(v)?;
+    render_segments_with_options(&segments, &out, &opts)
 }
 
 #[cfg(test)]

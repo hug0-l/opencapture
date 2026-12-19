@@ -19,6 +19,21 @@ pub const WEBPROXY_SEGMENT_SECS: u32 = 2;
 /// Cut `source_file` into fixed-length highres MPEG-TS segments, scaled/transcoded
 /// webproxy MPEG-TS segments and thumbnail JPEGs (one per second).
 pub fn record_mimir(source_file: &Path, out_dir: &Path, base_name: &str) -> Result<Value, String> {
+    let opts = crate::hwaccel::EncodeOptions {
+        codec: Some("h264".into()),
+        ..Default::default()
+    };
+    record_mimir_with_options(source_file, out_dir, base_name, &opts)
+}
+
+/// Same as [`record_mimir`] with an explicit encode policy for the webproxy
+/// rendition (hardware preference, forced GPU, thread caps, low priority).
+pub fn record_mimir_with_options(
+    source_file: &Path,
+    out_dir: &Path,
+    base_name: &str,
+    opts: &crate::hwaccel::EncodeOptions,
+) -> Result<Value, String> {
     if !source_file.is_file() {
         return Err(format!("source not found: {}", source_file.display()));
     }
@@ -44,22 +59,57 @@ pub fn record_mimir(source_file: &Path, out_dir: &Path, base_name: &str) -> Resu
     }
     // 2) webproxy segments: scaled/transcoded 640x360 H.264 + AAC, aligned on 2 s GOPs.
     let proxy_pattern = out_dir.join("webproxy.%06d.ts");
-    let proxy = Command::new(ffmpeg())
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(source_file)
-        .args([
+    let codec = opts.codec.clone().unwrap_or_else(|| "h264".into());
+    let (mut encoder, mut hardware, mut vendor) = crate::hwaccel::resolve_encoder(&codec, opts)?;
+    let _slot = crate::hwaccel::acquire_job_slot(crate::hwaccel::max_jobs());
+    let run_proxy = |encoder: &str, hardware: bool| -> Result<(), String> {
+        let mut cmd = Command::new(ffmpeg());
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        for arg in opts.global_args() {
+            cmd.arg(arg);
+        }
+        cmd.arg("-i").arg(source_file);
+        cmd.args([
             "-map", "0:v:0", "-map", "0:a?",
             "-vf", "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p",
+            "-c:v", encoder,
+        ]);
+        if !hardware && (encoder == "libx264" || encoder == "libx265") {
+            cmd.args(["-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p"]);
+        }
+        if let Some(bitrate) = &opts.bitrate {
+            cmd.args(["-b:v", bitrate, "-maxrate", bitrate, "-bufsize", bitrate]);
+        }
+        if hardware {
+            // Hardware encoders may not honour expression-based forced keyframes;
+            // pin a 2 s GOP at the 25 fps Mimir cadence so segmenting matches.
+            cmd.args(["-g", "50", "-keyint_min", "50"]);
+        }
+        cmd.args([
             "-force_key_frames", "expr:gte(t,n_forced*2)",
             "-c:a", "aac", "-b:a", "64k", "-ac", "2",
             "-f", "segment", "-segment_time", "2", "-reset_timestamps", "1",
-        ])
-        .arg(&proxy_pattern)
-        .output()
-        .map_err(|e| format!("run ffmpeg webproxy: {e}"))?;
-    if !proxy.status.success() {
-        return Err(format!("ffmpeg webproxy failed: {}", String::from_utf8_lossy(&proxy.stderr).trim()));
+            "-threads", &opts.threads.max(1).to_string(),
+        ]);
+        cmd.arg(&proxy_pattern);
+        crate::hwaccel::apply_low_priority(&mut cmd, opts.low_priority);
+        let proxy = cmd
+            .output()
+            .map_err(|e| format!("run ffmpeg webproxy: {e}"))?;
+        if !proxy.status.success() {
+            return Err(format!("ffmpeg webproxy failed: {}", String::from_utf8_lossy(&proxy.stderr).trim()));
+        }
+        Ok(())
+    };
+    if let Err(first_err) = run_proxy(&encoder, hardware) {
+        if hardware && !opts.force_gpu {
+            encoder = crate::hwaccel::cpu_encoder(&codec).to_string();
+            hardware = false;
+            vendor = "cpu".into();
+            run_proxy(&encoder, hardware)?;
+        } else {
+            return Err(first_err);
+        }
     }
     // 3) thumbnails: one JPEG per second, 320x180.
     let thumb_pattern = out_dir.join("live.%05d.jpg");
@@ -106,6 +156,14 @@ pub fn record_mimir(source_file: &Path, out_dir: &Path, base_name: &str) -> Resu
         "webproxy_segments": webproxy,
         "thumbnails": thumbnails,
         "webproxy": {"width": WEBPROXY_WIDTH, "height": WEBPROXY_HEIGHT, "segment_secs": WEBPROXY_SEGMENT_SECS},
+        "codec": codec,
+        "encoder": encoder,
+        "vendor": vendor,
+        "hardware": hardware,
+        "force_gpu": opts.force_gpu,
+        "threads": opts.threads,
+        "filter_threads": opts.filter_threads,
+        "low_priority": opts.low_priority,
     }))
 }
 

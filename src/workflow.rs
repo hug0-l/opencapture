@@ -378,6 +378,9 @@ pub struct CaptureEngine {
     pub mimir: crate::mimir_writer::MimirWriter,
     /// Real ffmpeg Mimir slicing report when `/api/mimir/start` was given a `source_file`.
     pub mimir_real: Option<Value>,
+    /// Global `MimirWriter` segment index captured when `mimir_real` was produced;
+    /// `/api/mimir/emit` subtracts this base to map to real files 0..N.
+    pub mimir_real_base: u32,
     /// Per-channel stateful DAI (SCTE-104) triggers (`/api/channels/{id}/dai`).
     pub dai_triggers: BTreeMap<u32, crate::dai::DaiTrigger>,
     /// Own minimal SNMPv2c agent runtime (config, live view, counters).
@@ -403,6 +406,7 @@ impl Default for CaptureEngine {
             settings: Settings::default(),
             mimir: crate::mimir_writer::MimirWriter::default(),
             mimir_real: None,
+            mimir_real_base: 0,
             dai_triggers: BTreeMap::new(),
             snmp_agent: crate::snmp_agent::AgentRuntime::default(),
             next_id: 0,
