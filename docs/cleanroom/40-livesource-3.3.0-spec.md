@@ -156,3 +156,31 @@ Evidence: `livesource-rest-schemas.tsv` (23 methods), `livesource-ws-command-fie
   the 92-entry Ev.Identifiers catalog documented.
 - Gaps: runtime validation of payload schemas; 18 no-member/other-assembly JS types; XML etcd
   item schemas; runtime auth/error envelopes.
+
+## 9. Addendum 3 — 2026-12-19 IL config defaults (R-Live)
+
+Evidence: `evidence/livesource-config-defaults.tsv` (479 rows: 341 parameter, 36 selection, 81
+template, 10 constant, 11 fallback) + `livesource-config-defaults.md` (from Source.dll /
+MediaFramework.dll / LiveComponentVocabulary.dll IL).
+
+- Shared `Configuration.Global` (identical in Live Source and Live Stream): ports
+  `RtmpPortIdentifier`=1935, `RestApiServerPortIdentifier`=18000, `SourceRestApiServerPortIdentifier`=15000,
+  `AppServerPortIdentifier`=8089, `SourceWebSocketServerPortIdentifier`=8084,
+  `LiveWebSocketServerPortIdentifier`=8083 (1024-65534, required); preview range 1024-65534,
+  unrestricted default False; thumbnails generation default False, custom size 128x96 disabled;
+  ShowPresets=false, AdvancedMode=false, RequireApiToken=true, EnableChannelRestart=false (10 min),
+  Loss-of-Signal notification=false, LogicalMachine=false; thresholds disk 90/98, CPU 95/105,
+  GPU 90/98, memory 90/98, source CPU 20/50; paths D:\Stream\Materials\, D:\Stream\Thumbnails\;
+  frame interval 100 (1-10000), thumbnail limit 25 (5-250).
+- Constants: `DefaultUsername=admin`, `DefaultPassword=live!`, `MaxThumbnailWidth=250`,
+  `HeaderIndex=2`, extension arrays. Registry gates: `EnableVDCP=false`,
+  `UseExternalReferenceInput=false`.
+- Fallbacks in code: Source REST 15000, Source WS 8084, WS keep-alive 120 s / buffer 4096,
+  named-pipe 10240000 limits, `ReceiveTimeout=TimeSpan.MaxValue`.
+- Source-specific differences vs Live Stream: `KonaIp2022SettingsMenu`/`KonaIp2110SettingsMenu` present;
+  no Ac3/DolbyAudioCodec override path (Stream.Ac3 defaults 64 kbps / 48 kHz / stereo);
+  `InitialVideoFormat.Init1080P5994` XmlEnum is `1080p 59.54`; NvencPreset default `default`;
+  `Use2022_7HwMode` false; `TimeCodeFreeRun` true; `BufferDuration` max 60 s;
+  `CaptureChannelIndex` min 1; SDP file name params required true.
+- Opaque: Theme/Color defaults are not in IL (come from web assets); 97 blank params; 23 dynamic
+  runtime param objects skipped; 3 selections have no default collection.

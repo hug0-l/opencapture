@@ -147,3 +147,26 @@ Evidence: `evidence/livestream-rest-schemas.tsv` (79), `livestream-rest-action-a
 - Still open: runtime swagger/XML `Domain` schema for GetSystemSettings/ImportSystemSettings,
   token validation details, runtime status/error bodies, JS payloads for the 24 source-service
   forwarding commands.
+
+## 8. Addendum 3 — 2026-12-19 IL config defaults (R-Live)
+
+Evidence: `evidence/livestream-config-defaults.tsv` (512 rows: 370 parameter, 37 selection,
+81 template, 10 constant, 14 fallback) + `livestream-config-defaults.md` (from Live.dll /
+MediaFramework.dll / VantageCorePortable.dll IL).
+
+- Shared `Configuration.Global` as in the Source addendum: ports 1935/18000/15000/8089/8084/8083,
+  RequireApiToken=true (default), disk 90/98 thresholds, paths D:\Stream\Materials\ /
+  D:\Stream\Thumbnails\, thumbnail defaults, ShowPresets/AdvancedMode false.
+- Registry gates: `EnableSrt=false`, `EnableNdi=false`, `GpuEncode=false` unless `multi_gpu`,
+  `EnableVDCP=false`; fallbacks: WS 8083, AppServer 8089, REST 18000, Source WS 8084 (GetMachinePort),
+  WS keep-alive 120 s / buffer 4096, named-pipe 10240000, WCF timeout 30 min.
+- Constants: DefaultUsername=admin / DefaultPassword=live! (factory default login), MaxThumbnailWidth=250.
+- Templates: 11 package templates (RTMP, RTMP Azure, YouTube Live, Facebook Live, Periscope, ATS,
+  MP3, MP4, Apple HLS, DASH, CMAF) + program template (1920x1080, deinterlacer Motion Adaptive),
+  source menus, encoders, streams, conditions, materials, permissions.
+- Live Stream differences vs Source: `Encoder.LegacyAc3` + `Source.NdiSettingsMenu` present;
+  `InitialVideoFormat.Init1080P5994` XmlEnum `1080p 59.94`; NvencPreset default `P3 (veryfast)`;
+  `Use2022_7HwMode` true; `TimeCodeFreeRun` false; `BufferDuration` max 10 s;
+  `CaptureChannelIndex` min 0; IpStreamVideo/AudioSdpFileName required false.
+- Opaque: theme/color defaults not in IL; 102 blank params; 24 dynamic runtime param objects skipped;
+  3 selections have no default collection; 8 templates set no Name.
