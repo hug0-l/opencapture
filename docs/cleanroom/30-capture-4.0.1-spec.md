@@ -627,3 +627,44 @@ per-container encoder option sets from the live UI (not in shipped PDFs).
   vdir /Vantage; ComponentPac deploy via ComponentPacUtil.exe.
 - ComponentPacs: 11 nupkg (first-party, no NuGet dependencies, 2,632 entries, 4,167,519,643 B);
   baseline 8 + updates 3; shared DLLs ReferenceLocator 11/11, NLog 8/11, VantageCorePortable 8/11.
+
+## 20. Addendum 2 — 2026-12-19 Capture API / model schema pass (G1b)
+
+Evidence: `evidence/capture-api-routes.tsv` (323 rows), `capture-dto-fields.tsv` (9,028 rows),
+`capture-model-types.tsv` (1,439 rows: 983 classes, 324 enums, 104 interfaces, 28 structs),
+summary `capture-api-schemas.md`. Source: the ComponentPac nupkg assemblies (CaptureRecord,
+CapturePush, CaptureMediaFramework, MediaFramework, LiveComponentVocabulary, TapeRecord,
+VantageCorePortable; ilspycmd + python).
+
+- **No ASP.NET/MVC/Web API/Kestrel/Swagger/HttpListener in any of these assemblies.** The capture
+  API surface is three protocols:
+  1) **WebSocket JSON command protocol — 68 commands**: `AppWebSocketServer` (Live WS, default
+     port 8083) + one per-preview server in `PreviewWriterComponent` (`WS-media`, 10 commands).
+     Managers: ConfigurationsManager 12, MachinesManager 20, UsersManager 11, LicensesManager 9,
+     PreviewsManager 4, NotificationsManager 2. Envelope `Message` via DataContractJsonSerializer:
+     `{command, data, identifier, context}`; `data` is polymorphic `Vocabulary` /
+     `ValueWrapper{value}` (38 KnownTypes). `Subscribe*` registers the caller and pushes `Add*`
+     notifications; unhandled commands return `Error{Description}`. `Buffer` payloads are sent as
+     3 binary frames: Identifier(16 B) + Context(16 B) + data. Auth = only an `Authenticate`
+     command (user name/password -> user Guid or Error); no session/token enforcement in managers;
+     permissions/roles: view, start, editlive, editusers, apiaccess, adminedit; roles
+     administrator..apiuser.
+  2) **WCF duplex contracts (246 rows, including net.tcp persistence endpoint)**: capture workers
+     ICaptureRecord (31 ops), ITapeRecord (28), ICaptureProgram (15), IPush (9), ITapeStitch (6)
+     with callbacks; managers ILiveSource (32), IPersist (30, `net.tcp://<host>/persistence`),
+     ISource (29), IChannelProgram (9), IChannelTransmit (7), IPreview (5). Worker impls are
+     `Record : IProcessIsolation, ICaptureRecord` etc.
+  3) **Outbound HTTP only (9 rows)**: peer Source REST calls on `:15000` (`GET /GetMachines`,
+     `/GetPhysicalMachines`; `POST /Clusters/ResetEtcdConfigFile|StopLiveServices|StopEtcdProcess|
+     EditConfigFileForExistingCluster`), CAB keyfile, backup playlist, SDP fetch.
+- Ports configured in Configuration defaults: Live REST API **18000**, Source REST API **15000**,
+  App Server **8089**, Source WebSocket **8084**, Live WebSocket **8083**, RTMP **1935**, etcd
+  2379/2380, preview range 1024-65534 (matches C10/C12).
+- Wire conventions: dual `[DataContract]/[XmlElement]` vocabulary; camelCase XML attributes
+  (`urn:telestream.net:soa:core`); `[XmlEnum]` lower-case/hyphenated enum values; status documents
+  namespace `http://Telestream.Vantage.Sdk/2010/07`; state enums
+  created/inprocess/failed/succeeded; push states idle/pushing/pushed/failed.
+- Open (LC-01): REST servers/route tables for 18000/15000 are not in these assemblies; the
+  `WebSocketServer` base (upgrade/TLS/HTTP paths on 8083/8084/8089) is not attached; Source-side
+  8084 handlers and the `*-context` Playlists command family are outside this DLL set; WCF hosting
+  endpoints are runtime-configured (`.exe.config` only has netNamedPipeBinding tuning).

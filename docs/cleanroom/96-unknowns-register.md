@@ -121,3 +121,16 @@ yet close any `LS-Q`/`LV-Q` row above; the specs (`40-*`/`50-*`) remain the owne
   commands with payloads/context/response shapes, 1,017 DTO properties over 218 types, SourceType
   + CardType enums, JSON wire overrides (livesource-rest-schemas.tsv, -ws-command-fields.tsv,
   -dto-fields.tsv, -schemas.md).
+- SW-05/SW-Q-04: G5 parsed 5,139 CLR types — inspector editability is native DAK.DProperty
+  predicates (not managed view-model); conflict record is native 1,048 B (switch-managed-types.tsv,
+  switch-managed-inspector.md).
+- WC-Q-02/09: G4 recovered the original semantics — `api/v1/state/*` are multistream-API client
+  requests (PUT streaming with sessionId/sessionKey -> activeDestinationsIds/failedDestinations;
+  POST speedtest -> {length}); stats.json/legend.json local handlers have full args/response
+  schemas (time_span_usec[3], points, units, range_max; legend system/outputs/names)
+  (wirecast-state-schema.md).
+- LC-01: advanced by G1b — capture assemblies expose a 68-command WebSocket JSON protocol (8083 +
+  preview WS-media), 246 WCF duplex contract rows (ICaptureRecord/ITapeRecord/ICaptureProgram/IPush/
+  ITapeStitch + managers), 9 outbound HTTP calls to Source :15000; no Kestrel/REST servers in the
+  nupkg (18000/15000 servers remain outside) (capture-api-routes.tsv, capture-dto-fields.tsv,
+  capture-model-types.tsv, capture-api-schemas.md).
