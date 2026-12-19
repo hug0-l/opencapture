@@ -289,4 +289,6 @@ mock (`push_daemon`), and filter-graph clip trim/concat/canvas renders (`assembl
   `OC_HWACCEL_MAX_JOBS`, `OC_HWACCEL_MAX_ENCODER_JOBS`, `OC_HWACCEL_MAX_CPU_PERCENT`,
   `OC_HWACCEL_MAX_GPU_PERCENT`, `OC_HWACCEL_MIN_FREE_MEMORY_MB`, `OC_HWACCEL_QUEUE_WAIT_MS`,
   `OC_ENCODE_THREADS`, `OC_FILTER_THREADS`. ffmpeg runs at Windows below-normal priority unless
-  `OC_ENCODE_LOW_PRIORITY=0`.
+  `OC_ENCODE_LOW_PRIORITY=0`. On Windows active jobs/threads are shared across all product
+  processes (`capacity.scope = "system-shared"`, dead PIDs cleaned); explicit `encoder` is strict
+  and `device` is an NVENC index or `any`; `filter_threads` also caps `-filter_complex_threads`.
