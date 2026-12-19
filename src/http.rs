@@ -1310,15 +1310,40 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 Some(_) => return (400, json!({"error": "base_name must be a string"})),
                 None => return (400, json!({"error": "base_name is required"})),
             };
+            let mut real_report: Option<Value> = None;
+            if let Some(source) = o.get("source_file").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                let out_dir = match o.get("out_dir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    Some(d) => std::path::PathBuf::from(d.trim()),
+                    None => std::path::PathBuf::from("data").join("mimir").join(&base_name),
+                };
+                match crate::mimir_exec::record_mimir(std::path::Path::new(source), &out_dir, &base_name) {
+                    Ok(report) => real_report = Some(report),
+                    Err(e) => return (400, json!({"error": e})),
+                }
+            }
             engine.mimir.start(&base_name);
+            engine.mimir_real = real_report.clone();
             let mut out = engine.mimir.to_json();
             if let Some(m) = out.as_object_mut() {
                 m.insert("ok".into(), json!(true));
+                if let Some(real) = &real_report {
+                    m.insert("real".into(), real.clone());
+                }
             }
             (200, out)
         }
         ("POST", ["api", "mimir", "emit"]) => match engine.mimir.emit_segment() {
-            Ok(seg) => (200, seg.to_json()),
+            Ok(seg) => {
+                let mut out = seg.to_json();
+                if let Some(real) = &engine.mimir_real {
+                    if let Some(obj) = out.as_object_mut() {
+                        let idx = seg.index as usize;
+                        obj.insert("file".into(), real["segments"].get(idx).cloned().unwrap_or(Value::Null));
+                        obj.insert("thumbnail_file".into(), real["thumbnails"].get(idx).cloned().unwrap_or(Value::Null));
+                    }
+                }
+                (200, out)
+            }
             Err(e) => (409, json!({"error": e})),
         },
         ("POST", ["api", "mimir", "stop"]) => {

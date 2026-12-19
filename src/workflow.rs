@@ -364,6 +364,8 @@ pub struct CaptureEngine {
     pub settings: Settings,
     /// Mimir output writer state (`/api/mimir` routes).
     pub mimir: crate::mimir_writer::MimirWriter,
+    /// Real ffmpeg Mimir slicing report when `/api/mimir/start` was given a `source_file`.
+    pub mimir_real: Option<Value>,
     /// Per-channel stateful DAI (SCTE-104) triggers (`/api/channels/{id}/dai`).
     pub dai_triggers: BTreeMap<u32, crate::dai::DaiTrigger>,
     /// Own minimal SNMPv2c agent runtime (config, live view, counters).
