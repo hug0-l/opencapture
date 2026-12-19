@@ -8,6 +8,7 @@ pub mod rules;
 pub mod snmp;
 pub mod sources;
 pub mod spec;
+pub mod storage;
 pub mod suite;
 pub mod workflow;
 pub use workflow::{
