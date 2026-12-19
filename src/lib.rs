@@ -20,6 +20,7 @@ pub mod sources;
 pub mod spec;
 pub mod storage;
 pub mod suite;
+pub mod tape;
 pub mod ui;
 pub mod workflow;
 pub use workflow::{

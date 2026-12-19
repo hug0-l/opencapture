@@ -424,6 +424,95 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             }))
         }
 
+        // ---------------- Study-derived planning / media helpers ----------------
+        ("POST", ["api", "tape", "stitch"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
+            let clips: Vec<std::path::PathBuf> = match o.get("clips").and_then(Value::as_array) {
+                Some(arr) => match arr.iter().map(|x| x.as_str().map(std::path::PathBuf::from)).collect::<Option<Vec<_>>>() {
+                    Some(v) => v,
+                    None => return (400, json!({"error": "clips must be an array of paths"})),
+                },
+                None => return (400, json!({"error": "clips is required"})),
+            };
+            let out = match o.get("out").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                Some(p) => std::path::PathBuf::from(p.trim()),
+                None => return (400, json!({"error": "out is required"})),
+            };
+            match crate::tape::stitch_clips(&clips, &out) {
+                Ok(report) => (200, report),
+                Err(e) => {
+                    let status = if e.contains("not found") || e.contains("requires at least") || e.contains("empty") { 400 } else { 502 };
+                    (status, json!({"error": e}))
+                }
+            }
+        }
+        ("POST", ["api", "pipeline", "plan"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
+            let source = o.get("source").and_then(Value::as_str).unwrap_or("source");
+            let outputs: Vec<crate::graph::OutputSpec> = match o.get("outputs").and_then(Value::as_array) {
+                Some(arr) => arr.iter().filter_map(|x| {
+                    let out = x.as_object()?;
+                    let w = out.get("width").and_then(Value::as_u64)? as u32;
+                    let h = out.get("height").and_then(Value::as_u64)? as u32;
+                    Some(crate::graph::OutputSpec {
+                        name: out.get("name").and_then(Value::as_str).unwrap_or("Output").to_string(),
+                        width: w,
+                        height: h,
+                        format: out.get("format").and_then(Value::as_str).unwrap_or("h264").to_string(),
+                        writer: out.get("writer").and_then(Value::as_str).unwrap_or("Mimir").to_string(),
+                    })
+                }).collect(),
+                None => Vec::new(),
+            };
+            let graph = crate::graph::PipelineGraph::build(source, &outputs);
+            (200, graph.to_json())
+        }
+        ("POST", ["api", "mimir", "gop-plan"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
+            let seg = o.get("segment_duration").and_then(Value::as_f64).unwrap_or(2.0);
+            let gops = o.get("gops").and_then(Value::as_u64).unwrap_or(1).max(1) as u32;
+            let ts = o.get("time_scale").and_then(Value::as_u64).unwrap_or(25).max(1) as u32;
+            let fd = o.get("frame_duration").and_then(Value::as_u64).unwrap_or(1).max(1) as u32;
+            let (gops_adj, gop_len) = crate::mimir::plan_mimir_gop(seg, gops, ts, fd);
+            (200, json!({
+                "gops": gops, "gops_adjusted": gops_adj, "gop_len": gop_len,
+                "segment_duration_secs": crate::mimir::segment_duration_secs(gops_adj, gop_len, ts, fd),
+            }))
+        }
+        ("POST", ["api", "push", "plan"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
+            let target = o.get("target_path").and_then(Value::as_str).unwrap_or("");
+            let rel = o.get("rel_path").and_then(Value::as_str).unwrap_or("");
+            let asset = o.get("mimir_asset_name").and_then(Value::as_str);
+            let mut out = json!({ "capture_key": crate::push::compose_capture_key(target, rel, asset) });
+            if let Some(pl) = o.get("playlist").and_then(Value::as_str) {
+                let master = crate::push::parse_master_playlist(pl);
+                out["master"] = json!({
+                    "variant_uris": master.variant_uris,
+                    "media_uris": master.media_uris,
+                    "is_master": master.is_master,
+                });
+                if let Some(line) = o.get("segment_line").and_then(Value::as_str) {
+                    out["segment_prefix_bytes"] = json!(crate::push::find_segment_bytes_to_push(pl.as_bytes(), line));
+                }
+            }
+            if let Some(xml) = o.get("mpd").and_then(Value::as_str) {
+                out["mpd_template"] = match crate::push::parse_mpd_segment_template(xml) {
+                    Some((init, media)) => json!({"initialization": init, "media": media}),
+                    None => Value::Null,
+                };
+                if let Some(present) = o.get("present_numbers").and_then(Value::as_array) {
+                    let nums: Vec<u64> = present.iter().filter_map(Value::as_u64).collect();
+                    out["mpd_planned_numbers"] = json!(crate::push::plan_mpd_numbers(&nums, 2, 1));
+                }
+            }
+            (200, out)
+        }
+
         // ---------------- Capture hardware bridge (avio) ----------------
         ("GET", ["api", "hardware"]) => {
             let caps = hardware::capabilities();
@@ -1879,7 +1968,9 @@ mod tests {
             "/api/mimir", "/api/mimir/start", "/api/mimir/emit", "/api/mimir/stop",
             "/api/stores/{name}/usage", "/api/schedule/plan", "/api/schedule/tick",
             "/api/workflows", "/api/workflows/{id}", "/api/workflows/{id}/run",
-            "/api/source-types", "/api/hardware", "/api/hardware/devices", "/api/hardware/record", "/api/openapi.json",
+            "/api/source-types", "/api/hardware", "/api/hardware/devices", "/api/hardware/record",
+            "/api/tape/stitch", "/api/pipeline/plan", "/api/mimir/gop-plan", "/api/push/plan",
+            "/api/openapi.json",
         ] {
             assert!(body["paths"].get(path).is_some(), "openapi missing {path}");
         }

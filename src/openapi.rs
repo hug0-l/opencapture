@@ -815,6 +815,63 @@ pub fn document() -> Value {
                     }
                 }
             },
+            "/api/tape/stitch": {
+                "post": {
+                    "summary": "Stitch clips in slice order with ffmpeg concat (stream copy) into one output file",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["clips", "out"],
+                        "properties": {
+                            "clips": { "type": "array", "items": { "type": "string" } },
+                            "out": { "type": "string" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Stitched file report ({ok, out, size_bytes, clip_count})"),
+                        "400": json_response("Invalid request or missing clip"),
+                        "502": json_response("ffmpeg failed")
+                    }
+                }
+            },
+            "/api/pipeline/plan": {
+                "post": {
+                    "summary": "Ordered pipeline stage graph with converter de-duplication",
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "properties": {
+                            "source": { "type": "string" },
+                            "outputs": { "type": "array", "items": { "type": "object" } }
+                        }
+                    })),
+                    "responses": { "200": json_response("Stage graph") }
+                }
+            },
+            "/api/mimir/gop-plan": {
+                "post": {
+                    "summary": "Mimir GOP sizing (round + single +/-1 nudge)",
+                    "requestBody": json_body_schema(false, json!({ "type": "object" })),
+                    "responses": { "200": json_response("GOP plan ({gops_adjusted, gop_len, segment_duration_secs})") }
+                }
+            },
+            "/api/push/plan": {
+                "post": {
+                    "summary": "CapturePush plan helpers: key composition, master/media playlist parse, prefix byte offset, MPD numbers",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["target_path", "rel_path"],
+                        "properties": {
+                            "target_path": { "type": "string" },
+                            "rel_path": { "type": "string" },
+                            "mimir_asset_name": { "type": "string" },
+                            "playlist": { "type": "string" },
+                            "segment_line": { "type": "string" },
+                            "mpd": { "type": "string" },
+                            "present_numbers": { "type": "array", "items": { "type": "integer" } }
+                        }
+                    })),
+                    "responses": { "200": json_response("Push plan") }
+                }
+            },
             "/api/openapi.json": {
                 "get": {
                     "summary": "This OpenAPI 3.1 document",
@@ -871,6 +928,10 @@ mod tests {
         ("/api/hardware", &["get"]),
         ("/api/hardware/devices", &["get"]),
         ("/api/hardware/record", &["post"]),
+        ("/api/tape/stitch", &["post"]),
+        ("/api/pipeline/plan", &["post"]),
+        ("/api/mimir/gop-plan", &["post"]),
+        ("/api/push/plan", &["post"]),
         ("/api/openapi.json", &["get"]),
     ];
 
@@ -881,7 +942,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 42);
+        assert_eq!(EXPECTED.len(), 46);
     }
 
     #[test]
