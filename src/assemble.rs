@@ -278,9 +278,9 @@ pub fn render_segments_with_options(
             RenderSegment::Canvas { .. } => probes.push(None),
         }
     }
-    let codec = opts.codec.clone().unwrap_or_else(|| "h264".into());
+    let codec = crate::hwaccel::requested_codec(opts).unwrap_or_else(|| "h264".into());
     let (mut encoder, mut hardware, mut vendor) = crate::hwaccel::resolve_encoder(&codec, opts)?;
-    let _slot = crate::hwaccel::acquire_job_slot(crate::hwaccel::max_jobs());
+    let _slot = crate::hwaccel::acquire_job(&encoder, opts.threads, None)?;
     let mut filters: Vec<String> = Vec::new();
     let mut concat_inputs = String::new();
     let mut expected = 0.0f64;
@@ -357,6 +357,11 @@ pub fn render_segments_with_options(
         }
         cmd.arg("-filter_complex").arg(filters.join(";"));
         cmd.args(["-map", "[vout]", "-map", "[aout]", "-c:v", encoder]);
+        if hardware {
+            for arg in opts.encoder_args(encoder)? {
+                cmd.arg(arg);
+            }
+        }
         if !hardware && (encoder == "libx264" || encoder == "libx265") {
             cmd.args(["-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p"]);
         }
@@ -405,6 +410,8 @@ pub fn render_segments_with_options(
         "threads": opts.threads,
         "filter_threads": opts.filter_threads,
         "low_priority": opts.low_priority,
+        "prefer": opts.prefer,
+        "device": opts.device,
     }))
 }
 

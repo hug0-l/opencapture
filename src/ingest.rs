@@ -45,12 +45,19 @@ pub fn record_input_with_options(
     }
     let codec_choice = if copy {
         None
-    } else if let Some(codec) = opts.codec.as_deref() {
-        Some((codec.to_string(), crate::hwaccel::resolve_encoder(codec, opts)?))
+    } else if let Some(codec) = crate::hwaccel::requested_codec(opts) {
+        Some((codec.clone(), crate::hwaccel::resolve_encoder(&codec, opts)?))
     } else {
         None
     };
-    let _slot = crate::hwaccel::acquire_job_slot(crate::hwaccel::max_jobs());
+    let capacity_label = if copy {
+        "copy".to_string()
+    } else if let Some((_, (enc, _, _))) = &codec_choice {
+        enc.clone()
+    } else {
+        "mpeg2video".to_string()
+    };
+    let _slot = crate::hwaccel::acquire_job(&capacity_label, opts.threads, None)?;
     let build_and_run = |encoder: Option<&str>, hardware: bool| -> Result<(), String> {
         let mut cmd = Command::new(crate::hwaccel::ffmpeg_bin());
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
@@ -66,7 +73,13 @@ pub fn record_input_with_options(
         if copy {
             cmd.args(["-c", "copy"]);
         } else if let Some(enc) = encoder {
-            cmd.args(["-c:v", enc, "-c:a", "mp2"]);
+            cmd.args(["-c:v", enc]);
+            if hardware {
+                for arg in opts.encoder_args(enc)? {
+                    cmd.arg(arg);
+                }
+            }
+            cmd.args(["-c:a", "mp2"]);
             if !hardware && (enc == "libx264" || enc == "libx265") {
                 cmd.args(["-preset", "veryfast", "-pix_fmt", "yuv420p"]);
             }
@@ -142,6 +155,7 @@ pub struct IngestProcess {
     pub encoder: String,
     pub hardware: bool,
     pub vendor: String,
+    permit: crate::hwaccel::JobPermit,
     child: std::process::Child,
 }
 
@@ -172,11 +186,19 @@ impl IngestProcess {
         }
         let codec_choice = if copy {
             None
-        } else if let Some(codec) = opts.codec.as_deref() {
-            Some((codec.to_string(), crate::hwaccel::resolve_encoder(codec, opts)?))
+        } else if let Some(codec) = crate::hwaccel::requested_codec(opts) {
+            Some((codec.clone(), crate::hwaccel::resolve_encoder(&codec, opts)?))
         } else {
             None
         };
+        let capacity_label = if copy {
+            "copy".to_string()
+        } else if let Some((_, (enc, _, _))) = &codec_choice {
+            enc.clone()
+        } else {
+            "mpeg2video".to_string()
+        };
+        let permit = crate::hwaccel::acquire_job(&capacity_label, opts.threads, None)?;
         let spawn_once = |enc: Option<&str>, hw: bool| -> Result<(std::process::Child, String, bool, String), String> {
             let mut cmd = Command::new(crate::hwaccel::ffmpeg_bin());
             cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
@@ -196,7 +218,13 @@ impl IngestProcess {
                 cmd.args(["-c", "copy"]);
                 enc_name = "copy".to_string();
             } else if let Some(enc) = enc {
-                cmd.args(["-c:v", enc, "-c:a", "mp2"]);
+                cmd.args(["-c:v", enc]);
+                if hw {
+                    for arg in opts.encoder_args(enc)? {
+                        cmd.arg(arg);
+                    }
+                }
+                cmd.args(["-c:a", "mp2"]);
                 if !hw && (enc == "libx264" || enc == "libx265") {
                     cmd.args(["-preset", "veryfast", "-pix_fmt", "yuv420p"]);
                 }
@@ -249,7 +277,7 @@ impl IngestProcess {
             }
         }
         let pid = child.id();
-        Ok(Self { channel_id, input: input.to_string(), out: out.to_path_buf(), pid, encoder, hardware, vendor, child })
+        Ok(Self { channel_id, input: input.to_string(), out: out.to_path_buf(), pid, encoder, hardware, vendor, permit, child })
     }
 
     pub fn is_running(&mut self) -> bool {

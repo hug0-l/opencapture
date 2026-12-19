@@ -59,9 +59,9 @@ pub fn record_mimir_with_options(
     }
     // 2) webproxy segments: scaled/transcoded 640x360 H.264 + AAC, aligned on 2 s GOPs.
     let proxy_pattern = out_dir.join("webproxy.%06d.ts");
-    let codec = opts.codec.clone().unwrap_or_else(|| "h264".into());
+    let codec = crate::hwaccel::requested_codec(opts).unwrap_or_else(|| "h264".into());
     let (mut encoder, mut hardware, mut vendor) = crate::hwaccel::resolve_encoder(&codec, opts)?;
-    let _slot = crate::hwaccel::acquire_job_slot(crate::hwaccel::max_jobs());
+    let _slot = crate::hwaccel::acquire_job(&encoder, opts.threads, None)?;
     let run_proxy = |encoder: &str, hardware: bool| -> Result<(), String> {
         let mut cmd = Command::new(ffmpeg());
         cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
@@ -74,6 +74,11 @@ pub fn record_mimir_with_options(
             "-vf", "scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1",
             "-c:v", encoder,
         ]);
+        if hardware {
+            for arg in opts.encoder_args(encoder)? {
+                cmd.arg(arg);
+            }
+        }
         if !hardware && (encoder == "libx264" || encoder == "libx265") {
             cmd.args(["-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p"]);
         }
@@ -164,6 +169,8 @@ pub fn record_mimir_with_options(
         "threads": opts.threads,
         "filter_threads": opts.filter_threads,
         "low_priority": opts.low_priority,
+        "prefer": opts.prefer,
+        "device": opts.device,
     }))
 }
 

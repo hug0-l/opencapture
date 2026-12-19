@@ -266,20 +266,27 @@ mock (`push_daemon`), and filter-graph clip trim/concat/canvas renders (`assembl
 
 - `GET /api/hwaccel` and `GET /api/hwaccel/probe` report the selected encoder per codec
   (`h264`/`hevc`/`av1`), listed hardware encoders (Intel QSV, AMD AMF, NVIDIA NVENC, Microsoft MF,
-  VAAPI) with active-probe usability, and the resource policy (`threads`, `filter_threads`,
-  `low_priority`).
+  VAAPI) with active-probe usability, per-codec `choices` (CPU + usable hardware encoders), and a
+  live `capacity` snapshot (limits, active jobs/threads, CPU load, memory headroom, optional NVIDIA
+  GPU utilization).
 - Capture encode paths accept optional policy fields (top-level or inside an `encode` object):
-  `codec` (`h264`/`hevc`/`av1`; omit or `mpeg2`/`copy` for the legacy path), `prefer`
-  (`auto`/`nvidia`/`amd`/`intel`/`microsoft`/`vaapi`/`cpu`), `force_gpu`, `threads`,
-  `filter_threads`, `bitrate`, `low_priority`.
+  `codec` (`h264`/`hevc`/`av1`; omit or `mpeg2`/`copy` for the legacy path), `prefer` (vendor or
+  comma-separated/array order), explicit `encoder`, `device`/`gpu` (NVENC GPU index), `force_gpu`,
+  `threads`, `filter_threads`, `bitrate`, `low_priority`.
   - `POST /api/ingest/capture` and `POST /api/ingest/worker` (`action: "start"`) use them for the
     ffmpeg capture encode.
   - `POST /api/mimir/start` and `/api/mimir/record` use them for the 640x360 webproxy rendition
     (the pipeline snapshot returns `encoder`, `hardware`, `vendor`).
   - `POST /api/assemble/render` uses them for the sub-clip concat render.
-- `force_gpu: true` fails (HTTP 400) when no usable hardware encoder matches, rather than silently
-  using the CPU. Without it, hardware init/runtime failures fall back to the CPU encoder. One-shot
-  capture/assemble/webproxy jobs are bounded by a global semaphore (`OC_HWACCEL_MAX_JOBS`, default
-  1), ffmpeg receives `-threads`/`-filter_threads` (defaults: half the logical CPUs clamped to
-  `1..=4`, filter threads 1; env `OC_ENCODE_THREADS` / `OC_FILTER_THREADS`) and runs at Windows
-  below-normal priority unless `OC_ENCODE_LOW_PRIORITY=0`.
+- `force_gpu: true` fails when no usable hardware encoder matches, rather than silently using the
+  CPU. Without it, hardware init/runtime failures fall back to the CPU encoder. One-shot
+  capture/assemble/webproxy jobs and channel ingest workers hold a capacity permit: requests are
+  admitted only when CPU load is within 70%, free memory is above the 512 MB reserve, optional GPU
+  utilization is within 85%, total jobs are below `clamp(cpus/4, 1, 4)`, hardware sessions per
+  encoder are below 2, and requested threads fit the CPU thread budget. Waiting is bounded by
+  `OC_HWACCEL_QUEUE_WAIT_MS` (30000 ms default); over-capacity requests return HTTP 429 with a
+  `capacity:` error, and excessive thread requests are rejected immediately. Overrides:
+  `OC_HWACCEL_MAX_JOBS`, `OC_HWACCEL_MAX_ENCODER_JOBS`, `OC_HWACCEL_MAX_CPU_PERCENT`,
+  `OC_HWACCEL_MAX_GPU_PERCENT`, `OC_HWACCEL_MIN_FREE_MEMORY_MB`, `OC_HWACCEL_QUEUE_WAIT_MS`,
+  `OC_ENCODE_THREADS`, `OC_FILTER_THREADS`. ffmpeg runs at Windows below-normal priority unless
+  `OC_ENCODE_LOW_PRIORITY=0`.

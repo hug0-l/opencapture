@@ -465,7 +465,10 @@ fn parse_encode_options(
         };
     }
     let mut policy = serde_json::Map::new();
-    for key in ["codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate", "low_priority"] {
+    for key in [
+        "codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate",
+        "low_priority", "encoder", "device", "gpu",
+    ] {
         if let Some(v) = o.get(key) {
             policy.insert(key.to_string(), v.clone());
         }
@@ -642,7 +645,10 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     };
                     match start_channel_worker_with_options(engine.instance_id, cid, input, &out, seconds, copy, &encode_opts) {
                         Ok(snapshot) => (200, json!({"ok": true, "worker": snapshot})),
-                        Err(e) => (400, json!({"error": e})),
+                        Err(e) => {
+                            let status = if e.starts_with("capacity:") { 429 } else { 400 };
+                            (status, json!({"error": e}))
+                        }
                     }
                 }
                 "stop" => {
@@ -686,7 +692,10 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             };
             match crate::ingest::record_input_with_options(input, std::path::Path::new(out), seconds, copy, &encode_opts) {
                 Ok(report) => (200, report),
-                Err(e) => (400, json!({"error": e})),
+                Err(e) => {
+                    let status = if e.starts_with("capacity:") { 429 } else { 400 };
+                    (status, json!({"error": e}))
+                }
             }
         }
         ("POST", ["api", "tape", "stitch"]) => {
@@ -725,7 +734,13 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             match crate::assemble::render_segments_with_options(&segments, &out, &encode_opts) {
                 Ok(report) => (200, report),
                 Err(e) => {
-                    let status = if e.contains("not found") || e.contains("requires at least") || e.contains("empty") { 400 } else { 502 };
+                    let status = if e.starts_with("capacity:") {
+                        429
+                    } else if e.contains("not found") || e.contains("requires at least") || e.contains("empty") {
+                        400
+                    } else {
+                        502
+                    };
                     (status, json!({"error": e}))
                 }
             }
@@ -772,7 +787,10 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             };
             match crate::mimir_exec::record_mimir_with_options(std::path::Path::new(source), &out_dir, base, &encode_opts) {
                 Ok(report) => (200, report),
-                Err(e) => (400, json!({"error": e})),
+                Err(e) => {
+                    let status = if e.starts_with("capacity:") { 429 } else { 400 };
+                    (status, json!({"error": e}))
+                }
             }
         }
         ("POST", ["api", "mimir", "gop-plan"]) => {
@@ -1659,7 +1677,10 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 };
                 match crate::mimir_exec::record_mimir_with_options(std::path::Path::new(source), &out_dir, &base_name, &encode_opts) {
                     Ok(report) => real_report = Some(report),
-                    Err(e) => return (400, json!({"error": e})),
+                    Err(e) => {
+                        let status = if e.starts_with("capacity:") { 429 } else { 400 };
+                        return (status, json!({"error": e}));
+                    }
                 }
             }
             engine.mimir_real_base = engine.mimir.next_index;
