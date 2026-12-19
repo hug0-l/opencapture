@@ -390,6 +390,12 @@ fn parse_trap_event_fields(
     })
 }
 
+fn channel_ingest_workers() -> &'static std::sync::Mutex<std::collections::BTreeMap<u32, crate::ingest::IngestProcess>> {
+    static WORKERS: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<u32, crate::ingest::IngestProcess>>> =
+        std::sync::OnceLock::new();
+    WORKERS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
 /// Route a request without a body (GET/DELETE convenience).
 pub fn route(engine: &mut CaptureEngine, method: &str, path: &str) -> (u16, Value) {
     route_with_body(engine, method, path, "")
@@ -425,6 +431,48 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
         }
 
         // ---------------- Study-derived planning / media helpers ----------------
+        ("POST", ["api", "ingest", "worker"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
+            let action = o.get("action").and_then(Value::as_str).unwrap_or("");
+            let channel = o.get("channel_id").and_then(Value::as_u64).map(|v| v as u32);
+            match action {
+                "start" => {
+                    let Some(cid) = channel else { return (400, json!({"error": "channel_id is required"})); };
+                    let Some(input) = o.get("input").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+                        return (400, json!({"error": "input is required"}));
+                    };
+                    let out = match o.get("out").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                        Some(p) => std::path::PathBuf::from(p.trim()),
+                        None => std::path::PathBuf::from("data").join("captures").join(format!("channel-{cid}.ts")),
+                    };
+                    let seconds = o.get("seconds").and_then(Value::as_f64);
+                    let copy = o.get("copy").and_then(Value::as_bool).unwrap_or(true);
+                    let mut guard = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(mut old) = guard.remove(&cid) { old.stop(); }
+                    match crate::ingest::IngestProcess::start(cid, input, &out, seconds, copy) {
+                        Ok(mut worker) => {
+                            let snapshot = worker.to_json();
+                            guard.insert(cid, worker);
+                            (200, json!({"ok": true, "worker": snapshot}))
+                        }
+                        Err(e) => (400, json!({"error": e})),
+                    }
+                }
+                "stop" => {
+                    let Some(cid) = channel else { return (400, json!({"error": "channel_id is required"})); };
+                    let mut guard = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner());
+                    let stopped = match guard.remove(&cid) { Some(mut w) => { w.stop(); true }, None => false };
+                    (200, json!({"ok": true, "stopped": stopped}))
+                }
+                "status" => {
+                    let mut guard = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner());
+                    let workers: Vec<Value> = guard.values_mut().map(|w| w.to_json()).collect();
+                    (200, json!({"workers": workers, "count": workers.len()}))
+                }
+                other => (400, json!({"error": format!("unknown ingest worker action '{other}'")})),
+            }
+        }
         ("POST", ["api", "ingest", "capture"]) => {
             let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
             let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
@@ -1709,16 +1757,35 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             if engine.channel(cid).is_none() { return (404, json!({"error": "channel not found"})); }
             let res = match *action {
                 "record" => {
+                    let raw_body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
                     let opts = match record_options(body) { Ok(o) => o, Err(e) => return e };
                     if let Err(e) = crate::workflow::plan_record(&opts, crate::workflow::now_seconds_of_day()) {
                         return (400, json!({"error": e}));
                     }
                     engine.start_channel_recording(cid, &opts).map(|jid| {
                         let job = engine.job(jid).cloned();
+                        let mut worker_snapshot: Option<Value> = None;
+                        if let Some(input) = raw_body.get("input").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                            let out = match raw_body.get("out").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                                Some(p) => std::path::PathBuf::from(p.trim()),
+                                None => std::path::PathBuf::from("data").join("captures").join(format!("channel-{cid}.ts")),
+                            };
+                            let seconds = raw_body.get("seconds").and_then(Value::as_f64);
+                            let copy = raw_body.get("copy").and_then(Value::as_bool).unwrap_or(true);
+                            let mut guard = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(mut old) = guard.remove(&cid) { old.stop(); }
+                            if let Ok(mut worker) = crate::ingest::IngestProcess::start(cid, input, &out, seconds, copy) {
+                                worker_snapshot = Some(worker.to_json());
+                                guard.insert(cid, worker);
+                            }
+                        }
                         let mut out = json!({
                             "ok": true, "job": jid,
                             "state": engine.channel(cid).unwrap().state.as_str(),
                         });
+                        if let Some(w) = worker_snapshot {
+                            out["ingest"] = w;
+                        }
                         if let Some(j) = job {
                             out["base_name"] = json!(j.base_name);
                             out["timed"] = json!(j.timed);
@@ -1740,8 +1807,18 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                         .unwrap_or_default();
                     engine.queue_job(cid, &base).map(|jid| json!({"ok": true, "job": jid, "state": engine.channel(cid).unwrap().state.as_str()}))
                 }
-                "stop" => engine.stop_channel(cid).map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str()})),
-                "complete" => engine.complete_channel(cid).map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str()})),
+                "stop" => {
+                    if let Some(mut w) = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner()).remove(&cid) {
+                        w.stop();
+                    }
+                    engine.stop_channel(cid).map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str()}))
+                }
+                "complete" => {
+                    if let Some(mut w) = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner()).remove(&cid) {
+                        w.stop();
+                    }
+                    engine.complete_channel(cid).map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str()}))
+                }
                 "reset" => engine.reset_channel(cid).map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str()})),
                 _ => return (404, json!({"error": "unknown action"})),
             };

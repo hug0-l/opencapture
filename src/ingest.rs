@@ -65,6 +65,78 @@ pub fn record_input(input: &str, out: &Path, seconds: f64, copy: bool) -> Result
     }))
 }
 
+/// Background capture process used by channel recording hooks.
+#[derive(Debug)]
+pub struct IngestProcess {
+    pub channel_id: u32,
+    pub input: String,
+    pub out: std::path::PathBuf,
+    pub pid: u32,
+    child: std::process::Child,
+}
+
+impl IngestProcess {
+    pub fn start(channel_id: u32, input: &str, out: &Path, seconds: Option<f64>, copy: bool) -> Result<Self, String> {
+        let input = input.trim();
+        if input.is_empty() {
+            return Err("input is required".into());
+        }
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+        }
+        let mut cmd = Command::new(ffmpeg());
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+        if let Some(spec) = input.strip_prefix("lavfi:") {
+            cmd.args(["-re", "-f", "lavfi", "-i", spec]);
+        } else {
+            cmd.args(["-re", "-i", input]);
+        }
+        if let Some(s) = seconds {
+            cmd.arg("-t").arg(format!("{s}"));
+        }
+        if copy {
+            cmd.args(["-c", "copy"]);
+        } else {
+            cmd.args(["-c:v", "mpeg2video", "-c:a", "mp2"]);
+        }
+        cmd.args(["-f", "mpegts", "-flush_packets", "1"]).arg(out);
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let child = cmd.spawn().map_err(|e| format!("spawn ffmpeg: {e}"))?;
+        Ok(Self { channel_id, input: input.to_string(), out: out.to_path_buf(), pid: child.id(), child })
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    pub fn to_json(&mut self) -> Value {
+        let size = std::fs::metadata(&self.out).map(|m| m.len()).unwrap_or(0);
+        json!({
+            "channel_id": self.channel_id,
+            "input": self.input,
+            "out": self.out.display().to_string(),
+            "pid": self.pid,
+            "running": self.is_running(),
+            "size_bytes": size,
+        })
+    }
+}
+
+impl Drop for IngestProcess {
+    fn drop(&mut self) {
+        if self.is_running() {
+            self.stop();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
