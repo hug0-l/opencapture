@@ -13,7 +13,7 @@ use crate::rules;
 use crate::schedule;
 use crate::settings::Settings;
 use crate::sources::Source;
-use crate::storage::LiveStore;
+use crate::storage::{self, LiveStore, PurgePolicy, StoreCleanupStats};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriggerKind { Manual, Dai, RecurringSegment, CalDav, WebService }
@@ -102,6 +102,8 @@ pub struct Channel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub id: u64,
+    /// Unix epoch seconds at which the job was created (0 = unknown; such jobs never expire).
+    pub created_secs: u64,
     pub channel_id: u32,
     pub base_name: String,
     pub state: ChannelState,
@@ -128,6 +130,7 @@ impl Job {
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id,
+            "created_secs": self.created_secs,
             "channel_id": self.channel_id,
             "base_name": self.base_name,
             "state": self.state.as_str(),
@@ -239,6 +242,20 @@ pub fn unix_now_secs() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// Whole Unix epoch seconds used as a job's creation time (drives Live Store expiry).
+pub fn job_created_secs() -> u64 {
+    unix_now_secs().max(0.0).floor() as u64
+}
+
+/// Optional per-request overrides for a Live Store cleanup run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StoreCleanupOverrides {
+    pub batch_limit: Option<u32>,
+    pub purge_policy: Option<PurgePolicy>,
+    pub job_expiry_hours: Option<u32>,
+    pub dry_run: bool,
 }
 
 /// Record request options accepted by `POST /api/channels/{id}/record`.
@@ -462,6 +479,13 @@ pub struct CaptureEngine {
     pub stores: Vec<LiveStore>,
     /// Operator-reported disk usage (%) per Live Store name (drives `disk_state`).
     pub store_usage: BTreeMap<String, f32>,
+    /// Persisted cleanup counters/history per Live Store name.
+    pub store_cleanup: BTreeMap<String, StoreCleanupStats>,
+    /// Persisted trigger definitions (`/api/triggers`).
+    pub triggers: Vec<crate::triggers::CaptureTrigger>,
+    /// Runtime stateful DAI engines keyed by trigger id (not persisted).
+    pub(crate) trigger_dai: BTreeMap<u32, crate::dai::DaiTrigger>,
+    pub(crate) next_trigger: u32,
     /// Group Portal groups created through `/api/groups`.
     pub groups: Vec<Group>,
     /// Persisted console settings (`/api/settings`).
@@ -497,6 +521,10 @@ impl Default for CaptureEngine {
             source_defs: Vec::new(),
             stores: Vec::new(),
             store_usage: BTreeMap::new(),
+            store_cleanup: BTreeMap::new(),
+            triggers: Vec::new(),
+            trigger_dai: BTreeMap::new(),
+            next_trigger: 0,
             groups: Vec::new(),
             settings: Settings::default(),
             mimir: crate::mimir_writer::MimirWriter::default(),
@@ -550,11 +578,25 @@ impl CaptureEngine {
         })).collect();
         let jobs: Vec<Value> = self.jobs.iter().map(|j| j.to_json()).collect();
         let workflows: Vec<Value> = self.workflows.iter().map(|w| w.to_json()).collect();
+        let stores: Vec<Value> = self.stores.iter().map(|s| {
+            let mut v = s.to_json();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("used_pct".into(), json!(self.store_usage.get(&s.name).copied().unwrap_or(0.0)));
+            }
+            v
+        }).collect();
+        let store_cleanup: serde_json::Map<String, Value> = self.store_cleanup.iter()
+            .map(|(name, stats)| (name.clone(), stats.to_json()))
+            .collect();
+        let triggers: Vec<Value> = self.triggers.iter().map(|t| t.to_json()).collect();
         json!({
             "version": 1,
             "channels": channels,
             "jobs": jobs,
             "workflows": workflows,
+            "stores": stores,
+            "store_cleanup": Value::Object(store_cleanup),
+            "triggers": triggers,
             "console": self.console.snapshot_json(),
             "next_ids": {
                 "channel": self.next_id,
@@ -562,6 +604,7 @@ impl CaptureEngine {
                 "workflow": self.next_workflow,
                 "source_def": self.next_source_def,
                 "group": self.next_group,
+                "trigger": self.next_trigger,
             },
         })
     }
@@ -622,6 +665,7 @@ impl CaptureEngine {
             let opt_str = |key: &str| jo.get(key).and_then(Value::as_str).map(str::to_string);
             next.jobs.push(Job {
                 id,
+                created_secs: jo.get("created_secs").and_then(Value::as_u64).unwrap_or(0),
                 channel_id,
                 base_name: jo.get("base_name").and_then(Value::as_str).unwrap_or("").to_string(),
                 state,
@@ -639,12 +683,53 @@ impl CaptureEngine {
             });
             next.next_job = next.next_job.max(id);
         }
+        for sv in arr("stores")? {
+            let store = LiveStore::from_json(&sv).map_err(|e| format!("snapshot store: {e}"))?;
+            if next.stores.iter().any(|s| s.name == store.name) {
+                return Err(format!("snapshot duplicate live store name '{}'", store.name));
+            }
+            let used = match sv.get("used_pct") {
+                None | Some(Value::Null) => 0.0f32,
+                Some(v) => v.as_f64().map(storage::validate_used_pct)
+                    .ok_or_else(|| "snapshot store used_pct must be a number between 0 and 100".to_string())??,
+            };
+            next.store_usage.insert(store.name.clone(), used);
+            next.stores.push(store);
+        }
+        if let Some(cleanup) = o.get("store_cleanup") {
+            if !cleanup.is_null() {
+                let map = cleanup.as_object().ok_or_else(|| "engine snapshot store_cleanup must be an object".to_string())?;
+                for (name, stats_v) in map {
+                    let stats = StoreCleanupStats::from_json(stats_v)
+                        .map_err(|e| format!("snapshot store_cleanup[{name}]: {e}"))?;
+                    next.store_cleanup.insert(name.clone(), stats);
+                }
+            }
+        }
+        for tv in arr("triggers")? {
+            let trigger = crate::triggers::CaptureTrigger::from_json(&tv)
+                .map_err(|e| format!("snapshot trigger: {e}"))?;
+            if next.triggers.iter().any(|t| t.id == trigger.id) {
+                return Err(format!("snapshot duplicate trigger id {}", trigger.id));
+            }
+            if next.triggers.iter().any(|t| t.name == trigger.name) {
+                return Err(format!("snapshot duplicate trigger name '{}'", trigger.name));
+            }
+            crate::triggers::check_trigger_conflicts(&next.triggers, &trigger)
+                .map_err(|e| format!("snapshot trigger: {e}"))?;
+            if next.channel(trigger.channel_id).is_none() {
+                return Err(format!("snapshot trigger '{}' references unknown channel {}", trigger.name, trigger.channel_id));
+            }
+            next.next_trigger = next.next_trigger.max(trigger.id);
+            next.triggers.push(trigger);
+        }
         if let Some(ids) = o.get("next_ids").and_then(Value::as_object) {
             if let Some(n) = ids.get("channel").and_then(Value::as_u64) { next.next_id = next.next_id.max(n as u32); }
             if let Some(n) = ids.get("job").and_then(Value::as_u64) { next.next_job = next.next_job.max(n); }
             if let Some(n) = ids.get("workflow").and_then(Value::as_u64) { next.next_workflow = next.next_workflow.max(n as u32); }
             if let Some(n) = ids.get("source_def").and_then(Value::as_u64) { next.next_source_def = next.next_source_def.max(n as u32); }
             if let Some(n) = ids.get("group").and_then(Value::as_u64) { next.next_group = next.next_group.max(n as u32); }
+            if let Some(n) = ids.get("trigger").and_then(Value::as_u64) { next.next_trigger = next.next_trigger.max(n as u32); }
         }
         *self = next;
         Ok(())
@@ -707,6 +792,152 @@ impl CaptureEngine {
 
     pub fn store(&self, name: &str) -> Option<&LiveStore> {
         self.stores.iter().find(|s| s.name == name)
+    }
+
+    pub fn store_mut(&mut self, name: &str) -> Option<&mut LiveStore> {
+        self.stores.iter_mut().find(|s| s.name == name)
+    }
+
+    /// Allocate the next persisted trigger id.
+    pub fn alloc_trigger_id(&mut self) -> u32 {
+        self.next_trigger += 1;
+        self.next_trigger
+    }
+
+    /// Run one bounded Live Store cleanup (job-record purge) over terminal (Complete/Failed)
+    /// jobs with a known `created_secs`.  Expired jobs are selected oldest-first per the
+    /// effective expiry (store override or global settings `job_expiry_hours`, 0 disables);
+    /// `OldestFirst` additionally purges the oldest remaining terminal jobs while the store's
+    /// reported disk state is Critical, never exceeding `batch_limit` (1..=1000).  With
+    /// `dry_run` nothing is removed and stats stay untouched; real runs record a cleanup
+    /// history entry (bounded to `storage::MAX_CLEANUP_HISTORY`) for manual runs or when at
+    /// least one job was purged.
+    pub fn run_store_cleanup(
+        &mut self,
+        name: &str,
+        mode: &str,
+        now_secs: u64,
+        ov: &StoreCleanupOverrides,
+    ) -> Result<Value, String> {
+        let Some(store) = self.store(name).cloned() else {
+            return Err("live store not found".to_string());
+        };
+        let policy = ov.purge_policy.unwrap_or(store.policy.purge_policy);
+        let limit = ov.batch_limit.unwrap_or(store.policy.cleanup_batch_limit);
+        if limit == 0 || limit > storage::MAX_CLEANUP_BATCH_LIMIT {
+            return Err(format!("batch_limit must be 1..={}", storage::MAX_CLEANUP_BATCH_LIMIT));
+        }
+        let effective_expiry = ov.job_expiry_hours.unwrap_or_else(|| {
+            storage::effective_expiry_hours(&store.policy, self.settings.job_expiry_hours)
+        });
+        if effective_expiry > storage::MAX_STORE_EXPIRY_HOURS {
+            return Err(format!(
+                "job_expiry_hours must be 0..={}",
+                storage::MAX_STORE_EXPIRY_HOURS
+            ));
+        }
+        let warn = self.settings.warn_pct;
+        let critical_pct = self.settings.critical_pct;
+        let used = self.store_usage.get(name).copied().unwrap_or(0.0);
+        let disk = storage::disk_state(used, warn, critical_pct);
+        let critical = disk == storage::DiskState::Critical;
+        let is_terminal = |j: &Job| matches!(j.state, ChannelState::Complete | ChannelState::Failed);
+        let terminal_before = self.jobs.iter().filter(|j| is_terminal(j)).count();
+        let terminal: Vec<(u64, u64)> = self.jobs.iter().filter(|j| is_terminal(j)).map(|j| (j.id, j.created_secs)).collect();
+        let candidates = storage::select_cleanup_jobs(
+            &terminal, now_secs, effective_expiry, policy, critical, limit as usize,
+        );
+        let ids: Vec<u64> = candidates.iter().map(|c| c.job_id).collect();
+        let expired_count = candidates.iter().filter(|c| c.expired).count();
+        let pressure_count = candidates.len() - expired_count;
+        let mut purged = 0usize;
+        let mut expired_purged = 0usize;
+        let mut pressure_purged = 0usize;
+        if !ov.dry_run {
+            purged = ids.len();
+            expired_purged = expired_count;
+            pressure_purged = pressure_count;
+            if purged > 0 {
+                self.jobs.retain(|j| !ids.contains(&j.id));
+            }
+        }
+        let remaining_terminal = self.jobs.iter().filter(|j| is_terminal(j)).count();
+        let record = !ov.dry_run && (mode == "manual" || purged > 0);
+        let run = storage::CleanupRun {
+            at_secs: now_secs,
+            mode: mode.to_string(),
+            purged,
+            expired_purged,
+            pressure_purged,
+            remaining_terminal,
+            batch_limit: limit,
+            disk_state: disk.as_str().to_string(),
+        };
+        if record {
+            let stats = self.store_cleanup.entry(name.to_string()).or_default();
+            stats.total_runs += 1;
+            stats.total_purged += purged as u64;
+            stats.last_cleanup_secs = Some(now_secs);
+            stats.last_purged_jobs = purged;
+            stats.history.insert(0, run.clone());
+            stats.history.truncate(storage::MAX_CLEANUP_HISTORY);
+        }
+        let stats_json = self.store_cleanup.get(name).cloned().unwrap_or_default().to_json();
+        Ok(json!({
+            "ok": true,
+            "name": name,
+            "mode": mode,
+            "dry_run": ov.dry_run,
+            "now_secs": now_secs,
+            "used_pct": used,
+            "disk_state": disk.as_str(),
+            "critical": critical,
+            "global_job_expiry_hours": self.settings.job_expiry_hours,
+            "policy_job_expiry_hours": store.policy.job_expiry_hours,
+            "effective_expiry_hours": effective_expiry,
+            "auto_cleanup": store.policy.auto_cleanup,
+            "purge_policy": policy.as_str(),
+            "batch_limit": limit,
+            "candidates": candidates.iter().map(|c| json!({
+                "job_id": c.job_id,
+                "created_secs": c.created_secs,
+                "expired": c.expired,
+            })).collect::<Vec<_>>(),
+            "job_ids": ids,
+            "purged": purged,
+            "expired_purged": expired_purged,
+            "pressure_purged": pressure_purged,
+            "expired_candidates": expired_count,
+            "pressure_candidates": pressure_count,
+            "terminal_before": terminal_before,
+            "remaining_terminal": remaining_terminal,
+            "recorded": record,
+            "run": if record { run.to_json() } else { Value::Null },
+            "stats": stats_json,
+        }))
+    }
+
+    /// Automatic cleanup pass for enabled stores with `policy.auto_cleanup` enabled.  Auto
+    /// runs that purge nothing are not recorded in cleanup history.  Returns the runs that
+    /// actually purged at least one job.
+    pub fn run_auto_store_cleanups(&mut self, now_secs: u64) -> Vec<Value> {
+        let names: Vec<String> = self.stores.iter()
+            .filter(|s| s.enabled && s.policy.auto_cleanup)
+            .map(|s| s.name.clone())
+            .collect();
+        let ov = StoreCleanupOverrides::default();
+        let mut out = Vec::new();
+        for name in names {
+            match self.run_store_cleanup(&name, "auto", now_secs, &ov) {
+                Ok(v) => {
+                    if v["purged"].as_u64().unwrap_or(0) > 0 {
+                        out.push(v);
+                    }
+                }
+                Err(e) => eprintln!("opencapture: auto cleanup for store '{name}' failed: {e}"),
+            }
+        }
+        out
     }
 
     pub fn channel_groups(&self) -> Vec<ChannelGroup> {
@@ -773,7 +1004,7 @@ impl CaptureEngine {
         self.next_job += 1;
         let jid = self.next_job;
         self.jobs.push(Job {
-            id: jid, channel_id, base_name: base_name.into(), state: ChannelState::Queued,
+            id: jid, created_secs: job_created_secs(), channel_id, base_name: base_name.into(), state: ChannelState::Queued,
             timed: false, start_timecode: None, stop_timecode: None, duration_secs: None,
             ignore_discontinuity: false, start_offset_secs: 0, next_day: false,
             scheduled_start_secs: None, primary_output: None, secondary_output: None, disable_cue: false,
@@ -842,6 +1073,7 @@ impl CaptureEngine {
             let jid = self.next_job;
             self.jobs.push(Job {
                 id: jid,
+                created_secs: job_created_secs(),
                 channel_id,
                 base_name: opts.base_name.clone(),
                 state: ChannelState::Queued,
@@ -864,6 +1096,7 @@ impl CaptureEngine {
         let jid = self.next_job;
         self.jobs.push(Job {
             id: jid,
+            created_secs: job_created_secs(),
             channel_id,
             base_name: opts.base_name.clone(),
             state: ChannelState::Recording,
@@ -902,6 +1135,7 @@ impl CaptureEngine {
         let jid = self.next_job;
         self.jobs.push(Job {
             id: jid,
+            created_secs: job_created_secs(),
             channel_id,
             base_name: base_name.to_string(),
             state: ChannelState::Queued,

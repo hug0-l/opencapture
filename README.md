@@ -43,7 +43,9 @@ contract at `GET /api/openapi.json` documents every route below (`src/openapi.rs
 | `GET/POST /api/workflows[?action=…]`, `GET/PUT/DELETE /api/workflows/{id}`, `POST /api/workflows/{id}/run` | workflow documents (LC-08 schema; actions `Capture`, `Tape`, `Push`, `Deploy`); create, replace (PUT), delete, run with optional `base_name` |
 | `GET /api/source-types` | six source kinds (SDI/TS/RTMP/SRT/NDI/ST2110) with per-kind defaults and SRT defaults |
 | `GET/POST /api/source-defs`, `GET/PUT/DELETE /api/source-defs/{id}` | source definitions (`sources::Source`): name rules, unique names, config overlaid on per-kind defaults and validated |
-| `GET/POST/DELETE /api/stores` (`DELETE` takes body `{name}`), `DELETE /api/stores/{name}` | Live Stores (`storage::LiveStore`): `validate_live_store` (name/location required, alias requires both UNC paths), duplicate names 409, reported `used_pct` → `disk_state` from active thresholds |
+| `GET/POST/DELETE /api/stores` (`DELETE` takes body `{name}`), `GET/PUT/DELETE /api/stores/{name}` | Live Stores (`storage::LiveStore`): `validate_live_store` (name/location required, alias requires both UNC paths), duplicate names 409, reported `used_pct` → `disk_state` from active thresholds. Creation accepts a `policy` (`job_expiry_hours` null/0..=8760, `auto_cleanup`, `cleanup_batch_limit` 1..=1000, `purge_policy` `ExpiredOnly`/`OldestFirst`); `PUT` applies an atomic partial update (`location`, `alias`, `enabled`, `policy`; name immutable); list/detail include `policy`, `effective_expiry_hours`, cleanup stats and terminal/expired job counts |
+| `GET /api/stores/{name}/status`, `GET /api/stores/{name}/cleanup`, `POST /api/stores/{name}/cleanup`, `POST /api/stores/cleanup` | Live Store lifecycle depth: status/detail includes an expiry summary and bounded cleanup preview; `POST /api/stores/{name}/cleanup` runs a bounded manual job-record purge (`batch_limit`, optional `purge_policy`/`job_expiry_hours`/`dry_run`/`now_secs`; expired terminal jobs oldest-first, then under `OldestFirst` + Critical reported usage the oldest remaining terminal jobs with known `created_secs`, never exceeding the batch limit; dry runs do not mutate; real runs append a cleanup history entry, max 20). `POST /api/stores/cleanup` and `POST /api/schedule/tick` run automatic cleanup for enabled `auto_cleanup` stores (empty auto runs are not recorded). Cleanup purges terminal (Complete/Failed) job records only; files on disk are not deleted |
+| `GET/POST /api/triggers`, `GET /api/triggers/metrics`, `GET/PUT/DELETE /api/triggers/{id}`, `POST /api/triggers/{id}/{enable,disable,test}` | Persisted triggers (`triggers::CaptureTrigger`) bound to a real channel: kinds `Manual`, `DAI` (rules XML validated with `dai::parse_dai_rules`), `RecurringSegment` (5–480 min, `next_due_secs`), `CalDav` (http/https calendar URL, 15–540 min), `WebService` (port not in reserved set, unique across triggers). Unique names/ports (409), existing channel required (400), limit 256 triggers. `POST /api/triggers/{id}/test` deterministically evaluates the real engine state machine: dry run by default; `apply: true` performs the real start/stop/queue transition (Manual start/stop, stateful DAI marker start/stop armed by event id, RecurringSegment due boundary start, CalDAV due-now start or 1 h queue-window queue, WebService queue with the 16-job limit). Every evaluation updates persisted per-trigger metrics and the newest 20 audit entries. `/api/schedule/tick` also fires due enabled `RecurringSegment` triggers |
 | `GET/POST/PUT/DELETE /api/groups`, `PUT/DELETE /api/groups/{id-or-name}` (`DELETE` also accepts body `{id}` or `{name}`) | Group Portal groups `{name, address, port, users[]}`; users as `{name, role}` or plain name (role Operator); roles `Administrator`, `Operator`, `Scheduler`, `Monitor`; default port 8084 |
 | `GET/POST /api/settings` | `live_stream_url` (default `http://localhost:8089/`, HTTP/HTTPS only) + storage thresholds (`warn_pct` 90, `critical_pct` 98, `job_expiry_hours` 24); partial, atomic updates |
 | `GET /api/snmp`, `GET /api/snmp/traps`, `POST /api/snmp/traps/preview` | SNMP OID view, the three MIB notifications with trap OID + varbind OID order + examples, and `TrapEvent` varbind preview (`kind` `los`/`encoder`/`disk`) |
@@ -56,7 +58,7 @@ contract at `GET /api/openapi.json` documents every route below (`src/openapi.rs
 | `GET /api/dib/catalog`, `POST /api/dib/probe`, `POST /api/dib/encode` | DIB catalog; FFmpeg-backed capability/mapping probe (`ffmpeg -encoders`/`-muxers`, optional mapping resolution and ffprobe input probe); real encode of validated package/container + codec mappings into a new or empty `out_dir` (HLS/HLS live/CMAF/CMAF live, DASH/DASH live, MPEG2_TS, MPEG4, FragmentedMPEG4, MXF/MXF_OP1A, ProRes, MOV, AVI, MKV, WEBM, FLV, ASF, GIF, PNG/DPX/TIFF/BMP sequences, Y4M, WAV/WAV64/AIFF/CAF, MPEG_AUDIO, AAC, FLAC, AC3, PCM, AMR, HssPackage) with 400 invalid catalog names, 422 unsupported combinations, bounded timeouts/cleanup, HLS/CMAF `variants` + `segment_duration`, and a JSON report (files, magic bytes, ffprobe summaries, native manifest inspection) |
 | `POST /api/pipeline/plan`, `POST /api/hardware/{record}`, `POST /api/push/{plan,run}`, `POST /api/webhooks/test` | pipeline stage graph, avio hardware bridge, CapturePush planning and threaded HTTP/HTTPS PUT uploads (verified TLS with public roots plus optional custom CA PEM via `OC_CAPTURE_TLS_CA_FILE`), webhook test/delivery endpoint using the same client |
 | `POST /api/stores/{name}/usage` | Record operator-reported `used_pct` for a Live Store; returns `{name, used_pct, state, thresholds}` using active settings thresholds (defaults 90/98); `GET /api/stores` exposes `used_pct`/`disk_state`/`state` |
-| `GET /api/schedule-info`, `POST /api/schedule/plan`, `POST /api/schedule/tick` | Trigger/schedule limits and planning helper (`plan_window` + optional `recurring_segment_count`, `caldav_queue_allows`, `valid_caldav_duration`); `tick` runs `CaptureEngine::tick_time(now_secs?)` and returns `{started: [job ids], now_secs, ingest?: [worker snapshots]}` |
+| `GET /api/schedule-info`, `POST /api/schedule/plan`, `POST /api/schedule/tick` | Trigger/schedule limits and planning helper (`plan_window` + optional `recurring_segment_count`, `caldav_queue_allows`, `valid_caldav_duration`); `tick` runs `CaptureEngine::tick_time(now_secs?)`, fires due `RecurringSegment` triggers and runs automatic Live Store cleanup, returning `{started: [job ids], now_secs, ingest?: [worker snapshots], triggers?: [...], store_cleanup?: [...]}` |
 | `PUT /api/channels/{id}/options` | Per-channel console options: `gang`, `timecode_source` (`Source`, `Computer Clock`, `None`, `Analog LTC`, `RS422`), `labels`, `variables`, `primary_output`, `secondary_output`, `audio_muted`, `audio_pair` (1–8), `disable_cue`; partial and atomic |
 | `GET /api/channels/{id}/preview` | Channel preview payload from live engine state: state word, timecode, 8-pair audio level payload, video/audio details, outputs, labels/variables, source-file selections, ingest worker snapshot, burn-in settings/metadata plan (`burn_in`, `burn_in_plan`) and generated preview frame URL (`?now=` optional for deterministic tests) |
 | `POST /api/channels/gang` | Gang actions `gang_all`, `ungang_all`, `record_ganged`, `stop_ganged`, `record_all`, `stop_all`; record/stop actions accept Record dialog options and are gated by `preferences.immediate_ganged_start` / `immediate_ganged_stop` (409 when gated); `POST /api/channels/{id}/fail` marks a channel and its active jobs Failed |
@@ -74,7 +76,7 @@ contract at `GET /api/openapi.json` documents every route below (`src/openapi.rs
 | `GET /api/notifications/status` (host readers) | Host metrics include GPU utilization (Windows PDH `GPU Engine(*)\Utilization Percentage`; Linux `/sys/class/drm`), GPU memory (Windows PDH `GPU Adapter Memory(*)\Dedicated Usage` + `Shared Usage`, with `GPU Process Memory` fallback: dedicated VRAM against display-class registry capacity and shared GPU memory against the Windows shared budget of half physical RAM, combined by taking the busier pool for threshold evaluation; Linux DRM `mem_info_vram_used`/`mem_info_vram_total`), and NIC utilization (Windows PDH `Network Interface(*)\Bytes Total/sec` vs `Current Bandwidth` with trimmed/case-insensitive matching and positional fallback; Linux `/proc/net/dev` vs sysfs speed with an initial 100 ms sample). Readings are bounded/cached; unavailable OS counters (including macOS) stay `null` and `POST /api/resources/report` overrides any metric |
 | Workflow documents (extended) | Outputs carry `location`, `config_name`, `container`, `video_codec`, `audio_codec`, `template_id` (or `config_template_id`), optional full `mimir` configuration (segment duration 1–10 s, GOPs 1–30, highres 2–10 Mbit/s, webproxy 1–2 Mbit/s + frame size, audio bitrate/channels/mapping, JPEG quality 1–100), and optional `srt` configuration (server, mode Caller/Listener/Rendezvous, password 10–79 chars when set, timeout 1–60 s; file location required). Kind `SRT` and tertiary outputs are supported. Workflows also store `channel_group`, `labels`, `program` (Capture Program panel), `generate_variables`, `tape_action` (23 Tape Action Settings), `burn_in` (Time Code Burn-in Filter), `output_configurations`, and `output_template_id`. Template references are validated against `/api/output-templates`; previews resolve `output_template` details |
 | Tape action execution | Tape captures apply `tape_action` to a `capture_plan`, policy metadata, and real simulated output handling: pre/post-roll durations and total roll window, RS422 frame delay shifting effective Mark In/Out, `Use Duration Over Markout`, discontinuity threshold/cooldown, `Abort on Discontinuity` precedence over Create New File (abort ignored for Whole Tape Capture), servo/rewind/stitch flags, stitch names/timecode override (`tape_action.timecode_override` when enabled, else clip stitch override/default `01:00:00;00`), and `generate_variables` resolved into `variables` plus output filename tokens (`Is Output Stitched`, `Primary Configuration`, `Secondary Configuration`, `Master Mob ID`, `Source Mob ID`, `Workflow Name`). Discontinuity events split real output files into `<stem>_partNNN<ext>` parts (see channels discontinuity row) and tape captures with `media_input` render Time Code Burn-in via ffmpeg `drawtext` when enabled (metadata-only plan otherwise). Physical VTR transport/servo, physical RS-422 device timing and broadcast-hardware file finalization remain hardware-side operations |
-| Engine state snapshot / restart persistence | `CaptureEngine::snapshot_state` / `restore_state` and `save_state_file` / `load_state_file` persist channels, jobs, workflows and console state (tapes, clips, multi-tape runs, output templates, channel options, cached group probes, discontinuity split sessions, id counters). `opencapture serve` loads and saves the snapshot when `OC_CAPTURE_STATE_FILE` is set (after requests, when scheduled jobs start, and when background probe results arrive), so waiting/running multi-tape runs and split counters survive restart |
+| Engine state snapshot / restart persistence | `CaptureEngine::snapshot_state` / `restore_state` and `save_state_file` / `load_state_file` persist channels, jobs (including `created_secs` for expiry; 0 = unknown and never expires), workflows, Live Stores with usage and cleanup policies/stats/history, persisted triggers with metrics/audit, and console state (tapes, clips, multi-tape runs, output templates, channel options, cached group probes, discontinuity split sessions, id counters). Malformed snapshots (bad store policy, duplicate trigger name/port, unknown trigger channel) are rejected atomically. `opencapture serve` loads and saves the snapshot when `OC_CAPTURE_STATE_FILE` is set (after requests, when scheduled jobs start, when triggers fire/cleanup runs and when background probe results arrive), so waiting/running multi-tape runs, split counters, stores and triggers survive restart |
 | `POST /api/tape/capture/run/{id}/cancel` | Cancels a recording or waiting-for-tape multi-tape run: stops ingest, returns the channel to Waiting, marks the job Complete, marks the run and unfinished stages `cancelled`; later advance/resume/cancel return 409 |
 | `POST /api/groups/{id}/probe` (modes + polling) | Probe `mode`: `tcp` (connect), `http` (`GET /health`, 2xx online), `websocket` (`GET /live/Test` upgrade, 101 online) or `auto` (HTTP → WebSocket → TCP fallback, reported via `probe.fallback`); bounded `timeout_ms` 50–2000. Optional `mode` and `poll_interval_secs` persist on the group; due periodic probes run on a bounded background worker pool (`GroupProbeScheduler`, up to 8 concurrent probes, results drained into cached state on serve idle iterations) so network latency never blocks request handling. Cached result updates the connection chiclet/method/http_status/latency/error |
 | `POST /api/channels/{id}/discontinuity`, `GET /api/channels/{id}/discontinuity` | Explicit/source/timecode discontinuity events for a `Recording` channel: accepts `force`, `kind`/`source_status`/`timecode_status`, `frames_skipped`/`lost_frames`, `previous_timecode`+`timecode` (repeats/backward jumps always qualify; forward jumps count skipped frames), and deterministic `at_epoch`. Applies the bound workflow's Tape Action Settings: Ignore Discontinuity / Ignore Lost Frames / threshold / cooldown, then `Abort on Discontinuity` before `Create New File on Discontinuity` (abort is ignored for Whole Tape Capture). Create New File rotates the actual output into `<stem>_part001<ext>`, `<stem>_part002<ext>`, ... preserving closed-part bytes and restarting a bound ingest worker on the new part; Abort marks the channel/jobs `Failed` and running tape runs `aborted`. Responses expose action/reason, event, session parts/current path, and counters (`events`, `splits`, `aborted`, `ignored`, `cooldown_ignored`) |
@@ -271,20 +273,32 @@ agent `127.0.0.1:163`, community `public`, trap target `127.0.0.1:162`.
 
 ## Web GUI
 `opencapture serve <port>` serves a self-contained dark operations console compiled into the binary
-(`ui/index.html`, `ui/app.js`, `ui/style.css` via `include_str!` in `src/ui.rs`). Assets use own
+(`ui/index.html`, `ui/i18n.js`, `ui/app.js`, `ui/style.css` via `include_str!` in `src/ui.rs`). Assets use own
 OpenCapture branding, handwritten CSS/JS, and make no external network requests:
 
 | Route | Response |
 |---|---|
 | `GET /` | Console page (`text/html; charset=utf-8`) |
+| `GET /ui/i18n.js` | Localization runtime + English / Traditional Chinese (`zh-Hant`) dictionary (`text/javascript; charset=utf-8`) |
 | `GET /ui/app.js` | Console logic (`text/javascript; charset=utf-8`) |
 | `GET /ui/style.css` | Console theme (`text/css; charset=utf-8`) |
 | `GET /api/channels/{id}/slate.svg` | Generated preview slate artwork (`image/svg+xml; charset=utf-8`) |
 
 Top app bar: **Live Capture** (default), **Tape Capture**, **Source Manager**, **Group Portal**,
 **streaming service**, **System Settings**, **Live Stores**, **Triggers**, **SNMP**; plus API health dot,
-version and an **OpenAPI** link to `/api/openapi.json`. Every panel is functional — there are no
-"not available in this build" banners or disabled placeholder buttons.
+version, a **Language / 介面語言** selector and an **OpenAPI** link to `/api/openapi.json`. Every panel is
+functional — there are no "not available in this build" banners or disabled placeholder buttons.
+
+**Localization (R-102)** — English is the default. The language selector switches the complete UI
+(static labels/buttons/panels/dialogs/empty states, attributes such as `title`/`aria-label`/`placeholder`,
+and dynamic messages/toasts/validation/status) to Traditional Chinese (`zh-Hant`). The chosen language is
+persisted in `localStorage` under `opencapture.language` and mirrored on `<html lang="en|zh-Hant">`;
+`OcI18n.t(source, vars)` provides keyed/template lookup for dynamic strings, and the DOM translator
+(including a `MutationObserver` for 2 s refresh updates) translates exact entries and `{0}`/`{1}`
+patterns such as `Delete tape "{0}"? Deleting a tape deletes its clips.`. Unknown/server-origin strings
+fall back to English. The dictionary lives in `ui/i18n.js` (both directions share one key set) and is
+checked by `node tests/ui_i18n_test.js` (key/placeholder parity, static HTML text + attribute coverage,
+and every explicit `t('...')` key used by `ui/app.js`).
 
 - **Live Capture** — three-pane workbench: left **Selection Panel** (`Channel Groups`, `Status`,
   `Channels`), centre **Channel Previews** toolbar (`Record All`, `Stop All`, `Sort` by
@@ -316,12 +330,23 @@ version and an **OpenAPI** link to `/api/openapi.json`. Every panel is functiona
   documented reference ports (REST 15000, Source Manager 8090, Group Portal 8084, preview
   1024–65534, RTMP 1935, NMOS 1.3 / 4212 / 3215, streaming service 8089, Web Service trigger 17000,
   Recurring Segment 19000). **Live Stores** shows the storage rules (default `D:\`, 90%/98%
-  thresholds, 24 h job expiry, UNC alias rule), an Add Live Store form (Name, Location, Alias,
-  reported Disk used %) with inline validation errors, and the stores table with Used % and the
-  classified `disk_state` badge (Ok/Warning/Critical) plus Delete. **Triggers** lists the five
-  trigger kinds with documented settings (Manual, DAI/SCTE-104, Recurring Segment 5–480 min,
-  CalDAV 15 min–9 h, Web Service port 17000 / 16-job queue). **DAI rules &amp; match** parses rules
-  XML via `POST /api/dai/rules/parse` and feeds a segmentation type/event id marker to
+  thresholds, 24 h job expiry, UNC alias rule), an Add/Edit Live Store form (Name, Location, Alias,
+  reported Disk used %, Enabled, expiry override Inherit/Disable/Custom hours, auto cleanup,
+  cleanup batch limit 1–1000, purge policy ExpiredOnly/OldestFirst) with inline validation errors,
+  and the stores table with Enabled, Used %, classified `disk_state` badge (Ok/Warning/Critical),
+  policy/effective expiry, terminal/expired job counts, cleanup run counters and row actions
+  Edit / Status / Preview (dry-run cleanup) / Cleanup (real bounded cleanup with confirmation) /
+  Delete. The **Store status &amp; cleanup** card loads `GET /api/stores/{name}` (policy, effective
+  expiry, usage/disk state, stats, preview) and shows the bounded cleanup history table plus the JSON
+  result of the last preview/cleanup run. **Triggers** lists the five trigger kinds with documented
+  settings (Manual, DAI/SCTE-104, Recurring Segment 5–480 min, CalDAV 15 min–9 h, Web Service port
+  17000 / 16-job queue) and adds a **Trigger Manager**: create/edit/enable/disable/delete persisted
+  triggers with kind-specific config (DAI rules XML, RecurringSegment minutes/auto start, CalDAV URL
+  and duration, WebService port), channel binding, summary chips, metrics per row, a Test panel with
+  deterministic kind-specific inputs plus **Apply to engine** (off = dry run, on = real
+  start/stop/queue transition) and a metrics/audit table (newest 20 evaluations with outcome,
+  action, matched/applied, channel state, job, reason and input). **DAI rules &amp; match** parses
+  rules XML via `POST /api/dai/rules/parse` and feeds a segmentation type/event id marker to
   `POST /api/dai/match`.
 - **Group Portal** — functional CRUD over `/api/groups`: create/edit/delete groups with name,
   address, port (default 8084) and users (`name: role` per line; roles Administrator, Operator,
@@ -344,12 +369,20 @@ cargo run -- snmp-agent 1630 public        # own SNMPv2c agent on udp://127.0.0.
 ## Tests
 
 ```powershell
-cargo test -q          # unit + HTTP integration + UI asset tests
-node --check ui/app.js # console script syntax check
+cargo test -q                 # unit + HTTP integration + UI asset tests
+node --check ui/i18n.js       # localization runtime syntax check
+node --check ui/app.js        # console script syntax check
+node tests/ui_i18n_test.js    # English/zh-Hant parity + static/dynamic coverage checks
 ```
 
-Covered: source-definition CRUD and SRT/flow-control validation; Live Store CRUD, UNC alias rule and
-disk states; Group Portal CRUD and roles; settings/streaming service URL validation; derived channel
+Covered: source-definition CRUD and SRT/flow-control validation; Live Store CRUD, UNC alias rule,
+disk states, policy patch validation, expiry/cleanup selection ordering and batch bounds, dry-run vs
+real cleanup, auto cleanup via endpoint and scheduler tick, snapshot persistence
+(`tests/live_stores_triggers_test.rs`); persisted trigger CRUD/conflicts and kind-specific
+validation, Manual/DAI/RecurringSegment/CalDAV/WebService deterministic dry-run and apply
+evaluation, queue/state rejections, scheduler-fired recurring triggers, metrics/audit bounds and
+snapshot persistence; UI localization dictionary parity and coverage (`tests/ui_i18n_test.js`);
+Group Portal CRUD and roles; settings/streaming service URL validation; derived channel
 groups; Tape workflows, workflow PUT, `?action=` filters; record options (base name, timed,
 timecodes, duration, ignore discontinuity) persisted on jobs; SVG slate route and content type;
 OpenAPI paths and methods; embedded-GUI labels and absence of placeholder banners; DAI rules
@@ -393,6 +426,11 @@ unsupported combinations, 500 FFmpeg failure cleanup with no partial outputs and
   Jobs timing, Tape Capture, Source Manager with editable Configure Source forms, System Settings,
   Live Stores, Triggers, Group Portal, streaming service link, SNMP), derived Channel Groups, generated
   SVG preview slate, OpenAPI link; 2 s auto-refresh; inline API errors; unit + HTTP + UI tests
+- [x] M2 P1 / M3 depth: Live Store lifecycle policies, bounded expiry/cleanup, auto cleanup on
+  scheduler ticks and persisted store/cleanup state; persisted triggers with CRUD, validation,
+  deterministic evaluation/apply, metrics/audit and scheduler-fired RecurringSegment triggers;
+  complete English / Traditional Chinese (`zh-Hant`) UI localization with persisted language
+  selector, `<html lang>`, dictionary parity/coverage test and browser-verified UI flows
 - [x] minimal SNMPv2c UDP agent (BER Get/GetNext/Response/Inform/Trapv2, 26-object MIB catalog,
   engine-mapped scalars, HTTP config/status + trap send, `snmp-agent` CLI)
 - [x] clock-driven timed-recording scheduler (`tick_time`, nonblocking `serve` loop with ~200 ms

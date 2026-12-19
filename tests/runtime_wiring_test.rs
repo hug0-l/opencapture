@@ -461,7 +461,7 @@ fn openapi_advertises_all_runtime_wired_routes() {
     let mut e = CaptureEngine::new();
     let (st, doc) = route(&mut e, "GET", "/api/openapi.json");
     assert_eq!(st, 200);
-    assert_eq!(doc["paths"].as_object().unwrap().len(), 85);
+    assert_eq!(doc["paths"].as_object().unwrap().len(), 94);
     let expected: &[(&str, &[&str])] = &[
         ("/api/channels/{id}/options", &["put"]),
         ("/api/channels/{id}/preview", &["get"]),
@@ -523,6 +523,17 @@ fn openapi_advertises_all_runtime_wired_routes() {
         ("/api/mimir/emit", &["post"]),
         ("/api/mimir/stop", &["post"]),
         ("/api/stores/{name}/usage", &["post"]),
+        ("/api/stores", &["get", "post", "delete"]),
+        ("/api/stores/cleanup", &["post"]),
+        ("/api/stores/{name}", &["get", "put", "delete"]),
+        ("/api/stores/{name}/status", &["get"]),
+        ("/api/stores/{name}/cleanup", &["get", "post"]),
+        ("/api/triggers", &["get", "post"]),
+        ("/api/triggers/metrics", &["get"]),
+        ("/api/triggers/{id}", &["get", "put", "delete"]),
+        ("/api/triggers/{id}/enable", &["post"]),
+        ("/api/triggers/{id}/disable", &["post"]),
+        ("/api/triggers/{id}/test", &["post"]),
         ("/api/schedule/plan", &["post"]),
     ];
     for (path, methods) in expected {

@@ -2,6 +2,16 @@
 (() => {
   'use strict';
 
+  /* Translation helper backed by ui/i18n.js (window.OcI18n).  English source strings are
+   * dictionary keys; unknown strings fall back to the English source. */
+  function ocI18n() {
+    return typeof window !== 'undefined' && window.OcI18n ? window.OcI18n : null;
+  }
+  function t(source, vars) {
+    const I = ocI18n();
+    return I ? I.t(source, vars) : String(source == null ? '' : source);
+  }
+
   const REFRESH_MS = 2000;
   const STATE_ORDER = ['Waiting', 'Queued', 'Recording', 'Pending', 'Complete', 'Failed', 'WaitingForTape'];
   const ELIGIBLE_RECORD = ['Waiting', 'Queued'];
@@ -74,6 +84,19 @@
     sourceDefs: [],
     stores: [],
     storeThresholds: null,
+    storesEditingName: null,
+    storeDetailName: null,
+    storeDetail: null,
+    storeCleanupResult: null,
+    triggers: [],
+    triggerDefaults: null,
+    triggerLimits: null,
+    triggerChannels: [],
+    triggerEditingId: null,
+    triggerTestId: null,
+    triggerTestTrigger: null,
+    triggerAuditId: null,
+    language: 'en',
     settings: null,
     resourceStatus: null,
     preview: null,
@@ -396,12 +419,66 @@
 
     // Live Stores
     storeForm: $('store-form'),
+    storeFormTitle: $('store-form-title'),
+    storeFormMode: $('store-form-mode'),
     storeName: $('store-name'),
     storeLocation: $('store-location'),
     storeAlias: $('store-alias'),
     storeUsed: $('store-used'),
+    storeEnabled: $('store-enabled'),
+    storeExpiryMode: $('store-expiry-mode'),
+    storeExpiryHours: $('store-expiry-hours'),
+    storeBatchLimit: $('store-batch-limit'),
+    storePurgePolicy: $('store-purge-policy'),
+    storeAutoCleanup: $('store-auto-cleanup'),
+    storeSubmit: $('store-submit'),
+    storeCancelEdit: $('store-cancel-edit'),
     storesBody: $('stores-body'),
     storesCount: $('stores-count'),
+    storeDetailTitle: $('store-detail-title'),
+    storeDetailChip: $('store-detail-chip'),
+    storeDetailBody: $('store-detail-body'),
+    storeCleanupWrap: $('store-cleanup-wrap'),
+    storeCleanupHistory: $('store-cleanup-history'),
+    storeCleanupResult: $('store-cleanup-result'),
+
+    // Triggers
+    triggerForm: $('trigger-form'),
+    triggerName: $('trigger-name'),
+    triggerKind: $('trigger-kind'),
+    triggerChannel: $('trigger-channel'),
+    triggerEnabled: $('trigger-enabled'),
+    triggerConfigDai: $('trigger-config-dai'),
+    triggerDaiRules: $('trigger-dai-rules'),
+    triggerConfigRecurring: $('trigger-config-recurring'),
+    triggerSegmentMinutes: $('trigger-segment-minutes'),
+    triggerAutoStart: $('trigger-auto-start'),
+    triggerConfigCaldav: $('trigger-config-caldav'),
+    triggerCalendarUrl: $('trigger-calendar-url'),
+    triggerCaldavDuration: $('trigger-calldav-duration'),
+    triggerAllowManualCal: $('trigger-allow-manual-cal'),
+    triggerConfigWebservice: $('trigger-config-webservice'),
+    triggerPort: $('trigger-port'),
+    triggerAllowManualWs: $('trigger-allow-manual-ws'),
+    triggerSubmit: $('trigger-submit'),
+    triggerCancelEdit: $('trigger-cancel-edit'),
+    triggerSummary: $('trigger-summary'),
+    triggersBody: $('triggers-body'),
+    triggersCount: $('triggers-count'),
+    triggerTestPanel: $('trigger-test-panel'),
+    triggerTestTitle: $('trigger-test-title'),
+    triggerTestChip: $('trigger-test-chip'),
+    triggerTestForm: $('trigger-test-form'),
+    triggerTestFields: $('trigger-test-fields'),
+    triggerTestRun: $('trigger-test-run'),
+    triggerTestCancel: $('trigger-test-cancel'),
+    triggerTestOutput: $('trigger-test-output'),
+    triggerAuditPanel: $('trigger-audit-panel'),
+    triggerAuditTitle: $('trigger-audit-title'),
+    triggerAuditChip: $('trigger-audit-chip'),
+    triggerAuditMetrics: $('trigger-audit-metrics'),
+    triggerAuditBody: $('trigger-audit-body'),
+    languageSelect: $('language-select'),
 
     // DAI tools (Triggers view)
     daiForm: $('dai-form'),
@@ -3277,12 +3354,75 @@
 
   /* --------------------------- Live Stores -------------------------- */
 
+  function storeExpiryModeValue(policy) {
+    if (!policy || policy.job_expiry_hours === null || policy.job_expiry_hours === undefined) return 'inherit';
+    return Number(policy.job_expiry_hours) === 0 ? 'disabled' : 'custom';
+  }
+
+  function resetStoreForm() {
+    state.storesEditingName = null;
+    if (!els.storeForm) return;
+    els.storeForm.reset();
+    els.storeName.disabled = false;
+    els.storeEnabled.checked = true;
+    els.storeExpiryMode.value = 'inherit';
+    els.storeExpiryHours.value = '24';
+    els.storeBatchLimit.value = '100';
+    els.storePurgePolicy.value = 'ExpiredOnly';
+    els.storeAutoCleanup.checked = false;
+    if (els.storeFormTitle) els.storeFormTitle.textContent = t('Add Live Store');
+    if (els.storeFormMode) els.storeFormMode.textContent = 'POST /api/stores';
+    if (els.storeSubmit) els.storeSubmit.textContent = t('Add Store');
+    if (els.storeCancelEdit) els.storeCancelEdit.hidden = true;
+  }
+
+  function fillStoreForm(s) {
+    state.storesEditingName = s.name;
+    els.storeName.value = s.name;
+    els.storeName.disabled = true;
+    els.storeLocation.value = s.location || '';
+    els.storeAlias.value = s.alias || '';
+    els.storeUsed.value = typeof s.used_pct === 'number' ? String(s.used_pct) : '0';
+    els.storeEnabled.checked = s.enabled !== false;
+    const policy = s.policy || {};
+    els.storeExpiryMode.value = storeExpiryModeValue(policy);
+    els.storeExpiryHours.value = String(policy.job_expiry_hours === null || policy.job_expiry_hours === undefined ? (s.effective_expiry_hours === undefined ? 24 : s.effective_expiry_hours) : policy.job_expiry_hours);
+    els.storeBatchLimit.value = String(policy.cleanup_batch_limit || 100);
+    els.storePurgePolicy.value = policy.purge_policy || 'ExpiredOnly';
+    els.storeAutoCleanup.checked = Boolean(policy.auto_cleanup);
+    if (els.storeFormTitle) els.storeFormTitle.textContent = t('Edit Live Store');
+    if (els.storeFormMode) els.storeFormMode.textContent = 'PUT /api/stores/' + s.name;
+    if (els.storeSubmit) els.storeSubmit.textContent = t('Save Store');
+    if (els.storeCancelEdit) els.storeCancelEdit.hidden = false;
+    if (els.storeForm && typeof els.storeForm.scrollIntoView === 'function') els.storeForm.scrollIntoView({ block: 'nearest' });
+  }
+
+  function storePolicyPayload() {
+    const mode = els.storeExpiryMode.value;
+    let expiry = null;
+    if (mode === 'disabled') expiry = 0;
+    else if (mode === 'custom') {
+      const h = Number(els.storeExpiryHours.value);
+      if (!Number.isInteger(h) || h < 0 || h > 8760) return { error: t('Custom expiry hours must be an integer between 0 and 8760.') };
+      expiry = h;
+    }
+    const batch = Number(els.storeBatchLimit.value);
+    if (!Number.isInteger(batch) || batch < 1 || batch > 1000) return { error: t('Cleanup batch limit must be an integer between 1 and 1000.') };
+    return { policy: { job_expiry_hours: expiry, auto_cleanup: els.storeAutoCleanup.checked, cleanup_batch_limit: batch, purge_policy: els.storePurgePolicy.value } };
+  }
+
+  function formatStorePolicy(s) {
+    const p = s.policy || {};
+    const expiry = p.job_expiry_hours === null || p.job_expiry_hours === undefined ? t('inherit') : (Number(p.job_expiry_hours) === 0 ? t('off') : p.job_expiry_hours + ' h');
+    return t('expiry {0} · {1} · batch {2} · auto {3}', [expiry, p.purge_policy || 'ExpiredOnly', p.cleanup_batch_limit || 100, p.auto_cleanup ? t('on') : t('off')]);
+  }
+
   function renderStores() {
     const list = state.stores;
     els.storesCount.textContent = plural(list.length, 'store');
     els.storesBody.replaceChildren();
     if (list.length === 0) {
-      els.storesBody.appendChild(emptyRow(7, 'No Live Stores yet. Add one above.'));
+      els.storesBody.appendChild(emptyRow(10, t('No Live Stores yet. Add one above.')));
       return;
     }
     append(els.storesBody, list.map((s) => {
@@ -3290,16 +3430,120 @@
       const stateName = String(s.disk_state || 'Ok');
       const th = state.storeThresholds;
       const thText = th ? 'warn ' + th.warn_pct + '% / critical ' + th.critical_pct + '%' : 'default thresholds';
+      const cleanup = s.cleanup || {};
+      const terminal = s.terminal_jobs === undefined ? 0 : s.terminal_jobs;
+      const expired = s.expired_terminal_jobs === undefined ? 0 : s.expired_terminal_jobs;
       return h('tr', null,
         h('td', { class: 'strong', text: s.name }),
         h('td', { class: 'mono', text: s.location }),
         h('td', { class: 'mono', text: s.alias ? s.alias : '—' }),
-        h('td', null, h('span', { class: 'tag', text: s.enabled ? 'Enabled' : 'Disabled' })),
+        h('td', null, h('span', { class: 'tag', text: s.enabled ? t('Enabled') : t('Disabled') })),
         h('td', { class: 'mono', text: String(used) + '%' }),
-        h('td', null, h('span', { class: 'badge disk-' + stateName.toLowerCase(), title: 'disk_state ' + stateName + ' at ' + used + '% used (' + thText + ')', text: stateName })),
-        h('td', null, h('div', { class: 'row-actions' },
-          h('button', { class: 'btn sm danger action-delete', type: 'button', dataset: { action: 'delete', name: s.name }, title: 'Delete Live Store ' + s.name }, 'Delete'))));
+        h('td', null, h('span', { class: 'badge disk-' + stateName.toLowerCase(), title: 'disk_state ' + stateName + ' at ' + used + '% used (' + thText + ')', text: t(stateName) })),
+        h('td', { class: 'mono', text: formatStorePolicy(s) + ' · ' + t('effective {0}', [s.effective_expiry_hours === undefined ? '—' : s.effective_expiry_hours + ' h']) }),
+        h('td', { class: 'mono', text: t('{0} terminal · {1} expired', [terminal, expired]) }),
+        h('td', { class: 'mono', text: t('{0} runs · {1} purged', [cleanup.total_runs || 0, cleanup.total_purged || 0]) }),
+        h('td', null, h('div', { class: 'row-actions compact-actions' },
+          h('button', { class: 'btn sm', type: 'button', dataset: { action: 'edit', name: s.name }, title: 'Edit Live Store ' + s.name }, t('Edit')),
+          h('button', { class: 'btn sm', type: 'button', dataset: { action: 'status', name: s.name }, title: 'Show status and cleanup history for ' + s.name }, t('Status')),
+          h('button', { class: 'btn sm', type: 'button', dataset: { action: 'preview', name: s.name }, title: 'Preview cleanup selection (dry run) for ' + s.name }, t('Preview')),
+          h('button', { class: 'btn sm', type: 'button', dataset: { action: 'cleanup', name: s.name }, title: 'Run manual cleanup for ' + s.name }, t('Cleanup')),
+          h('button', { class: 'btn sm danger action-delete', type: 'button', dataset: { action: 'delete', name: s.name }, title: 'Delete Live Store ' + s.name }, t('Delete')))));
     }));
+    if (state.storeDetailName) renderStoreDetail();
+  }
+
+  function renderStoreDetail() {
+    const detail = state.storeDetail;
+    if (!state.storeDetailName) {
+      if (els.storeDetailTitle) els.storeDetailTitle.textContent = t('Store status & cleanup');
+      if (els.storeDetailChip) els.storeDetailChip.textContent = t('select a store');
+      if (els.storeDetailBody) els.storeDetailBody.replaceChildren(h('dt', { text: '—' }), h('dd', { class: 'muted', text: t('No store selected.') }));
+      if (els.storeCleanupWrap) els.storeCleanupWrap.hidden = true;
+      if (els.storeCleanupResult) els.storeCleanupResult.hidden = true;
+      return;
+    }
+    const store = detail && detail.store ? detail.store : null;
+    const name = state.storeDetailName;
+    if (els.storeDetailTitle) els.storeDetailTitle.textContent = t('Store status & cleanup — {0}', [name]);
+    if (els.storeDetailChip) els.storeDetailChip.textContent = store ? (store.disk_state || 'Ok') + ' · ' + (store.used_pct === undefined ? 0 : store.used_pct) + '%' : name;
+    if (!els.storeDetailBody) return;
+    els.storeDetailBody.replaceChildren();
+    if (!store) {
+      els.storeDetailBody.appendChild(h('dt', { text: '—' }));
+      els.storeDetailBody.appendChild(h('dd', { class: 'muted', text: t('No store selected.') }));
+      if (els.storeCleanupWrap) els.storeCleanupWrap.hidden = true;
+      return;
+    }
+    const policy = store.policy || {};
+    const expiry = detail.expiry || {};
+    const stats = detail.cleanup || store.cleanup || {};
+    const preview = detail.cleanup_preview || {};
+    const rows = [
+      [t('Name'), store.name],
+      [t('Location'), store.location],
+      [t('Alias'), store.alias || '—'],
+      [t('Enabled'), store.enabled ? t('Enabled') : t('Disabled')],
+      [t('Reported usage'), String(store.used_pct === undefined ? 0 : store.used_pct) + '% · ' + t(store.disk_state || 'Ok')],
+      [t('Purge policy'), String(policy.purge_policy || 'ExpiredOnly')],
+      [t('Cleanup batch limit'), String(policy.cleanup_batch_limit || 100)],
+      [t('Automatic cleanup'), policy.auto_cleanup ? t('on') : t('off')],
+      [t('Job expiry override'), policy.job_expiry_hours === null || policy.job_expiry_hours === undefined ? t('inherit global') : t('{0} hours', [policy.job_expiry_hours])],
+      [t('Effective expiry'), expiry.effective_expiry_hours === undefined ? t('—') : (Number(expiry.effective_expiry_hours) === 0 ? t('disabled (0 hours)') : t('{0} hours', [expiry.effective_expiry_hours]))],
+      [t('Terminal jobs / expired'), String(store.terminal_jobs === undefined ? 0 : store.terminal_jobs) + ' / ' + String(store.expired_terminal_jobs === undefined ? 0 : store.expired_terminal_jobs)],
+      [t('Cleanup runs / total purged'), String(stats.total_runs || 0) + ' / ' + String(stats.total_purged || 0)],
+      [t('Last cleanup'), stats.last_cleanup_secs ? new Date(Number(stats.last_cleanup_secs) * 1000).toLocaleString() : '—'],
+      [t('Eligible now (expired / pressure)'), String(preview.expired_count || 0) + ' / ' + String(preview.pressure_count || 0)],
+    ];
+    for (const [k, v] of rows) {
+      els.storeDetailBody.appendChild(h('dt', { text: k }));
+      els.storeDetailBody.appendChild(h('dd', { text: String(v) }));
+    }
+    const history = Array.isArray(stats.history) ? stats.history : [];
+    if (els.storeCleanupHistory) {
+      els.storeCleanupHistory.replaceChildren();
+      if (history.length === 0) {
+        els.storeCleanupHistory.appendChild(emptyRow(8, t('No cleanup runs recorded yet.')));
+      } else {
+        append(els.storeCleanupHistory, history.map((r) => h('tr', null,
+          h('td', { class: 'mono', text: r.at_secs ? new Date(Number(r.at_secs) * 1000).toLocaleString() : '—' }),
+          h('td', { text: r.mode || '—' }),
+          h('td', { class: 'mono', text: String(r.purged || 0) }),
+          h('td', { class: 'mono', text: String(r.expired_purged || 0) }),
+          h('td', { class: 'mono', text: String(r.pressure_purged || 0) }),
+          h('td', { class: 'mono', text: String(r.remaining_terminal || 0) }),
+          h('td', { class: 'mono', text: String(r.batch_limit || 0) }),
+          h('td', { text: r.disk_state || '—' }))));
+      }
+      if (els.storeCleanupWrap) els.storeCleanupWrap.hidden = false;
+    }
+    const result = state.storeCleanupResult;
+    if (els.storeCleanupResult) {
+      if (result) {
+        els.storeCleanupResult.hidden = false;
+        els.storeCleanupResult.textContent = JSON.stringify(result, null, 2);
+      } else {
+        els.storeCleanupResult.hidden = true;
+        els.storeCleanupResult.textContent = '';
+      }
+    }
+  }
+
+  async function loadStoreDetail(name, keepResult) {
+    if (!name) return;
+    try {
+      const detail = await api('GET', '/api/stores/' + encodeURIComponent(name));
+      if (state.storeDetailName === name) {
+        state.storeDetail = detail;
+        if (!keepResult) state.storeCleanupResult = null;
+        renderStoreDetail();
+      }
+    } catch (err) {
+      if (state.storeDetailName === name) {
+        state.storeDetail = null;
+        renderStoreDetail();
+      }
+    }
   }
 
   async function loadStores() {
@@ -3309,55 +3553,137 @@
       state.storeThresholds = data && data.thresholds ? data.thresholds : null;
       hideAlert('load-stores');
       renderStores();
+      if (state.storeDetailName && state.stores.some((s) => s.name === state.storeDetailName)) {
+        await loadStoreDetail(state.storeDetailName, true);
+      }
     } catch (err) {
       setAlert('load-stores', 'Could not load Live Stores — ' + err.message, 'error');
     }
   }
 
   function bindStores() {
+    if (!els.storeForm) return;
     els.storeForm.addEventListener('submit', async (ev) => {
       ev.preventDefault();
+      const editing = state.storesEditingName;
       const name = els.storeName.value.trim();
       const location = els.storeLocation.value.trim();
       const alias = els.storeAlias.value.trim();
       const usedRaw = els.storeUsed.value.trim();
       const used = usedRaw === '' ? 0 : Number(usedRaw);
       if (!name || !location) {
-        setAlert('msg-store', 'Live Store name and location are required.', 'error');
+        setAlert('msg-store', t('Live Store name and location are required.'), 'error');
         return;
       }
       if (!Number.isFinite(used) || used < 0 || used > 100) {
-        setAlert('msg-store', 'Disk used % must be a number between 0 and 100.', 'error');
+        setAlert('msg-store', t('Disk used % must be a number between 0 and 100.'), 'error');
         return;
       }
-      const payload = { name, location, used_pct: used };
-      if (alias) payload.alias = alias;
-      const submit = els.storeForm.querySelector('button[type="submit"]');
-      if (submit) submit.disabled = true;
+      const pol = storePolicyPayload();
+      if (pol.error) {
+        setAlert('msg-store', pol.error, 'error');
+        return;
+      }
+      const payload = editing
+        ? { location, alias: alias || null, enabled: Boolean(els.storeEnabled.checked), policy: pol.policy }
+        : { name, location, alias, enabled: Boolean(els.storeEnabled.checked), used_pct: used, policy: pol.policy };
+      if (els.storeSubmit) els.storeSubmit.disabled = true;
       try {
-        const res = await api('POST', '/api/stores', payload);
-        const store = res && res.store ? res.store : {};
-        setAlert('msg-store', 'Live Store "' + store.name + '" added · disk state ' + store.disk_state + ' (' + store.used_pct + '% used).', 'ok');
-        els.storeForm.reset();
+        let res;
+        if (editing) {
+          res = await api('PUT', '/api/stores/' + encodeURIComponent(editing), payload);
+          await api('POST', '/api/stores/' + encodeURIComponent(editing) + '/usage', { used_pct: used });
+          const store = res && res.store ? res.store : { name: editing };
+          setAlert('msg-store', t('Live Store "{0}" updated · disk state {1} ({2}% used).', [store.name || editing, store.disk_state || 'Ok', store.used_pct === undefined ? used : store.used_pct]), 'ok');
+          if (state.storeDetailName === editing) await loadStoreDetail(editing, true);
+        } else {
+          res = await api('POST', '/api/stores', payload);
+          const store = res && res.store ? res.store : {};
+          setAlert('msg-store', t('Live Store "{0}" added · disk state {1} ({2}% used).', [store.name || name, store.disk_state || 'Ok', store.used_pct === undefined ? used : store.used_pct]), 'ok');
+        }
+        resetStoreForm();
       } catch (err) {
-        setAlert('msg-store', 'Add Live Store failed — ' + err.message, 'error');
+        setAlert('msg-store', editing ? t('Save Live Store failed — {0}', [err.message]) : t('Add Live Store failed — {0}', [err.message]), 'error');
       } finally {
-        if (submit) submit.disabled = false;
+        if (els.storeSubmit) els.storeSubmit.disabled = false;
       }
       await loadStores();
     });
+    if (els.storeCancelEdit) {
+      els.storeCancelEdit.addEventListener('click', () => {
+        resetStoreForm();
+        hideAlert('msg-store');
+      });
+    }
     els.storesBody.addEventListener('click', async (ev) => {
-      const btn = closestFromEvent(ev, 'button[data-action="delete"]');
+      const btn = closestFromEvent(ev, 'button[data-action]');
       if (!btn || btn.disabled) return;
       const name = btn.dataset.name || '';
-      btn.disabled = true;
-      try {
-        await api('DELETE', '/api/stores/' + encodeURIComponent(name));
-        setAlert('msg-store', 'Live Store "' + name + '" deleted.', 'ok');
-      } catch (err) {
-        setAlert('msg-store', 'Delete Live Store failed — ' + err.message, 'error');
+      const action = btn.dataset.action;
+      const store = state.stores.find((s) => s.name === name);
+      if (action === 'edit') {
+        if (store) fillStoreForm(store);
+        hideAlert('msg-store');
+        return;
       }
-      await loadStores();
+      if (action === 'status') {
+        state.storeDetailName = name;
+        state.storeDetail = null;
+        state.storeCleanupResult = null;
+        renderStoreDetail();
+        await loadStoreDetail(name, false);
+        hideAlert('msg-store-detail');
+        return;
+      }
+      if (action === 'preview') {
+        btn.disabled = true;
+        try {
+          const res = await api('POST', '/api/stores/' + encodeURIComponent(name) + '/cleanup', { dry_run: true });
+          state.storeDetailName = name;
+          state.storeCleanupResult = res;
+          setAlert('msg-store-detail', t('Cleanup preview: {0} candidate(s) ({1} expired, {2} pressure), nothing removed.', [res.candidates ? res.candidates.length : 0, res.expired_candidates || 0, res.pressure_candidates || 0]), 'ok');
+          await loadStoreDetail(name, true);
+          await loadStores();
+        } catch (err) {
+          setAlert('msg-store-detail', t('Cleanup preview failed — {0}', [err.message]), 'error');
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+      if (action === 'cleanup') {
+        showConfirm(t('Clean up Live Store?'), t('Purge eligible terminal job records for "{0}" now? This records a cleanup run and cannot be undone.', [name]), t('Clean Up'), async () => {
+          try {
+            const res = await api('POST', '/api/stores/' + encodeURIComponent(name) + '/cleanup', {});
+            state.storeDetailName = name;
+            state.storeCleanupResult = res;
+            setAlert('msg-store-detail', t('Cleanup finished: {0} job(s) purged ({1} expired, {2} pressure), {3} terminal remaining.', [res.purged || 0, res.expired_purged || 0, res.pressure_purged || 0, res.remaining_terminal || 0]), 'ok');
+            await loadStoreDetail(name, true);
+            await loadStores();
+          } catch (err) {
+            setAlert('msg-store-detail', t('Cleanup failed — {0}', [err.message]), 'error');
+          }
+        });
+        return;
+      }
+      if (action === 'delete') {
+        showConfirm(t('Delete Live Store?'), t('Delete Live Store "{0}"? Its reported usage, policy and cleanup history are removed.', [name]), t('Delete'), async () => {
+          try {
+            await api('DELETE', '/api/stores/' + encodeURIComponent(name));
+            setAlert('msg-store', t('Live Store "{0}" deleted.', [name]), 'ok');
+            if (state.storesEditingName === name) resetStoreForm();
+            if (state.storeDetailName === name) {
+              state.storeDetailName = null;
+              state.storeDetail = null;
+              state.storeCleanupResult = null;
+              renderStoreDetail();
+            }
+          } catch (err) {
+            setAlert('msg-store', t('Delete Live Store failed — {0}', [err.message]), 'error');
+          }
+          await loadStores();
+        });
+      }
     });
   }
 
@@ -5147,6 +5473,461 @@
     }
   }
 
+  /* ------------------------ Trigger Manager ------------------------- */
+
+  function syncTriggerKindFields() {
+    const kind = els.triggerKind ? els.triggerKind.value : 'Manual';
+    const panels = [
+      ['DAI', els.triggerConfigDai],
+      ['RecurringSegment', els.triggerConfigRecurring],
+      ['CalDav', els.triggerConfigCaldav],
+      ['WebService', els.triggerConfigWebservice],
+    ];
+    for (const [k, el] of panels) {
+      if (el) el.hidden = k !== kind;
+    }
+  }
+
+  function defaultTriggerConfig(kind) {
+    const d = state.triggerDefaults && state.triggerDefaults[kind] ? state.triggerDefaults[kind].config : null;
+    return d && typeof d === 'object' ? d : {};
+  }
+
+  function populateTriggerChannels(selectedId) {
+    if (!els.triggerChannel) return;
+    const channels = state.triggerChannels || [];
+    const current = selectedId !== undefined && selectedId !== null ? String(selectedId) : els.triggerChannel.value;
+    els.triggerChannel.replaceChildren(...channels.map((c) => h('option', {
+      value: String(c.id),
+      text: '#' + c.id + ' ' + c.name + ' · ' + c.state,
+    })));
+    if (current && channels.some((c) => String(c.id) === String(current))) els.triggerChannel.value = String(current);
+    else if (channels.length) els.triggerChannel.value = String(channels[0].id);
+    else els.triggerChannel.appendChild(h('option', { value: '', text: t('No channels available — create a channel first') }));
+  }
+
+  function resetTriggerForm() {
+    state.triggerEditingId = null;
+    if (!els.triggerForm) return;
+    els.triggerForm.reset();
+    els.triggerKind.value = 'Manual';
+    els.triggerEnabled.checked = true;
+    els.triggerSegmentMinutes.value = '60';
+    els.triggerAutoStart.checked = false;
+    els.triggerCalendarUrl.value = '';
+    els.triggerCaldavDuration.value = '30';
+    els.triggerAllowManualCal.checked = true;
+    els.triggerPort.value = '17000';
+    els.triggerAllowManualWs.checked = true;
+    els.triggerDaiRules.value = defaultTriggerConfig('DAI').rules_xml || '';
+    populateTriggerChannels();
+    if (els.triggerSubmit) els.triggerSubmit.textContent = t('Create trigger');
+    if (els.triggerCancelEdit) els.triggerCancelEdit.hidden = true;
+    syncTriggerKindFields();
+  }
+
+  function fillTriggerForm(tr) {
+    state.triggerEditingId = tr.id;
+    els.triggerName.value = tr.name || '';
+    els.triggerKind.value = tr.kind || 'Manual';
+    populateTriggerChannels(tr.channel_id);
+    els.triggerEnabled.checked = tr.enabled !== false;
+    const c = tr.config || {};
+    if (tr.kind === 'DAI') els.triggerDaiRules.value = c.rules_xml || '';
+    if (tr.kind === 'RecurringSegment') {
+      els.triggerSegmentMinutes.value = String(c.segment_minutes || 60);
+      els.triggerAutoStart.checked = Boolean(c.auto_start);
+    }
+    if (tr.kind === 'CalDav') {
+      els.triggerCalendarUrl.value = c.calendar_url || '';
+      els.triggerCaldavDuration.value = String(c.duration_minutes || 30);
+      els.triggerAllowManualCal.checked = c.allow_manual_control !== false;
+    }
+    if (tr.kind === 'WebService') {
+      els.triggerPort.value = String(c.port || 17000);
+      els.triggerAllowManualWs.checked = c.allow_manual_control !== false;
+    }
+    if (els.triggerSubmit) els.triggerSubmit.textContent = t('Save trigger');
+    if (els.triggerCancelEdit) els.triggerCancelEdit.hidden = false;
+    syncTriggerKindFields();
+    if (els.triggerForm && typeof els.triggerForm.scrollIntoView === 'function') els.triggerForm.scrollIntoView({ block: 'nearest' });
+  }
+
+  function buildTriggerConfig(kind) {
+    if (kind === 'DAI') return { rules_xml: els.triggerDaiRules.value };
+    if (kind === 'RecurringSegment') return { segment_minutes: Number(els.triggerSegmentMinutes.value), auto_start: Boolean(els.triggerAutoStart.checked) };
+    if (kind === 'CalDav') return { calendar_url: els.triggerCalendarUrl.value.trim(), duration_minutes: Number(els.triggerCaldavDuration.value), allow_manual_control: Boolean(els.triggerAllowManualCal.checked) };
+    if (kind === 'WebService') return { port: Number(els.triggerPort.value), allow_manual_control: Boolean(els.triggerAllowManualWs.checked) };
+    return {};
+  }
+
+  function triggerConfigSummary(tr) {
+    const c = tr && tr.config ? tr.config : {};
+    if (!tr) return '—';
+    switch (tr.kind) {
+      case 'Manual': return t('No extra settings');
+      case 'DAI': return t('{0} rule(s)', [tr.rules_count === undefined ? 0 : tr.rules_count]);
+      case 'RecurringSegment': return t('{0} min · auto start {1} · next due {2}', [c.segment_minutes, c.auto_start ? t('on') : t('off'), c.next_due_secs]);
+      case 'CalDav': return (c.calendar_url || '—') + ' · ' + t('{0} min', [c.duration_minutes]);
+      case 'WebService': return t('port {0} · manual {1}', [c.port, c.allow_manual_control === false ? t('off') : t('on')]);
+      default: return '—';
+    }
+  }
+
+  function renderTriggerSummary(data) {
+    if (!els.triggerSummary) return;
+    const s = (data && data.summary) || {};
+    const chips = [
+      t('{0} triggers', [s.total || 0]),
+      t('{0} enabled', [s.enabled || 0]),
+      t('{0} evaluations', [s.evaluations || 0]),
+      t('{0} matches', [s.matches || 0]),
+      t('{0} applied', [s.applied || 0]),
+      t('{0} rejected', [s.rejected || 0]),
+    ];
+    els.triggerSummary.replaceChildren(...chips.map((c) => h('span', { class: 'chip', text: c })));
+  }
+
+  function renderTriggerAudit(tr) {
+    if (!tr || !els.triggerAuditPanel) return;
+    state.triggerAuditId = tr.id;
+    els.triggerAuditPanel.hidden = false;
+    if (els.triggerAuditTitle) els.triggerAuditTitle.textContent = t('Trigger metrics & audit — {0}', [tr.name]);
+    if (els.triggerAuditChip) els.triggerAuditChip.textContent = '#' + tr.id + ' · ' + tr.kind;
+    const m = tr.metrics || {};
+    if (els.triggerAuditMetrics) {
+      els.triggerAuditMetrics.replaceChildren();
+      const rows = [
+        [t('Evaluations'), String(m.evaluations || 0)],
+        [t('Matches'), String(m.matches || 0)],
+        [t('Applied'), String(m.applied || 0)],
+        [t('Rejected'), String(m.rejected || 0)],
+        [t('Last evaluation'), m.last_eval_secs ? new Date(Number(m.last_eval_secs) * 1000).toLocaleString() : '—'],
+        [t('Channel'), '#' + tr.channel_id + ' ' + (tr.channel_name || '') + ' · ' + (tr.channel_state || '—')],
+      ];
+      for (const [k, v] of rows) {
+        els.triggerAuditMetrics.appendChild(h('dt', { text: k }));
+        els.triggerAuditMetrics.appendChild(h('dd', { text: String(v) }));
+      }
+    }
+    if (els.triggerAuditBody) {
+      const audit = Array.isArray(tr.audit) ? tr.audit : [];
+      els.triggerAuditBody.replaceChildren();
+      if (audit.length === 0) {
+        els.triggerAuditBody.appendChild(emptyRow(9, t('No evaluations recorded yet.')));
+      } else {
+        append(els.triggerAuditBody, audit.map((a) => h('tr', null,
+          h('td', { class: 'mono', text: a.at_secs ? new Date(Number(a.at_secs) * 1000).toLocaleString() : '—' }),
+          h('td', { text: a.outcome || '—' }),
+          h('td', { text: a.action || '—' }),
+          h('td', { text: a.matched ? t('yes') : t('no') }),
+          h('td', { text: a.applied ? t('yes') : t('no') }),
+          h('td', { text: a.channel_state || '—' }),
+          h('td', { class: 'mono', text: a.job_id === null || a.job_id === undefined ? '—' : String(a.job_id) }),
+          h('td', { text: a.reason || '—' }),
+          h('td', { class: 'mono', text: JSON.stringify(a.input === undefined ? null : a.input) }))));
+      }
+    }
+  }
+
+  function renderTriggers() {
+    if (!els.triggersBody) return;
+    const list = state.triggers;
+    if (els.triggersCount) els.triggersCount.textContent = plural(list.length, 'trigger');
+    els.triggersBody.replaceChildren();
+    if (list.length === 0) {
+      els.triggersBody.appendChild(emptyRow(8, t('No persisted triggers yet. Create one above.')));
+      return;
+    }
+    append(els.triggersBody, list.map((tr) => {
+      const m = tr.metrics || {};
+      return h('tr', null,
+        h('td', { class: 'mono', text: '#' + tr.id }),
+        h('td', { class: 'strong', text: tr.name }),
+        h('td', null, h('span', { class: 'tag', text: tr.kind })),
+        h('td', { text: '#' + tr.channel_id + ' ' + (tr.channel_name || '') + ' · ' + (tr.channel_state || '—') }),
+        h('td', null, h('span', { class: 'tag', text: tr.enabled ? t('Enabled') : t('Disabled') })),
+        h('td', { class: 'mono', text: triggerConfigSummary(tr) }),
+        h('td', { class: 'mono', text: t('{0} eval · {1} match · {2} applied · {3} rejected', [m.evaluations || 0, m.matches || 0, m.applied || 0, m.rejected || 0]) }),
+        h('td', null, h('div', { class: 'row-actions compact-actions' },
+          h('button', { class: 'btn sm', type: 'button', dataset: { triggerAction: 'edit', id: tr.id } }, t('Edit')),
+          h('button', { class: 'btn sm', type: 'button', dataset: { triggerAction: tr.enabled ? 'disable' : 'enable', id: tr.id } }, tr.enabled ? t('Disable') : t('Enable')),
+          h('button', { class: 'btn sm', type: 'button', dataset: { triggerAction: 'test', id: tr.id } }, t('Test')),
+          h('button', { class: 'btn sm', type: 'button', dataset: { triggerAction: 'audit', id: tr.id } }, t('Audit')),
+          h('button', { class: 'btn sm danger', type: 'button', dataset: { triggerAction: 'delete', id: tr.id } }, t('Delete')))));
+    }));
+  }
+
+  async function loadTriggers() {
+    if (!els.triggersBody) return;
+    try {
+      const data = await api('GET', '/api/triggers');
+      state.triggers = data && Array.isArray(data.triggers) ? data.triggers : [];
+      state.triggerDefaults = data && data.defaults ? data.defaults : state.triggerDefaults;
+      state.triggerLimits = data && data.limits ? data.limits : null;
+      state.triggerChannels = data && Array.isArray(data.channels) ? data.channels : [];
+      populateTriggerChannels();
+      renderTriggerSummary(data);
+      renderTriggers();
+      hideAlert('load-triggers');
+      if (state.triggerAuditId) {
+        const tr = state.triggers.find((x) => x.id === state.triggerAuditId);
+        if (tr) renderTriggerAudit(tr);
+      }
+    } catch (err) {
+      setAlert('load-triggers', t('Could not load triggers — {0}', [err.message]), 'error');
+    }
+  }
+
+  function triggerTestFieldSpecs(kind) {
+    if (kind === 'DAI') {
+      return [
+        { id: 'trigger-test-seg', label: t('Segmentation type id'), type: 'number', value: '16', min: 0, max: 65535 },
+        { id: 'trigger-test-event', label: t('Event id'), type: 'number', value: '42', min: 0 },
+      ];
+    }
+    if (kind === 'RecurringSegment') {
+      return [{ id: 'trigger-test-hint-recurring', label: t('Recurring test input'), type: 'static', text: t('Evaluation matches when now_secs reaches next_due_secs (shown in the config column / audit).') }];
+    }
+    if (kind === 'CalDav') {
+      return [
+        { id: 'trigger-test-event-start', label: t('Event start (Unix epoch seconds)'), type: 'number', value: String(Math.floor(Date.now() / 1000) + 300), min: 0 },
+        { id: 'trigger-test-duration', label: t('Duration minutes (15–540, optional)'), type: 'number', min: 15, max: 540, placeholder: t('Uses trigger config when empty') },
+        { id: 'trigger-test-base-name', label: t('Base Name'), placeholder: t('Optional job base name') },
+      ];
+    }
+    if (kind === 'WebService') {
+      return [{ id: 'trigger-test-base-name', label: t('Base Name'), placeholder: t('Optional job base name') }];
+    }
+    return [
+      { id: 'trigger-test-action', label: t('Manual action'), type: 'select', options: [['start', t('start (record)')], ['stop', t('stop')]] },
+      { id: 'trigger-test-base-name', label: t('Base Name'), placeholder: t('Optional job base name') },
+    ];
+  }
+
+  function renderTriggerTestFields(kind) {
+    if (!els.triggerTestFields) return;
+    els.triggerTestFields.replaceChildren();
+    for (const f of triggerTestFieldSpecs(kind)) {
+      if (f.type === 'static') {
+        els.triggerTestFields.appendChild(h('p', { class: 'muted', text: f.text }));
+        continue;
+      }
+      let control;
+      if (f.type === 'select') {
+        control = h('select', { id: f.id }, ...f.options.map(([v, label]) => h('option', { value: v, text: label })));
+      } else {
+        control = h('input', {
+          id: f.id, type: f.type || 'text', autocomplete: 'off',
+          value: f.value === undefined ? null : f.value,
+          placeholder: f.placeholder || null,
+          min: f.min === undefined ? null : String(f.min),
+          max: f.max === undefined ? null : String(f.max),
+          step: f.type === 'number' ? '1' : null,
+        });
+      }
+      els.triggerTestFields.appendChild(h('label', { class: 'cfg-field' }, h('span', { class: 'cfg-label', text: f.label }), control));
+    }
+    els.triggerTestFields.appendChild(h('label', { class: 'cfg-field' },
+      h('span', { class: 'cfg-label', text: t('Now (Unix epoch seconds, optional)') }),
+      h('input', { id: 'trigger-test-now', type: 'number', min: '0', step: '1', placeholder: t('Leave empty for current time'), autocomplete: 'off' })));
+    els.triggerTestFields.appendChild(h('label', { class: 'check cfg-check' },
+      h('input', { id: 'trigger-test-apply', type: 'checkbox' }),
+      h('span', { text: t('Apply to engine (real transition; off = dry run)') })));
+  }
+
+  function openTriggerTest(tr) {
+    if (!els.triggerTestPanel) return;
+    state.triggerTestId = tr.id;
+    state.triggerTestTrigger = tr;
+    els.triggerTestPanel.hidden = false;
+    if (els.triggerTestTitle) els.triggerTestTitle.textContent = t('Test trigger — {0}', [tr.name]);
+    if (els.triggerTestChip) els.triggerTestChip.textContent = '#' + tr.id + ' · ' + tr.kind;
+    renderTriggerTestFields(tr.kind);
+    if (els.triggerTestOutput) els.triggerTestOutput.textContent = t('No test result yet.');
+    hideAlert('msg-trigger-test');
+    if (typeof els.triggerTestPanel.scrollIntoView === 'function') els.triggerTestPanel.scrollIntoView({ block: 'nearest' });
+  }
+
+  function closeTriggerTest() {
+    state.triggerTestId = null;
+    state.triggerTestTrigger = null;
+    if (els.triggerTestPanel) els.triggerTestPanel.hidden = true;
+    hideAlert('msg-trigger-test');
+  }
+
+  async function submitTriggerTest() {
+    const tr = state.triggerTestTrigger;
+    if (!tr) return;
+    const val = (id) => { const el = $(id); return el ? String(el.value).trim() : ''; };
+    const checked = (id) => { const el = $(id); return Boolean(el && el.checked); };
+    const payload = {};
+    if (tr.kind === 'Manual') {
+      payload.action = val('trigger-test-action') || 'start';
+      if (val('trigger-test-base-name')) payload.base_name = val('trigger-test-base-name');
+    } else if (tr.kind === 'DAI') {
+      const seg = Number(val('trigger-test-seg'));
+      const ev = Number(val('trigger-test-event'));
+      if (!Number.isInteger(seg) || seg < 0 || seg > 65535) { setAlert('msg-trigger-test', t('Segmentation type id must be an integer 0–65535.'), 'error'); return; }
+      if (!Number.isInteger(ev) || ev < 0) { setAlert('msg-trigger-test', t('Event id must be a non-negative integer.'), 'error'); return; }
+      payload.segmentation_type_id = seg;
+      payload.event_id = ev;
+    } else if (tr.kind === 'CalDav') {
+      const raw = val('trigger-test-event-start');
+      const start = Number(raw);
+      if (raw === '' || !Number.isInteger(start) || start < 0) { setAlert('msg-trigger-test', t('Event start must be a non-negative integer (Unix epoch seconds).'), 'error'); return; }
+      payload.event_start_secs = start;
+      if (val('trigger-test-duration') !== '') payload.duration_minutes = Number(val('trigger-test-duration'));
+      if (val('trigger-test-base-name')) payload.base_name = val('trigger-test-base-name');
+    } else if (tr.kind === 'WebService') {
+      if (val('trigger-test-base-name')) payload.base_name = val('trigger-test-base-name');
+    }
+    if (val('trigger-test-now') !== '') {
+      const n = Number(val('trigger-test-now'));
+      if (!Number.isInteger(n) || n < 0) { setAlert('msg-trigger-test', t('Now must be a non-negative integer (Unix epoch seconds).'), 'error'); return; }
+      payload.now_secs = n;
+    }
+    payload.apply = checked('trigger-test-apply');
+    if (els.triggerTestRun) els.triggerTestRun.disabled = true;
+    try {
+      const res = await api('POST', '/api/triggers/' + encodeURIComponent(tr.id) + '/test', payload);
+      if (els.triggerTestOutput) els.triggerTestOutput.textContent = JSON.stringify(res, null, 2);
+      const reason = res && res.reason ? ' · ' + res.reason : '';
+      const ok = Boolean(res && res.matched);
+      setAlert('msg-trigger-test', t('Evaluation: {0} · action {1} · applied {2}{3}', [res.outcome || '—', res.action || '—', res.applied ? t('yes') : t('no'), reason]), ok ? 'ok' : 'error');
+      const detail = await api('GET', '/api/triggers/' + encodeURIComponent(tr.id));
+      if (detail && detail.trigger) renderTriggerAudit(detail.trigger);
+      await loadTriggers();
+    } catch (err) {
+      setAlert('msg-trigger-test', t('Trigger test failed — {0}', [err.message]), 'error');
+    } finally {
+      if (els.triggerTestRun) els.triggerTestRun.disabled = false;
+    }
+  }
+
+  function bindTriggers() {
+    if (!els.triggerForm || !els.triggersBody) return;
+    els.triggerKind.addEventListener('change', () => {
+      if (els.triggerKind.value === 'DAI' && !els.triggerDaiRules.value.trim()) {
+        els.triggerDaiRules.value = defaultTriggerConfig('DAI').rules_xml || '';
+      }
+      syncTriggerKindFields();
+    });
+    els.triggerForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const editing = state.triggerEditingId;
+      const kind = els.triggerKind.value;
+      const name = els.triggerName.value.trim();
+      const channelId = Number(els.triggerChannel.value);
+      if (!name) { setAlert('msg-trigger', t('Trigger name is required.'), 'error'); return; }
+      if (!Number.isInteger(channelId) || channelId < 1) { setAlert('msg-trigger', t('Select a channel for the trigger.'), 'error'); return; }
+      const payload = { name, kind, channel_id: channelId, enabled: Boolean(els.triggerEnabled.checked), config: buildTriggerConfig(kind) };
+      if (els.triggerSubmit) els.triggerSubmit.disabled = true;
+      try {
+        let res;
+        if (editing) res = await api('PUT', '/api/triggers/' + encodeURIComponent(editing), payload);
+        else res = await api('POST', '/api/triggers', payload);
+        const tr = res && res.trigger ? res.trigger : {};
+        setAlert('msg-trigger', editing
+          ? t('Trigger "{0}" updated ({1} · {2}).', [tr.name || name, tr.kind || kind, tr.enabled ? t('Enabled') : t('Disabled')])
+          : t('Trigger "{0}" created ({1} · #{2}).', [tr.name || name, tr.kind || kind, tr.id === undefined ? '?' : tr.id]), 'ok');
+        resetTriggerForm();
+        await loadTriggers();
+      } catch (err) {
+        setAlert('msg-trigger', editing ? t('Save trigger failed — {0}', [err.message]) : t('Create trigger failed — {0}', [err.message]), 'error');
+      } finally {
+        if (els.triggerSubmit) els.triggerSubmit.disabled = false;
+      }
+    });
+    if (els.triggerCancelEdit) {
+      els.triggerCancelEdit.addEventListener('click', () => {
+        resetTriggerForm();
+        hideAlert('msg-trigger');
+      });
+    }
+    els.triggersBody.addEventListener('click', async (ev) => {
+      const btn = closestFromEvent(ev, 'button[data-trigger-action]');
+      if (!btn || btn.disabled) return;
+      const id = Number(btn.dataset.id);
+      const action = btn.dataset.triggerAction;
+      const tr = state.triggers.find((x) => x.id === id);
+      if (!tr) return;
+      if (action === 'edit') {
+        fillTriggerForm(tr);
+        hideAlert('msg-trigger');
+        return;
+      }
+      if (action === 'enable' || action === 'disable') {
+        btn.disabled = true;
+        try {
+          const res = await api('POST', '/api/triggers/' + encodeURIComponent(id) + '/' + action, {});
+          const updated = res && res.trigger ? res.trigger : tr;
+          setAlert('msg-trigger', action === 'enable'
+            ? t('Trigger "{0}" enabled.', [updated.name])
+            : t('Trigger "{0}" disabled.', [updated.name]), 'ok');
+          await loadTriggers();
+        } catch (err) {
+          setAlert('msg-trigger', t('Trigger update failed — {0}', [err.message]), 'error');
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+      if (action === 'audit') {
+        try {
+          const res = await api('GET', '/api/triggers/' + encodeURIComponent(id));
+          if (res && res.trigger) renderTriggerAudit(res.trigger);
+        } catch (err) {
+          setAlert('msg-trigger', t('Could not load trigger audit — {0}', [err.message]), 'error');
+        }
+        return;
+      }
+      if (action === 'test') {
+        openTriggerTest(tr);
+        return;
+      }
+      if (action === 'delete') {
+        showConfirm(t('Delete trigger?'), t('Delete trigger "{0}" (#{1})? Its metrics and audit history are removed.', [tr.name, tr.id]), t('Delete'), async () => {
+          try {
+            await api('DELETE', '/api/triggers/' + encodeURIComponent(id));
+            setAlert('msg-trigger', t('Trigger "{0}" deleted.', [tr.name]), 'ok');
+            if (state.triggerEditingId === id) resetTriggerForm();
+            if (state.triggerAuditId === id) {
+              state.triggerAuditId = null;
+              if (els.triggerAuditPanel) els.triggerAuditPanel.hidden = true;
+            }
+            if (state.triggerTestId === id) closeTriggerTest();
+          } catch (err) {
+            setAlert('msg-trigger', t('Delete trigger failed — {0}', [err.message]), 'error');
+          }
+          await loadTriggers();
+        });
+      }
+    });
+    if (els.triggerTestForm) {
+      els.triggerTestForm.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        submitTriggerTest();
+      });
+    }
+    if (els.triggerTestCancel) {
+      els.triggerTestCancel.addEventListener('click', () => closeTriggerTest());
+    }
+  }
+
+  function bindLanguage() {
+    const I = ocI18n();
+    if (!I || !els.languageSelect) return;
+    const initial = I.currentLanguage ? I.currentLanguage() : (I.normalizeLanguage ? I.normalizeLanguage('en') : 'en');
+    state.language = initial;
+    els.languageSelect.value = initial;
+    els.languageSelect.addEventListener('change', () => {
+      const lang = I.setLanguage(els.languageSelect.value);
+      state.language = lang;
+      els.languageSelect.value = lang;
+    });
+  }
+
   /* ------------------- DAI tools + SNMP trap preview ---------------- */
 
   function bindDaiTools() {
@@ -5363,6 +6144,8 @@
           await loadStores();
         } else if (state.sourceView === 'settings') {
           await loadSettings();
+        } else if (state.sourceView === 'triggers') {
+          await loadTriggers();
         }
       } else if (app === 'snmp') {
         await loadSnmp();
@@ -5384,8 +6167,12 @@
   bindLiveStream();
   bindSourceDefs();
   bindStores();
+  bindTriggers();
+  bindLanguage();
   bindDaiTools();
   bindSnmpTraps();
+  resetStoreForm();
+  resetTriggerForm();
   syncSegment(els.chTrigger, els.chSegment);
   syncSegment(els.wfTrigger, els.wfSegment);
   syncSegment(els.tapeTrigger, els.tapeSegment);

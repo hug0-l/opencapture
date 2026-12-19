@@ -7,6 +7,7 @@
   <title>OpenCapture Console</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%23131a22'/%3E%3Ccircle cx='24' cy='24' r='13' fill='none' stroke='%23ff8a4c' stroke-width='4' stroke-dasharray='61 21' transform='rotate(-45 24 24)'/%3E%3Ccircle cx='24' cy='24' r='5.5' fill='%23ff5d5d'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/i18n.js" defer></script>
   <script src="/ui/app.js" defer></script>
 </head>
 <body>
@@ -38,6 +39,13 @@
           <span id="health-text">Connecting…</span>
         </span>
         <span class="version" id="version" title="OpenCapture version">v—</span>
+        <label class="lang-switch" for="language-select" title="Interface language">
+          <span class="lang-label">Language</span>
+          <select id="language-select" data-i18n-skip aria-label="Interface language">
+            <option value="en">English</option>
+            <option value="zh-Hant">繁體中文</option>
+          </select>
+        </label>
         <a class="btn ghost" href="/api/openapi.json" target="_blank" rel="noopener">OpenAPI</a>
       </div>
     </div>
@@ -1055,10 +1063,10 @@
 
         <article class="card doc-card">
           <div class="pane-head">
-            <h3>Add Live Store</h3>
-            <span class="chip">POST /api/stores</span>
+            <h3 id="store-form-title">Add Live Store</h3>
+            <span class="chip" id="store-form-mode">POST /api/stores</span>
           </div>
-          <p class="muted">Create a store with name, location, optional UNC alias and the reported disk usage used to classify <code>disk_state</code> against the active thresholds.</p>
+          <p class="muted">Create or edit a store with name, location, optional UNC alias, reported disk usage and a cleanup policy (per-store expiry override, automatic cleanup, bounded batch limit and purge policy). Editing sends <code>PUT /api/stores/{name}</code>.</p>
           <div class="alert" id="msg-store" role="alert" hidden></div>
           <form id="store-form" autocomplete="off" novalidate>
             <div class="cfg-grid">
@@ -1066,10 +1074,34 @@
               <label class="cfg-field"><span class="cfg-label">Location</span><input id="store-location" type="text" placeholder="D:\Media or \\server\share"></label>
               <label class="cfg-field"><span class="cfg-label">Alias (optional, UNC when set)</span><input id="store-alias" type="text" placeholder="\\server\alias"></label>
               <label class="cfg-field"><span class="cfg-label">Disk used % (reported)</span><input id="store-used" type="number" min="0" max="100" step="0.1" value="0"><span class="hint">0–100; classified as Ok / Warning / Critical.</span></label>
+              <label class="check cfg-check"><input id="store-enabled" type="checkbox" checked><span>Store enabled</span></label>
             </div>
+            <fieldset class="cfg-group">
+              <legend>Cleanup policy</legend>
+              <div class="cfg-grid">
+                <label class="cfg-field"><span class="cfg-label">Job expiry override</span>
+                  <select id="store-expiry-mode">
+                    <option value="inherit">Inherit global setting</option>
+                    <option value="disabled">Disable expiry (0 hours)</option>
+                    <option value="custom">Custom hours</option>
+                  </select>
+                  <span class="hint">Inherit uses System Settings job expiry; 0 hours disables expiry for this store.</span>
+                </label>
+                <label class="cfg-field"><span class="cfg-label">Custom expiry hours (0–8760)</span><input id="store-expiry-hours" type="number" min="0" max="8760" step="1" value="24"></label>
+                <label class="cfg-field"><span class="cfg-label">Cleanup batch limit (1–1000)</span><input id="store-batch-limit" type="number" min="1" max="1000" step="1" value="100"></label>
+                <label class="cfg-field"><span class="cfg-label">Purge policy</span>
+                  <select id="store-purge-policy">
+                    <option value="ExpiredOnly">ExpiredOnly — purge expired terminal jobs only</option>
+                    <option value="OldestFirst">OldestFirst — also purge oldest terminal jobs at Critical usage</option>
+                  </select>
+                </label>
+                <label class="check cfg-check"><input id="store-auto-cleanup" type="checkbox"><span>Run automatic cleanup on scheduler ticks</span></label>
+              </div>
+            </fieldset>
             <div class="form-actions">
-              <button class="btn primary" type="submit">Add Store</button>
-              <span class="form-note">Validated by <code>storage::validate_live_store</code>: name/location required; alias requires both paths to be UNC.</span>
+              <button class="btn primary" type="submit" id="store-submit">Add Store</button>
+              <button class="btn ghost" type="button" id="store-cancel-edit" hidden>Cancel edit</button>
+              <span class="form-note">Validated by <code>storage::validate_live_store</code> and <code>storage::StorePolicy</code>: name/location required; alias requires both paths to be UNC; batch limit 1–1000.</span>
             </div>
           </form>
         </article>
@@ -1083,13 +1115,30 @@
           <div class="table-wrap flush">
             <table class="compact ports-table">
               <thead>
-                <tr><th scope="col">Name</th><th scope="col">Location</th><th scope="col">Alias</th><th scope="col">Enabled</th><th scope="col">Used %</th><th scope="col">Disk state</th><th scope="col">Manage</th></tr>
+                <tr><th scope="col">Name</th><th scope="col">Location</th><th scope="col">Alias</th><th scope="col">Enabled</th><th scope="col">Used %</th><th scope="col">Disk state</th><th scope="col">Policy</th><th scope="col">Jobs</th><th scope="col">Cleanup runs</th><th scope="col">Manage</th></tr>
               </thead>
               <tbody id="stores-body">
-                <tr class="empty"><td colspan="7">No Live Stores yet. Add one above.</td></tr>
+                <tr class="empty"><td colspan="10">No Live Stores yet. Add one above.</td></tr>
               </tbody>
             </table>
           </div>
+        </article>
+
+        <article class="card doc-card" id="store-detail-panel">
+          <div class="pane-head">
+            <h3 id="store-detail-title">Store status &amp; cleanup</h3>
+            <span class="chip" id="store-detail-chip">select a store</span>
+          </div>
+          <p class="muted">Select <strong>Status</strong> on a store to load <code>GET /api/stores/{name}</code>, <strong>Preview</strong> for a <code>dry_run</code> cleanup selection, or <strong>Cleanup</strong> to purge eligible terminal job records through <code>POST /api/stores/{name}/cleanup</code>. Cleanup removes terminal job history only; files on disk are not deleted.</p>
+          <div class="alert" id="msg-store-detail" role="alert" hidden></div>
+          <dl class="kv wide" id="store-detail-body"><dt>—</dt><dd>No store selected.</dd></dl>
+          <div class="table-wrap flush" id="store-cleanup-wrap" hidden>
+            <table class="compact">
+              <thead><tr><th scope="col">Cleanup time</th><th scope="col">Mode</th><th scope="col">Purged</th><th scope="col">Expired</th><th scope="col">Pressure</th><th scope="col">Remaining terminal</th><th scope="col">Batch limit</th><th scope="col">Disk state</th></tr></thead>
+              <tbody id="store-cleanup-history"></tbody>
+            </table>
+          </div>
+          <pre class="mono" id="store-cleanup-result" aria-live="polite" hidden></pre>
         </article>
       </div>
 
@@ -1166,6 +1215,110 @@
             </dl>
           </article>
         </div>
+
+        <article class="card doc-card" id="trigger-manager">
+          <div class="pane-head">
+            <h3>Trigger Manager</h3>
+            <span class="chip">GET/POST /api/triggers</span>
+          </div>
+          <p class="muted">Create, edit, enable/disable, delete and test persisted triggers. Triggers bind to a real capture channel; test evaluations run deterministically against the engine (dry run by default, or apply the real start/stop/queue transition with <strong>Apply to engine</strong>). Every evaluation is recorded in trigger metrics and the newest 20 audit entries.</p>
+          <div class="row-actions" id="trigger-summary"></div>
+          <div class="alert" id="msg-trigger" role="alert" hidden></div>
+          <form id="trigger-form" autocomplete="off" novalidate>
+            <div class="cfg-grid">
+              <label class="cfg-field"><span class="cfg-label">Trigger name</span><input id="trigger-name" type="text" maxlength="120" placeholder="Studio Start"></label>
+              <label class="cfg-field"><span class="cfg-label">Trigger kind</span>
+                <select id="trigger-kind">
+                  <option value="Manual">Manual</option>
+                  <option value="DAI">DAI</option>
+                  <option value="RecurringSegment">RecurringSegment</option>
+                  <option value="CalDav">CalDav</option>
+                  <option value="WebService">WebService</option>
+                </select>
+              </label>
+              <label class="cfg-field"><span class="cfg-label">Channel</span><select id="trigger-channel"></select></label>
+              <label class="check cfg-check"><input id="trigger-enabled" type="checkbox" checked><span>Trigger enabled</span></label>
+            </div>
+            <fieldset class="cfg-group" id="trigger-config-dai" hidden>
+              <legend>DAI rules XML</legend>
+              <label class="cfg-field"><span class="cfg-label">SCTE-104 rules XML</span><textarea id="trigger-dai-rules" rows="5" spellcheck="false"></textarea><span class="hint">Must contain &lt;triggers&gt; with at least one &lt;rule&gt;; parsed by <code>dai::parse_dai_rules</code>.</span></label>
+            </fieldset>
+            <fieldset class="cfg-group" id="trigger-config-recurring" hidden>
+              <legend>Recurring Segment settings</legend>
+              <div class="cfg-grid">
+                <label class="cfg-field"><span class="cfg-label">Segment minutes (5–480)</span><input id="trigger-segment-minutes" type="number" min="5" max="480" step="1" value="60"></label>
+                <label class="check cfg-check"><input id="trigger-auto-start" type="checkbox"><span>Begin recording on workflow activation</span></label>
+              </div>
+            </fieldset>
+            <fieldset class="cfg-group" id="trigger-config-caldav" hidden>
+              <legend>CalDAV settings</legend>
+              <div class="cfg-grid">
+                <label class="cfg-field"><span class="cfg-label">Calendar URL</span><input id="trigger-calendar-url" type="url" placeholder="calendar.example/dav" spellcheck="false"></label>
+                <label class="cfg-field"><span class="cfg-label">Event duration (15–540 minutes)</span><input id="trigger-calldav-duration" type="number" min="15" max="540" step="1" value="30"></label>
+                <label class="check cfg-check"><input id="trigger-allow-manual-cal" type="checkbox" checked><span>Allow manual control</span></label>
+              </div>
+            </fieldset>
+            <fieldset class="cfg-group" id="trigger-config-webservice" hidden>
+              <legend>Web Service settings</legend>
+              <div class="cfg-grid">
+                <label class="cfg-field"><span class="cfg-label">Port (1–65535, not reserved)</span><input id="trigger-port" type="number" min="1" max="65535" step="1" value="17000"><span class="hint">Reserved ports: 8083, 8084, 8089, 8090, 15000, 18000. Ports must be unique across Web Service triggers.</span></label>
+                <label class="check cfg-check"><input id="trigger-allow-manual-ws" type="checkbox" checked><span>Allow manual control</span></label>
+              </div>
+            </fieldset>
+            <div class="form-actions">
+              <button class="btn primary" type="submit" id="trigger-submit">Create trigger</button>
+              <button class="btn ghost" type="button" id="trigger-cancel-edit" hidden>Cancel edit</button>
+              <span class="form-note">Validated by <code>triggers::CaptureTrigger</code>: unique name/port, channel must exist, kind-specific config bounds.</span>
+            </div>
+          </form>
+
+          <div class="pane-head">
+            <h4>Persisted triggers</h4>
+            <span class="chip" id="triggers-count">0 triggers</span>
+          </div>
+          <div class="alert error" id="load-triggers" role="status" hidden></div>
+          <div class="table-wrap flush">
+            <table class="compact ports-table">
+              <thead>
+                <tr><th scope="col">ID</th><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Channel</th><th scope="col">Enabled</th><th scope="col">Config</th><th scope="col">Metrics</th><th scope="col">Manage</th></tr>
+              </thead>
+              <tbody id="triggers-body">
+                <tr class="empty"><td colspan="8">No persisted triggers yet. Create one above.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card doc-card" id="trigger-test-panel" hidden>
+          <div class="pane-head">
+            <h3 id="trigger-test-title">Test trigger</h3>
+            <span class="chip" id="trigger-test-chip">dry run</span>
+          </div>
+          <p class="muted">Build a deterministic evaluation input for <code>POST /api/triggers/{id}/test</code>. Leave <strong>Apply to engine</strong> off for a side-effect-free prediction; enable it to perform the real channel/job transition.</p>
+          <div class="alert" id="msg-trigger-test" role="alert" hidden></div>
+          <form id="trigger-test-form" autocomplete="off" novalidate>
+            <div class="cfg-grid" id="trigger-test-fields"></div>
+            <div class="form-actions">
+              <button class="btn primary" type="submit" id="trigger-test-run">Run test</button>
+              <button class="btn ghost" type="button" id="trigger-test-cancel">Close test</button>
+            </div>
+          </form>
+          <pre class="mono" id="trigger-test-output" aria-live="polite">No test result yet.</pre>
+        </article>
+
+        <article class="card doc-card" id="trigger-audit-panel" hidden>
+          <div class="pane-head">
+            <h3 id="trigger-audit-title">Trigger metrics &amp; audit</h3>
+            <span class="chip" id="trigger-audit-chip">—</span>
+          </div>
+          <dl class="kv wide" id="trigger-audit-metrics"><dt>—</dt><dd>No trigger selected.</dd></dl>
+          <div class="table-wrap flush">
+            <table class="compact">
+              <thead><tr><th scope="col">Time</th><th scope="col">Outcome</th><th scope="col">Action</th><th scope="col">Matched</th><th scope="col">Applied</th><th scope="col">Channel state</th><th scope="col">Job</th><th scope="col">Reason</th><th scope="col">Input</th></tr></thead>
+              <tbody id="trigger-audit-body"></tbody>
+            </table>
+          </div>
+        </article>
 
         <article class="card doc-card" id="dai-tools">
           <div class="card-head">

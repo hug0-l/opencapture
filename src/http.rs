@@ -20,8 +20,9 @@ use crate::snmp_agent;
 use crate::sources::{self, Source, SourceKind};
 use crate::spec;
 use crate::storage::{self, LiveStore};
+use crate::triggers::{self, CaptureTrigger};
 use crate::ui;
-use crate::workflow::{CaptureEngine, Channel, ChannelState, RecordOptions, TriggerKind};
+use crate::workflow::{CaptureEngine, Channel, ChannelState, RecordOptions, StoreCleanupOverrides, TriggerKind};
 use serde_json::{json, Value};
 
 /// JSON representation of a channel (shared by list, get and create responses).
@@ -2372,6 +2373,125 @@ pub fn csv_response(engine: &CaptureEngine, method: &str, path: &str) -> Option<
     Some((200, "text/csv; charset=utf-8", csv))
 }
 
+fn now_epoch_secs() -> u64 {
+    crate::workflow::unix_now_secs().max(0.0).floor() as u64
+}
+
+fn terminal_job_count(engine: &CaptureEngine) -> usize {
+    engine.jobs.iter().filter(|j| matches!(j.state, ChannelState::Complete | ChannelState::Failed)).count()
+}
+
+fn expired_terminal_job_count(engine: &CaptureEngine, expiry_hours: u32, now_secs: u64) -> usize {
+    engine.jobs.iter()
+        .filter(|j| matches!(j.state, ChannelState::Complete | ChannelState::Failed))
+        .filter(|j| storage::job_expired_at(j.created_secs, now_secs, expiry_hours))
+        .count()
+}
+
+fn store_cleanup_defaults_json() -> Value {
+    json!({
+        "cleanup_batch_limit": storage::DEFAULT_CLEANUP_BATCH_LIMIT,
+        "max_cleanup_batch_limit": storage::MAX_CLEANUP_BATCH_LIMIT,
+        "max_store_expiry_hours": storage::MAX_STORE_EXPIRY_HOURS,
+        "max_cleanup_history": storage::MAX_CLEANUP_HISTORY,
+        "purge_policies": ["ExpiredOnly", "OldestFirst"],
+    })
+}
+
+/// Status/detail view for one Live Store: model + policy + reported usage/disk state +
+/// effective expiry + bounded cleanup statistics and an expiration summary of engine jobs.
+fn store_detail_json(engine: &CaptureEngine, store: &LiveStore, now_secs: u64) -> Value {
+    let warn = engine.settings.warn_pct;
+    let critical = engine.settings.critical_pct;
+    let used = engine.store_usage.get(&store.name).copied().unwrap_or(0.0);
+    let mut v = storage::store_view(store, used, warn, critical);
+    let effective = storage::effective_expiry_hours(&store.policy, engine.settings.job_expiry_hours);
+    let stats = engine.store_cleanup.get(&store.name).cloned().unwrap_or_default();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("effective_expiry_hours".into(), json!(effective));
+        o.insert("expiry_enabled".into(), json!(effective > 0));
+        o.insert("expiry_age_secs".into(), json!(storage::expiry_age_secs(effective)));
+        o.insert("cleanup".into(), stats.to_json());
+        o.insert("terminal_jobs".into(), json!(terminal_job_count(engine)));
+        o.insert("expired_terminal_jobs".into(), json!(expired_terminal_job_count(engine, effective, now_secs)));
+        o.insert("thresholds".into(), engine.settings.thresholds_json());
+    }
+    v
+}
+
+fn parse_cleanup_request(body: &str) -> Result<(u64, StoreCleanupOverrides), (u16, Value)> {
+    if body.trim().is_empty() {
+        return Ok((now_epoch_secs(), StoreCleanupOverrides::default()));
+    }
+    let v = match json_body(body) { Ok(v) => v, Err(e) => return Err(e) };
+    let Some(o) = v.as_object() else {
+        return Err((400, json!({"error": "cleanup body must be a JSON object"})));
+    };
+    for key in o.keys() {
+        if !["batch_limit", "purge_policy", "job_expiry_hours", "dry_run", "now_secs"].contains(&key.as_str()) {
+            return Err((400, json!({"error": format!("unknown cleanup field '{key}'")})));
+        }
+    }
+    let mut ov = StoreCleanupOverrides::default();
+    if let Some(x) = o.get("batch_limit") {
+        if !x.is_null() {
+            let n = match x.as_u64() {
+                Some(n) if (1..=storage::MAX_CLEANUP_BATCH_LIMIT as u64).contains(&n) => n as u32,
+                _ => return Err((400, json!({"error": format!("batch_limit must be 1..={}", storage::MAX_CLEANUP_BATCH_LIMIT)}))),
+            };
+            ov.batch_limit = Some(n);
+        }
+    }
+    if let Some(x) = o.get("purge_policy") {
+        if !x.is_null() {
+            let s = x.as_str().ok_or_else(|| (400, json!({"error": "purge_policy must be a string"})))?;
+            let p = storage::PurgePolicy::parse(s)
+                .ok_or_else(|| (400, json!({"error": format!("purge_policy must be ExpiredOnly or OldestFirst (got '{s}')")})))?;
+            ov.purge_policy = Some(p);
+        }
+    }
+    if let Some(x) = o.get("job_expiry_hours") {
+        if !x.is_null() {
+            let n = match x.as_u64() {
+                Some(n) if n <= storage::MAX_STORE_EXPIRY_HOURS as u64 => n as u32,
+                _ => return Err((400, json!({"error": format!("job_expiry_hours must be 0..={}", storage::MAX_STORE_EXPIRY_HOURS)}))),
+            };
+            ov.job_expiry_hours = Some(n);
+        }
+    }
+    if let Some(x) = o.get("dry_run") {
+        if !x.is_null() {
+            ov.dry_run = x.as_bool().ok_or_else(|| (400, json!({"error": "dry_run must be a boolean"})))?;
+        }
+    }
+    let now_secs = match o.get("now_secs") {
+        None | Some(Value::Null) => now_epoch_secs(),
+        Some(x) => x.as_u64().ok_or_else(|| (400, json!({"error": "now_secs must be a non-negative integer"})))?,
+    };
+    Ok((now_secs, ov))
+}
+
+fn trigger_summary_json(engine: &CaptureEngine) -> Value {
+    let mut enabled = 0usize;
+    let (mut evaluations, mut matches, mut applied, mut rejected) = (0u64, 0u64, 0u64, 0u64);
+    for t in &engine.triggers {
+        if t.enabled { enabled += 1; }
+        evaluations += t.metrics.evaluations;
+        matches += t.metrics.matches;
+        applied += t.metrics.applied;
+        rejected += t.metrics.rejected;
+    }
+    json!({
+        "total": engine.triggers.len(),
+        "enabled": enabled,
+        "disabled": engine.triggers.len() - enabled,
+        "evaluations": evaluations,
+        "matches": matches,
+        "applied": applied,
+        "rejected": rejected,
+    })
+}
+
 /// Route a request without a body (GET/DELETE convenience).
 pub fn route(engine: &mut CaptureEngine, method: &str, path: &str) -> (u16, Value) {
     route_with_body(engine, method, path, "")
@@ -3108,12 +3228,8 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
 
         // ---------------- Live Stores store ----------------
         ("GET", ["api", "stores"]) => {
-            let warn = engine.settings.warn_pct;
-            let critical = engine.settings.critical_pct;
-            let list: Vec<Value> = engine.stores.iter().map(|s| {
-                let used = engine.store_usage.get(&s.name).copied().unwrap_or(0.0);
-                storage::store_view(s, used, warn, critical)
-            }).collect();
+            let now_secs = now_epoch_secs();
+            let list: Vec<Value> = engine.stores.iter().map(|s| store_detail_json(engine, s, now_secs)).collect();
             (200, json!({
                 "stores": list,
                 "count": engine.stores.len(),
@@ -3123,7 +3239,44 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     "warn_pct": storage::DEFAULT_WARN_PCT,
                     "critical_pct": storage::DEFAULT_CRITICAL_PCT,
                     "job_expiry_hours": storage::DEFAULT_JOB_EXPIRY_HOURS,
+                    "cleanup": store_cleanup_defaults_json(),
+                },
+                "limits": store_cleanup_defaults_json(),
+                "jobs": {
+                    "terminal": terminal_job_count(engine),
+                },
+            }))
+        }
+        ("POST", ["api", "stores", "cleanup"]) => {
+            // Automatic cleanup pass over enabled stores with policy.auto_cleanup.
+            let now_secs = if body.trim().is_empty() {
+                now_epoch_secs()
+            } else {
+                let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+                let Some(o) = v.as_object() else {
+                    return (400, json!({"error": "cleanup body must be a JSON object"}));
+                };
+                for key in o.keys() {
+                    if key != "now_secs" {
+                        return (400, json!({"error": format!("unknown field '{key}'")}));
+                    }
                 }
+                match o.get("now_secs") {
+                    None | Some(Value::Null) => now_epoch_secs(),
+                    Some(x) => match x.as_u64() {
+                        Some(n) => n,
+                        None => return (400, json!({"error": "now_secs must be a non-negative integer"})),
+                    },
+                }
+            };
+            let runs = engine.run_auto_store_cleanups(now_secs);
+            let purged: usize = runs.iter().map(|r| r["purged"].as_u64().unwrap_or(0) as usize).sum();
+            (200, json!({
+                "ok": true,
+                "now_secs": now_secs,
+                "runs": runs,
+                "stores_cleaned": runs.len(),
+                "purged": purged,
             }))
         }
         ("POST", ["api", "stores"]) => {
@@ -3159,22 +3312,136 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     None => return (400, json!({"error": "used_pct must be a number between 0 and 100"})),
                 },
             };
-            let store = LiveStore { name: name.clone(), location, alias, enabled };
+            let mut policy = storage::StorePolicy::default();
+            if let Some(p) = o.get("policy") {
+                if !p.is_null() {
+                    if let Err(e) = policy.apply_patch(p) {
+                        return (400, json!({"error": e}));
+                    }
+                }
+            }
+            let store = LiveStore { name: name.clone(), location, alias, enabled, policy };
             if let Err(e) = storage::validate_live_store(&store) {
                 return (400, json!({"error": e}));
             }
             if engine.store(&name).is_some() {
                 return (409, json!({"error": format!("live store '{name}' already exists")}));
             }
-            let view = storage::store_view(&store, used_pct, engine.settings.warn_pct, engine.settings.critical_pct);
+            let created = store.clone();
             engine.stores.push(store);
             engine.store_usage.insert(name, used_pct);
+            let view = store_detail_json(engine, &created, now_epoch_secs());
             (201, json!({"ok": true, "store": view}))
+        }
+        ("GET", ["api", "stores", name]) => {
+            let Some(store) = engine.store(name).cloned() else {
+                return (404, json!({"error": "live store not found"}));
+            };
+            let now_secs = now_epoch_secs();
+            let view = store_detail_json(engine, &store, now_secs);
+            let effective = storage::effective_expiry_hours(&store.policy, engine.settings.job_expiry_hours);
+            let terminal: Vec<(u64, u64)> = engine.jobs.iter()
+                .filter(|j| matches!(j.state, ChannelState::Complete | ChannelState::Failed))
+                .map(|j| (j.id, j.created_secs)).collect();
+            let used = engine.store_usage.get(*name).copied().unwrap_or(0.0);
+            let critical = storage::disk_state(used, engine.settings.warn_pct, engine.settings.critical_pct) == storage::DiskState::Critical;
+            let candidates = storage::select_cleanup_jobs(
+                &terminal, now_secs, effective, store.policy.purge_policy, critical,
+                store.policy.cleanup_batch_limit as usize,
+            );
+            (200, json!({
+                "ok": true,
+                "name": name,
+                "store": view,
+                "now_secs": now_secs,
+                "expiry": {
+                    "global_job_expiry_hours": engine.settings.job_expiry_hours,
+                    "policy_job_expiry_hours": store.policy.job_expiry_hours,
+                    "effective_expiry_hours": effective,
+                    "expiry_age_secs": storage::expiry_age_secs(effective),
+                },
+                "cleanup_preview": {
+                    "eligible": candidates.iter().map(|c| json!({
+                        "job_id": c.job_id, "created_secs": c.created_secs, "expired": c.expired,
+                    })).collect::<Vec<_>>(),
+                    "eligible_count": candidates.len(),
+                    "expired_count": candidates.iter().filter(|c| c.expired).count(),
+                    "pressure_count": candidates.iter().filter(|c| !c.expired).count(),
+                },
+                "cleanup": engine.store_cleanup.get(*name).cloned().unwrap_or_default().to_json(),
+                "limits": store_cleanup_defaults_json(),
+                "thresholds": engine.settings.thresholds_json(),
+            }))
+        }
+        ("GET", ["api", "stores", name, "status"]) => {
+            let Some(store) = engine.store(name).cloned() else {
+                return (404, json!({"error": "live store not found"}));
+            };
+            let now_secs = now_epoch_secs();
+            let view = store_detail_json(engine, &store, now_secs);
+            (200, json!({
+                "ok": true,
+                "name": name,
+                "store": view,
+                "now_secs": now_secs,
+                "stats": engine.store_cleanup.get(*name).cloned().unwrap_or_default().to_json(),
+                "limits": store_cleanup_defaults_json(),
+            }))
+        }
+        ("PUT", ["api", "stores", name]) => {
+            let Some(existing) = engine.store(name).cloned() else {
+                return (404, json!({"error": "live store not found"}));
+            };
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let updated = match LiveStore::apply_patch(&existing, &v) {
+                Ok(s) => s,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            if let Some(slot) = engine.stores.iter_mut().find(|s| s.name == existing.name) {
+                *slot = updated;
+            }
+            let view = store_detail_json(engine, engine.store(name).unwrap(), now_epoch_secs());
+            (200, json!({"ok": true, "store": view}))
+        }
+        ("POST", ["api", "stores", name, "cleanup"]) => {
+            let Some(store) = engine.store(name).cloned() else {
+                return (404, json!({"error": "live store not found"}));
+            };
+            let (now_secs, ov) = match parse_cleanup_request(body) {
+                Ok(x) => x,
+                Err(e) => return e,
+            };
+            match engine.run_store_cleanup(name, "manual", now_secs, &ov) {
+                Ok(mut out) => {
+                    out["store"] = store_detail_json(engine, &store, now_secs);
+                    (200, out)
+                }
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("GET", ["api", "stores", name, "cleanup"]) => {
+            if engine.store(name).is_none() {
+                return (404, json!({"error": "live store not found"}));
+            }
+            let stats = engine.store_cleanup.get(*name).cloned().unwrap_or_default();
+            (200, json!({
+                "ok": true,
+                "name": name,
+                "stats": stats.to_json(),
+                "defaults": {
+                    "cleanup_batch_limit": storage::DEFAULT_CLEANUP_BATCH_LIMIT,
+                    "max_cleanup_batch_limit": storage::MAX_CLEANUP_BATCH_LIMIT,
+                    "max_store_expiry_hours": storage::MAX_STORE_EXPIRY_HOURS,
+                    "max_cleanup_history": storage::MAX_CLEANUP_HISTORY,
+                },
+                "limits": store_cleanup_defaults_json(),
+            }))
         }
         ("DELETE", ["api", "stores", name]) => {
             if let Some(pos) = engine.stores.iter().position(|s| s.name == *name) {
                 let removed = engine.stores.remove(pos);
                 engine.store_usage.remove(&removed.name);
+                engine.store_cleanup.remove(&removed.name);
                 (200, json!({"ok": true, "deleted": removed.name}))
             } else {
                 (404, json!({"error": "live store not found"}))
@@ -3217,9 +3484,156 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             if let Some(pos) = engine.stores.iter().position(|s| s.name == name) {
                 let removed = engine.stores.remove(pos);
                 engine.store_usage.remove(&removed.name);
+                engine.store_cleanup.remove(&removed.name);
                 (200, json!({"ok": true, "deleted": removed.name}))
             } else {
                 (404, json!({"error": "live store not found"}))
+            }
+        }
+
+        // ---------------- Triggers (persisted definitions + deterministic evaluation) ----------------
+        ("GET", ["api", "triggers"]) => {
+            let list: Vec<Value> = engine.triggers.iter().map(|t| triggers::trigger_view(engine, t)).collect();
+            (200, json!({
+                "triggers": list,
+                "count": engine.triggers.len(),
+                "summary": trigger_summary_json(engine),
+                "defaults": triggers::kind_defaults_json(),
+                "limits": triggers::kind_defaults_json()["limits"],
+                "channels": engine.channels.iter().map(|c| json!({
+                    "id": c.id, "name": c.name, "state": c.state.as_str(), "trigger": c.trigger.as_str(),
+                })).collect::<Vec<_>>(),
+            }))
+        }
+        ("GET", ["api", "triggers", "metrics"]) => {
+            let per_trigger: Vec<Value> = engine.triggers.iter().map(|t| json!({
+                "id": t.id, "name": t.name, "kind": t.kind.as_str(), "enabled": t.enabled,
+                "metrics": t.metrics.to_json(),
+            })).collect();
+            (200, json!({
+                "ok": true,
+                "summary": trigger_summary_json(engine),
+                "triggers": per_trigger,
+            }))
+        }
+        ("POST", ["api", "triggers"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let now_secs = now_epoch_secs();
+            let mut trigger = match CaptureTrigger::parse_new(&v, now_secs) {
+                Ok(t) => t,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            if engine.channel(trigger.channel_id).is_none() {
+                return (400, json!({"error": format!("channel {} does not exist", trigger.channel_id)}));
+            }
+            if engine.triggers.len() >= triggers::MAX_TRIGGERS {
+                return (409, json!({"error": format!("trigger limit reached ({})", triggers::MAX_TRIGGERS)}));
+            }
+            if let Err(e) = triggers::check_trigger_conflicts(&engine.triggers, &trigger) {
+                return (409, json!({"error": e}));
+            }
+            let id = engine.alloc_trigger_id();
+            trigger.id = id;
+            let view = triggers::trigger_view(engine, &trigger);
+            engine.triggers.push(trigger);
+            engine.trigger_dai.remove(&id);
+            (201, json!({"ok": true, "id": id, "trigger": view}))
+        }
+        ("GET", ["api", "triggers", id]) => {
+            let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad trigger id"})); };
+            let Some(t) = engine.triggers.iter().find(|t| t.id == tid) else {
+                return (404, json!({"error": "trigger not found"}));
+            };
+            (200, json!({"ok": true, "trigger": triggers::trigger_view(engine, t)}))
+        }
+        ("PUT", ["api", "triggers", id]) => {
+            let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad trigger id"})); };
+            let Some(existing) = engine.triggers.iter().find(|t| t.id == tid).cloned() else {
+                return (404, json!({"error": "trigger not found"}));
+            };
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let updated = match CaptureTrigger::apply_patch(&existing, &v, now_epoch_secs()) {
+                Ok(t) => t,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            if engine.channel(updated.channel_id).is_none() {
+                return (400, json!({"error": format!("channel {} does not exist", updated.channel_id)}));
+            }
+            if let Err(e) = triggers::check_trigger_conflicts(&engine.triggers, &updated) {
+                return (409, json!({"error": e}));
+            }
+            if let Some(slot) = engine.triggers.iter_mut().find(|t| t.id == tid) {
+                *slot = updated;
+            }
+            // Definition changed: reset runtime DAI arming state for this trigger.
+            engine.trigger_dai.remove(&tid);
+            let view = triggers::trigger_view(engine, engine.triggers.iter().find(|t| t.id == tid).unwrap());
+            (200, json!({"ok": true, "trigger": view}))
+        }
+        ("POST", ["api", "triggers", id, "enable"]) => {
+            let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad trigger id"})); };
+            let Some(existing) = engine.triggers.iter().find(|t| t.id == tid).cloned() else {
+                return (404, json!({"error": "trigger not found"}));
+            };
+            if !existing.enabled && engine.channel(existing.channel_id).is_none() {
+                return (409, json!({"error": format!("channel {} does not exist", existing.channel_id)}));
+            }
+            if let Some(slot) = engine.triggers.iter_mut().find(|t| t.id == tid) {
+                slot.enabled = true;
+            }
+            engine.trigger_dai.remove(&tid);
+            let view = triggers::trigger_view(engine, engine.triggers.iter().find(|t| t.id == tid).unwrap());
+            (200, json!({"ok": true, "trigger": view}))
+        }
+        ("POST", ["api", "triggers", id, "disable"]) => {
+            let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad trigger id"})); };
+            if !engine.triggers.iter().any(|t| t.id == tid) {
+                return (404, json!({"error": "trigger not found"}));
+            }
+            if let Some(slot) = engine.triggers.iter_mut().find(|t| t.id == tid) {
+                slot.enabled = false;
+            }
+            engine.trigger_dai.remove(&tid);
+            let view = triggers::trigger_view(engine, engine.triggers.iter().find(|t| t.id == tid).unwrap());
+            (200, json!({"ok": true, "trigger": view}))
+        }
+        ("DELETE", ["api", "triggers", id]) => {
+            let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad trigger id"})); };
+            let Some(pos) = engine.triggers.iter().position(|t| t.id == tid) else {
+                return (404, json!({"error": "trigger not found"}));
+            };
+            let removed = engine.triggers.remove(pos);
+            engine.trigger_dai.remove(&tid);
+            (200, json!({"ok": true, "deleted": removed.id, "name": removed.name}))
+        }
+        ("POST", ["api", "triggers", id, "test"]) => {
+            let Ok(tid) = id.parse::<u32>() else { return (400, json!({"error": "bad trigger id"})); };
+            if !engine.triggers.iter().any(|t| t.id == tid) {
+                return (404, json!({"error": "trigger not found"}));
+            }
+            let v = if body.trim().is_empty() {
+                json!({})
+            } else {
+                match json_body(body) { Ok(v) => v, Err(e) => return e }
+            };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "trigger test body must be a JSON object"}));
+            };
+            let apply = match o.get("apply") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return (400, json!({"error": "apply must be a boolean"})),
+            };
+            let now_secs = match o.get("now_secs") {
+                None | Some(Value::Null) => now_epoch_secs(),
+                Some(x) => match x.as_u64() {
+                    Some(n) => n,
+                    None => return (400, json!({"error": "now_secs must be a non-negative integer"})),
+                },
+            };
+            match triggers::evaluate(engine, tid, &v, apply, now_secs) {
+                Ok(out) => (200, out),
+                Err((status, msg)) => (status, json!({"error": msg})),
             }
         }
 
@@ -3783,6 +4197,9 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             };
             let started = engine.tick_time(now_secs);
             let workers = spawn_ingest_for_started_jobs(engine, &started);
+            let now_u64 = now_secs.max(0.0).floor() as u64;
+            let fired_triggers = triggers::tick_recurring_triggers(engine, now_u64);
+            let store_cleanups = engine.run_auto_store_cleanups(now_u64);
             let now_json = if now_secs.fract() == 0.0 && now_secs <= u64::MAX as f64 {
                 json!(now_secs as u64)
             } else {
@@ -3791,6 +4208,12 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             let mut out = json!({"started": started, "now_secs": now_json});
             if !workers.is_empty() {
                 out["ingest"] = json!(workers);
+            }
+            if !fired_triggers.is_empty() {
+                out["triggers"] = json!(fired_triggers);
+            }
+            if !store_cleanups.is_empty() {
+                out["store_cleanup"] = json!(store_cleanups);
             }
             (200, out)
         }
@@ -4991,10 +5414,13 @@ pub fn serve(engine: &mut CaptureEngine, listener: TcpListener) -> std::io::Resu
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 let started = engine.tick_time(crate::workflow::unix_now_secs());
                 let _ = spawn_ingest_for_started_jobs(engine, &started);
+                let now_u64 = now_epoch_secs();
+                let fired_triggers = triggers::tick_recurring_triggers(engine, now_u64);
+                let cleaned_stores = engine.run_auto_store_cleanups(now_u64);
                 let probed = probe_scheduler.drain_results(engine);
                 let _ = probe_scheduler.dispatch_due(engine, crate::workflow::unix_now_secs() as u64, 600);
                 engine.snmp_agent.refresh(engine);
-                if !started.is_empty() || !probed.is_empty() {
+                if !started.is_empty() || !probed.is_empty() || !fired_triggers.is_empty() || !cleaned_stores.is_empty() {
                     if let Some(path) = &state_path {
                         let _ = engine.save_state_file(path);
                     }

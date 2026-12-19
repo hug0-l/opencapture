@@ -2,12 +2,14 @@
 //!
 //! Served by the HTTP server in `http.rs`:
 //! - `GET /`             -> `ui/index.html` (`text/html; charset=utf-8`)
+//! - `GET /ui/i18n.js`   -> `ui/i18n.js`    (`text/javascript; charset=utf-8`)
 //! - `GET /ui/app.js`    -> `ui/app.js`     (`text/javascript; charset=utf-8`)
 //! - `GET /ui/style.css` -> `ui/style.css`  (`text/css; charset=utf-8`)
 //!
 //! Each file lives under `ui/` and is compiled into the binary with `include_str!`.
 
 pub const INDEX_HTML: &str = include_str!("../ui/index.html");
+pub const I18N_JS: &str = include_str!("../ui/i18n.js");
 pub const APP_JS: &str = include_str!("../ui/app.js");
 pub const STYLE_CSS: &str = include_str!("../ui/style.css");
 
@@ -28,6 +30,7 @@ pub fn asset(method: &str, path: &str) -> Option<AssetResponse> {
     let path = path.split('?').next().unwrap_or(path);
     let (content_type, body) = match path {
         "/" => (HTML, INDEX_HTML),
+        "/ui/i18n.js" => (JAVASCRIPT, I18N_JS),
         "/ui/app.js" => (JAVASCRIPT, APP_JS),
         "/ui/style.css" => (CSS, STYLE_CSS),
         _ => return None,
@@ -52,6 +55,13 @@ mod tests {
         assert!(html.contains("OpenCapture"));
         assert!(html.contains("/ui/app.js") && html.contains("/ui/style.css"));
         assert!(html.contains("/api/openapi.json"));
+
+        let (status, content_type, i18n) = asset("GET", "/ui/i18n.js").expect("i18n.js route");
+        assert_eq!(status, 200);
+        assert_eq!(content_type, JAVASCRIPT);
+        assert!(i18n.contains("opencapture.language"), "i18n runtime stores the selected language locally");
+        assert!(i18n.contains("zh-Hant"), "i18n runtime supports Traditional Chinese");
+        assert!(html.contains("/ui/i18n.js"), "index.html loads the i18n runtime before app.js");
 
         let (status, content_type, js) = asset("GET", "/ui/app.js").expect("app.js route");
         assert_eq!(status, 200);
@@ -99,7 +109,7 @@ mod tests {
 
     #[test]
     fn gui_assets_are_self_contained_and_branded_opencapture() {
-        for (name, body) in [("index.html", INDEX_HTML), ("app.js", APP_JS), ("style.css", STYLE_CSS)] {
+        for (name, body) in [("index.html", INDEX_HTML), ("i18n.js", I18N_JS), ("app.js", APP_JS), ("style.css", STYLE_CSS)] {
             // The W3C SVG namespace in the inline favicon data URI is an identifier, not a request.
             let normalized = body.replace("http://www.w3.org/2000/svg", "");
             for forbidden in [

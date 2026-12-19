@@ -2589,3 +2589,14 @@ a.btn[aria-disabled="true"] { opacity: 0.5; pointer-events: none; }
   background: rgba(99, 179, 255, 0.12);
   border-color: rgba(99, 179, 255, 0.4);
 }
+
+/* Language selector, trigger manager & Live Store cleanup panels */
+.lang-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.lang-switch select { width: auto; padding: 3px 8px; font-size: 12px; }
+.lang-switch select:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+#trigger-summary { margin: 6px 0 10px; }
+#trigger-test-panel pre, #store-cleanup-result { max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; }
+#trigger-audit-panel, #trigger-test-panel, #store-detail-panel { margin-top: 12px; }
+#trigger-config-dai textarea { width: 100%; min-height: 110px; font-family: var(--mono); font-size: 12px; }
+#triggers-body td, #stores-body td { vertical-align: top; }
+.row-actions.compact-actions { flex-wrap: wrap; gap: 4px; }

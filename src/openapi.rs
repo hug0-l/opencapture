@@ -76,7 +76,7 @@ pub fn document() -> Value {
         "info": {
             "title": INFO_TITLE,
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "OpenCapture clean-room REST contract: channels, jobs, sources, source definitions, Live Stores, Group Portal groups, settings, channel groups, slates, SNMP view, workflows and source types.",
+            "description": "OpenCapture clean-room REST contract: channels, jobs, sources, source definitions, Live Stores (usage, policies, status, bounded cleanup), persisted triggers (CRUD, deterministic evaluation, metrics/audit), Group Portal groups, settings, channel groups, slates, SNMP view, workflows and source types.",
             "license": { "name": "Apache-2.0" }
         },
         "servers": [
@@ -573,12 +573,22 @@ pub fn document() -> Value {
                             "location": { "type": "string" },
                             "alias": { "type": "string", "description": "Optional UNC alias; both location and alias must be UNC when set" },
                             "enabled": { "type": "boolean", "default": true },
-                            "used_pct": { "type": "number", "minimum": 0, "maximum": 100, "description": "Operator-reported used percent used to classify disk_state" }
+                            "used_pct": { "type": "number", "minimum": 0, "maximum": 100, "description": "Operator-reported used percent used to classify disk_state" },
+                            "policy": {
+                                "type": "object",
+                                "description": "Cleanup policy (StorePolicy): job_expiry_hours null inherits global settings, 0 disables expiry, 1..=8760 overrides; auto_cleanup runs on scheduler ticks; cleanup_batch_limit 1..=1000 bounds one cleanup run; purge_policy ExpiredOnly or OldestFirst (critical-pressure purge)",
+                                "properties": {
+                                    "job_expiry_hours": { "type": ["integer", "null"], "minimum": 0, "maximum": 8760, "default": null },
+                                    "auto_cleanup": { "type": "boolean", "default": false },
+                                    "cleanup_batch_limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 },
+                                    "purge_policy": { "type": "string", "enum": ["ExpiredOnly", "OldestFirst"], "default": "ExpiredOnly" }
+                                }
+                            }
                         }
                     })),
                     "responses": {
-                        "201": json_response("Live Store created ({ok, store})"),
-                        "400": json_response("Invalid field or store validation error"),
+                        "201": json_response("Live Store created ({ok, store}) with policy, effective_expiry_hours, cleanup stats and job counts"),
+                        "400": json_response("Invalid field, policy or store validation error"),
                         "409": json_response("Duplicate store name")
                     }
                 },
@@ -597,11 +607,89 @@ pub fn document() -> Value {
                 }
             },
             "/api/stores/{name}": {
+                "get": {
+                    "summary": "Live Store status/detail: model + policy + reported usage/disk_state + effective expiry + cleanup stats + bounded cleanup preview",
+                    "parameters": [string_path_param("name", "Live Store name (percent-encoded)")],
+                    "responses": {
+                        "200": json_response("Store detail ({ok, name, store, now_secs, expiry, cleanup_preview, cleanup, limits, thresholds})"),
+                        "404": json_response("Live Store not found")
+                    }
+                },
+                "put": {
+                    "summary": "Update a Live Store via LiveStore::apply_patch (location, alias, enabled, policy); name is immutable; validation is atomic",
+                    "parameters": [string_path_param("name", "Live Store name (percent-encoded)")],
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "properties": {
+                            "location": { "type": "string" },
+                            "alias": { "type": ["string", "null"] },
+                            "enabled": { "type": "boolean" },
+                            "policy": { "type": "object" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Live Store updated ({ok, store})"),
+                        "400": json_response("Invalid JSON, unknown field, immutable name or validation error"),
+                        "404": json_response("Live Store not found")
+                    }
+                },
                 "delete": {
-                    "summary": "Delete a Live Store by name",
+                    "summary": "Delete a Live Store by name (also removes its reported usage and cleanup history)",
                     "parameters": [string_path_param("name", "Live Store name (percent-encoded)")],
                     "responses": {
                         "200": json_response("Live Store deleted"),
+                        "404": json_response("Live Store not found")
+                    }
+                }
+            },
+            "/api/stores/cleanup": {
+                "post": {
+                    "summary": "Run automatic cleanup (mode auto) for every enabled store with policy.auto_cleanup; purges terminal (Complete/Failed) job records with known creation time using per-store expiry, purge policy and bounded batch limit; empty runs are not recorded",
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "properties": { "now_secs": { "type": "integer", "minimum": 0 } }
+                    })),
+                    "responses": {
+                        "200": json_response("Automatic cleanup summary ({ok, now_secs, runs, stores_cleaned, purged})"),
+                        "400": json_response("Invalid body or now_secs")
+                    }
+                }
+            },
+            "/api/stores/{name}/status": {
+                "get": {
+                    "summary": "Live Store status: policy, effective expiry, disk state, terminal/expired job counts and cleanup stats/history",
+                    "parameters": [string_path_param("name", "Live Store name (percent-encoded)")],
+                    "responses": {
+                        "200": json_response("Store status ({ok, name, store, now_secs, stats, limits})"),
+                        "404": json_response("Live Store not found")
+                    }
+                }
+            },
+            "/api/stores/{name}/cleanup": {
+                "get": {
+                    "summary": "Read persisted Live Store cleanup counters and bounded run history (newest first, max 20)",
+                    "parameters": [string_path_param("name", "Live Store name (percent-encoded)")],
+                    "responses": {
+                        "200": json_response("Cleanup stats ({ok, name, stats, defaults, limits})"),
+                        "404": json_response("Live Store not found")
+                    }
+                },
+                "post": {
+                    "summary": "Run one bounded manual Live Store cleanup over terminal job records: expired jobs oldest-first per effective expiry, then (OldestFirst + Critical reported usage) oldest remaining terminal jobs, never exceeding batch_limit; dry_run previews without mutation; real runs append cleanup history; files on disk are not deleted",
+                    "parameters": [string_path_param("name", "Live Store name (percent-encoded)")],
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "properties": {
+                            "batch_limit": { "type": "integer", "minimum": 1, "maximum": 1000 },
+                            "purge_policy": { "type": "string", "enum": ["ExpiredOnly", "OldestFirst"] },
+                            "job_expiry_hours": { "type": "integer", "minimum": 0, "maximum": 8760 },
+                            "dry_run": { "type": "boolean", "default": false },
+                            "now_secs": { "type": "integer", "minimum": 0 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Cleanup result ({ok, name, mode, dry_run, candidates, job_ids, purged, expired_purged, pressure_purged, remaining_terminal, run, stats, store})"),
+                        "400": json_response("Invalid cleanup options"),
                         "404": json_response("Live Store not found")
                     }
                 }
@@ -621,6 +709,115 @@ pub fn document() -> Value {
                         "200": json_response("Usage recorded ({ok, name, used_pct, state, thresholds})"),
                         "400": json_response("Invalid used_pct or body"),
                         "404": json_response("Live Store not found")
+                    }
+                }
+            },
+            "/api/triggers": {
+                "get": {
+                    "summary": "List persisted triggers with bound channel state, runtime DAI arming state, metrics/audit summary, defaults/bounds and channels",
+                    "responses": { "200": json_response("Triggers ({triggers, count, summary, defaults, limits, channels})") }
+                },
+                "post": {
+                    "summary": "Create a persisted trigger (kinds Manual, DAI, RecurringSegment, CalDav, WebService): unique name/port, existing channel_id, kind-specific config validation (DAI rules XML parses, RecurringSegment 5..=480 min, CalDav http(s) URL + 15..=540 min, WebService port not reserved); limit 256 triggers",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["name", "kind", "channel_id"],
+                        "properties": {
+                            "name": { "type": "string", "maxLength": 120 },
+                            "kind": { "type": "string", "enum": ["Manual", "DAI", "RecurringSegment", "CalDav", "WebService"] },
+                            "channel_id": { "type": "integer", "minimum": 1 },
+                            "enabled": { "type": "boolean", "default": true },
+                            "config": { "type": "object", "description": "Kind-specific: DAI {rules_xml}; RecurringSegment {segment_minutes, auto_start, next_due_secs}; CalDav {calendar_url, duration_minutes, allow_manual_control}; WebService {port, allow_manual_control}; Manual {}" }
+                        }
+                    })),
+                    "responses": {
+                        "201": json_response("Trigger created ({ok, id, trigger})"),
+                        "400": json_response("Invalid field/config, unknown kind or channel"),
+                        "409": json_response("Duplicate name/port or trigger limit reached")
+                    }
+                }
+            },
+            "/api/triggers/metrics": {
+                "get": {
+                    "summary": "Aggregate trigger evaluation metrics plus per-trigger metrics",
+                    "responses": { "200": json_response("Trigger metrics ({ok, summary, triggers})") }
+                }
+            },
+            "/api/triggers/{id}": {
+                "get": {
+                    "summary": "Get one persisted trigger with config, runtime state, metrics and bounded audit trail",
+                    "parameters": [id_param("id", "Trigger id")],
+                    "responses": {
+                        "200": json_response("Trigger ({ok, trigger})"),
+                        "400": json_response("Bad trigger id"),
+                        "404": json_response("Trigger not found")
+                    }
+                },
+                "put": {
+                    "summary": "Atomically patch a persisted trigger (name, kind, channel_id, enabled, kind-specific config); validation and conflicts re-checked; runtime DAI state reset",
+                    "parameters": [id_param("id", "Trigger id")],
+                    "requestBody": json_body_schema(true, json!({ "type": "object" })),
+                    "responses": {
+                        "200": json_response("Trigger updated ({ok, trigger})"),
+                        "400": json_response("Invalid JSON or fields/config"),
+                        "404": json_response("Trigger not found"),
+                        "409": json_response("Duplicate name/port")
+                    }
+                },
+                "delete": {
+                    "summary": "Delete a persisted trigger and its runtime state/metrics/audit",
+                    "parameters": [id_param("id", "Trigger id")],
+                    "responses": {
+                        "200": json_response("Trigger deleted ({ok, deleted, name})"),
+                        "400": json_response("Bad trigger id"),
+                        "404": json_response("Trigger not found")
+                    }
+                }
+            },
+            "/api/triggers/{id}/enable": {
+                "post": {
+                    "summary": "Enable a trigger (confirm bound channel still exists) and reset runtime DAI state",
+                    "parameters": [id_param("id", "Trigger id")],
+                    "responses": {
+                        "200": json_response("Trigger enabled ({ok, trigger})"),
+                        "400": json_response("Bad trigger id"),
+                        "404": json_response("Trigger not found"),
+                        "409": json_response("Bound channel no longer exists")
+                    }
+                }
+            },
+            "/api/triggers/{id}/disable": {
+                "post": {
+                    "summary": "Disable a trigger and reset runtime DAI state",
+                    "parameters": [id_param("id", "Trigger id")],
+                    "responses": {
+                        "200": json_response("Trigger disabled ({ok, trigger})"),
+                        "400": json_response("Bad trigger id"),
+                        "404": json_response("Trigger not found")
+                    }
+                }
+            },
+            "/api/triggers/{id}/test": {
+                "post": {
+                    "summary": "Deterministically evaluate a trigger against the real capture engine (dry_run by default; apply: true performs the real start/stop/queue transition): Manual {action, base_name}; DAI {segmentation_type_id, event_id}; RecurringSegment {now_secs}; CalDav {event_start_secs, duration_minutes?, now_secs?}; WebService {base_name?}. Every evaluation updates persisted metrics and the bounded audit trail",
+                    "parameters": [id_param("id", "Trigger id")],
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "properties": {
+                            "apply": { "type": "boolean", "default": false },
+                            "now_secs": { "type": "integer", "minimum": 0 },
+                            "action": { "type": "string", "enum": ["start", "record", "stop"] },
+                            "base_name": { "type": "string" },
+                            "segmentation_type_id": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                            "event_id": { "type": "integer", "minimum": 0 },
+                            "event_start_secs": { "type": "integer", "minimum": 0 },
+                            "duration_minutes": { "type": "integer", "minimum": 15, "maximum": 540 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Evaluation result ({ok, trigger_id, matched, action, applied, outcome, reason, job, detail, metrics, audit_entry})"),
+                        "400": json_response("Invalid test input for the trigger kind"),
+                        "404": json_response("Trigger not found")
                     }
                 }
             },
@@ -1720,8 +1917,17 @@ mod tests {
         ("/api/source-defs", &["get", "post"]),
         ("/api/source-defs/{id}", &["get", "put", "delete"]),
         ("/api/stores", &["get", "post", "delete"]),
-        ("/api/stores/{name}", &["delete"]),
+        ("/api/stores/cleanup", &["post"]),
+        ("/api/stores/{name}", &["get", "put", "delete"]),
+        ("/api/stores/{name}/status", &["get"]),
+        ("/api/stores/{name}/cleanup", &["get", "post"]),
         ("/api/stores/{name}/usage", &["post"]),
+        ("/api/triggers", &["get", "post"]),
+        ("/api/triggers/metrics", &["get"]),
+        ("/api/triggers/{id}", &["get", "put", "delete"]),
+        ("/api/triggers/{id}/enable", &["post"]),
+        ("/api/triggers/{id}/disable", &["post"]),
+        ("/api/triggers/{id}/test", &["post"]),
         ("/api/groups", &["get", "post", "delete"]),
         ("/api/groups/{id}", &["get", "put", "delete"]),
         ("/api/groups/{id}/users", &["post"]),
@@ -1769,7 +1975,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 85);
+        assert_eq!(EXPECTED.len(), 94);
     }
 
     #[test]
@@ -1817,8 +2023,28 @@ mod tests {
         assert!(doc["paths"]["/api/channels/{id}/slate.svg"]["get"]["responses"]["200"]["content"].get("image/svg+xml").is_some());
         // store creation documents alias + used_pct; group creation documents users + port
         let store_props = &doc["paths"]["/api/stores"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"];
-        for key in ["name", "location", "alias", "enabled", "used_pct"] {
+        for key in ["name", "location", "alias", "enabled", "used_pct", "policy"] {
             assert!(store_props.get(key).is_some(), "store request missing {key}");
+        }
+        let policy_props = store_props["policy"]["properties"].as_object().unwrap();
+        for key in ["job_expiry_hours", "auto_cleanup", "cleanup_batch_limit", "purge_policy"] {
+            assert!(policy_props.contains_key(key), "store policy schema missing {key}");
+        }
+        // trigger creation documents kind/config and test documents evaluation fields
+        let trigger_props = &doc["paths"]["/api/triggers"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"];
+        for key in ["name", "kind", "channel_id", "enabled", "config"] {
+            assert!(trigger_props.get(key).is_some(), "trigger request missing {key}");
+        }
+        let test_props = &doc["paths"]["/api/triggers/{id}/test"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"];
+        for key in ["apply", "now_secs", "action", "base_name", "segmentation_type_id", "event_id", "event_start_secs", "duration_minutes"] {
+            assert!(test_props.get(key).is_some(), "trigger test request missing {key}");
+        }
+        for path in ["/api/stores/cleanup", "/api/stores/{name}/status", "/api/stores/{name}/cleanup", "/api/stores/{name}"] {
+            assert!(doc["paths"].get(path).is_some(), "missing store lifecycle path {path}");
+        }
+        let put_store = &doc["paths"]["/api/stores/{name}"]["put"];
+        for code in ["200", "400", "404"] {
+            assert!(put_store["responses"].get(code).is_some(), "PUT store missing {code}");
         }
         let group_props = &doc["paths"]["/api/groups"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"];
         for key in ["name", "address", "port", "users"] {
