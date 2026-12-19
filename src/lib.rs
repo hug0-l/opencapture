@@ -6,6 +6,7 @@ pub mod capture_mode;
 pub mod console;
 pub mod dai;
 pub mod dib;
+pub mod dib_exec;
 pub mod graph;
 pub mod groups;
 pub mod hardware;

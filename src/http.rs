@@ -2416,6 +2416,20 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 "enums": enums,
             }))
         }
+        ("POST", ["api", "dib", "probe"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            match crate::dib_exec::probe_request(&v) {
+                Ok(out) => (200, out),
+                Err(e) => (e.status(), e.to_json()),
+            }
+        }
+        ("POST", ["api", "dib", "encode"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            match crate::dib_exec::encode_request(&v) {
+                Ok(out) => (200, out),
+                Err(e) => (e.status(), e.to_json()),
+            }
+        }
         ("GET", ["api", "source-types"]) => {
             let kinds: Vec<Value> = SourceKind::ALL.iter().map(|k| json!({
                 "kind": k.as_str(),
@@ -2856,8 +2870,12 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
         ("POST", ["api", "push", "run"]) => {
             let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
             let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
-            let Some(base_url) = o.get("base_url").and_then(Value::as_str).filter(|s| s.starts_with("http://")) else {
-                return (400, json!({"error": "base_url must be an http:// URL"}));
+            let Some(raw_base_url) = o.get("base_url").and_then(Value::as_str) else {
+                return (400, json!({"error": "base_url must be an http:// or https:// URL"}));
+            };
+            let base_url = match crate::push_exec::validate_http_url(raw_base_url) {
+                Ok(u) => u,
+                Err(e) => return (400, json!({"error": format!("base_url must be an http:// or https:// URL: {e}")})),
             };
             let Some(arr) = o.get("files").and_then(Value::as_array) else {
                 return (400, json!({"error": "files must be an array"}));
@@ -2870,7 +2888,41 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 pairs.push((PathBuf::from(path), key.to_string()));
             }
             let workers = o.get("workers").and_then(Value::as_u64).unwrap_or(32) as usize;
-            (200, crate::push_exec::run_uploads(&pairs, base_url, workers))
+            (200, crate::push_exec::run_uploads(&pairs, &base_url, workers))
+        }
+        ("POST", ["api", "webhooks", "test"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
+            for key in o.keys() {
+                if !["url", "timeout_ms", "payload"].contains(&key.as_str()) {
+                    return (400, json!({"error": format!("unknown webhook test field '{key}'")}));
+                }
+            }
+            let Some(raw_url) = o.get("url").and_then(Value::as_str) else {
+                return (400, json!({"error": "url is required"}));
+            };
+            let url = match crate::push_exec::validate_http_url(raw_url) {
+                Ok(u) => u,
+                Err(e) => return (400, json!({"error": format!("url: {e}")})),
+            };
+            let timeout_ms = match o.get("timeout_ms") {
+                None | Some(Value::Null) => 5000u64,
+                Some(x) => match x.as_u64() {
+                    Some(n) if (100..=30000).contains(&n) => n,
+                    _ => return (400, json!({"error": "timeout_ms must be an integer 100..=30000"})),
+                },
+            };
+            let payload = match o.get("payload") {
+                None | Some(Value::Null) => json!({
+                    "event": "webhook.test",
+                    "source": "opencapture",
+                    "test": true,
+                    "timestamp_secs": crate::workflow::unix_now_secs(),
+                }),
+                Some(v) => v.clone(),
+            };
+            let report = crate::push_exec::deliver_webhook(&url, &payload, Duration::from_millis(timeout_ms));
+            (200, report)
         }
         ("POST", ["api", "push", "plan"]) => {
             let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
@@ -5146,6 +5198,7 @@ mod tests {
             "/api/workflows", "/api/workflows/{id}", "/api/workflows/{id}/run",
             "/api/source-types", "/api/dib/catalog", "/api/hardware", "/api/hardware/devices", "/api/hardware/record", "/api/ingest/capture",
             "/api/tape/stitch", "/api/pipeline/plan", "/api/mimir/record", "/api/mimir/gop-plan", "/api/push/plan", "/api/push/run",
+            "/api/webhooks/test", "/api/dib/probe", "/api/dib/encode",
             "/api/openapi.json",
         ] {
             assert!(body["paths"].get(path).is_some(), "openapi missing {path}");
@@ -5622,5 +5675,200 @@ mod tests {
         assert!(slate_response(&e, "GET", "/api/channels/1").is_none());
         assert!(slate_response(&e, "GET", "/api/channels/1/other.svg").is_none());
         assert!(slate_response(&e, "GET", "/api/channels/1/slate.svg/extra").is_none());
+    }
+
+    #[test]
+    fn webhook_test_route_validates_and_delivers_over_plain_http() {
+        let server = crate::push_exec::test_support::TestServer::start_plain();
+        let mut e = CaptureEngine::new();
+        let url = server.url("http", "/hook");
+        let body = json!({"url": url, "payload": {"hello": "world", "n": 1}}).to_string();
+        let (st, out) = route_with_body(&mut e, "POST", "/api/webhooks/test", &body);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["delivered"], true);
+        assert_eq!(out["status"], 200);
+        assert_eq!(out["attempts"], 1);
+        assert_eq!(out["response_body"], r#"{"ok":true}"#);
+        assert!(out["error"].is_null());
+        let got = server.requests.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].method, "POST");
+        assert_eq!(got[0].path, "/hook");
+        assert_eq!(got[0].content_type.as_deref(), Some("application/json"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&got[0].body).unwrap(),
+            json!({"hello": "world", "n": 1})
+        );
+        // Validation errors -> 400.
+        for bad in [
+            r#"{}"#,
+            r#"{"url": 5}"#,
+            r#"{"url": "ftp://example.test/x"}"#,
+            r#"{"url": "http://"}"#,
+            r#"{"url": "http://127.0.0.1:1/x", "timeout_ms": 50}"#,
+            r#"{"url": "http://127.0.0.1:1/x", "timeout_ms": 30001}"#,
+            r#"{"url": "http://127.0.0.1:1/x", "extra": true}"#,
+            r#"[]"#,
+        ] {
+            let (st, out) = route_with_body(&mut e, "POST", "/api/webhooks/test", bad);
+            assert_eq!(st, 400, "{bad} -> {out}");
+            assert!(out["error"].is_string());
+        }
+        // Transport failure is a diagnostic report (ok:false, status null), not a 5xx.
+        let (st, out) = route_with_body(
+            &mut e,
+            "POST",
+            "/api/webhooks/test",
+            r#"{"url":"http://127.0.0.1:1/hook","timeout_ms":500}"#,
+        );
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["ok"], false);
+        assert!(out["status"].is_null());
+        assert!(!out["error"].as_str().unwrap_or("").is_empty());
+    }
+
+    #[test]
+    fn https_push_run_and_webhook_use_custom_ca_env_and_reject_untrusted_cert() {
+        let server = crate::push_exec::test_support::TestServer::start_tls(&["localhost", "127.0.0.1"]);
+        let mut e = CaptureEngine::new();
+        let tmp = std::env::temp_dir().join(format!(
+            "oc-push-https-{}-{}",
+            std::process::id(),
+            crate::workflow::unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("seg000.ts");
+        std::fs::write(&file, b"tls-segment").unwrap();
+
+        // /api/push/run validation now accepts https URLs and rejects other schemes.
+        let (st, out) = route_with_body(&mut e, "POST", "/api/push/run", r#"{"base_url":"ftp://example.test","files":[]}"#);
+        assert_eq!(st, 400);
+        assert!(out["error"].as_str().unwrap_or("").contains("http:// or https://"), "{out}");
+        let (st, out) = route_with_body(&mut e, "POST", "/api/push/run", r#"{"base_url":"https://127.0.0.1:1","files":[]}"#);
+        assert_eq!(st, 200, "https base_url must pass validation: {out}");
+
+        let prev = std::env::var_os(crate::push_exec::TLS_CA_ENV);
+        let ca_path = server.ca_file.clone().expect("test TLS server has a CA PEM");
+        std::env::set_var(crate::push_exec::TLS_CA_ENV, &ca_path);
+        // push/run over HTTPS with OC_CAPTURE_TLS_CA_FILE
+        let body = json!({
+            "base_url": format!("https://{}", server.addr),
+            "workers": 2,
+            "files": [{"path": file.to_string_lossy(), "key": "pkg/seg000.ts"}]
+        })
+        .to_string();
+        let (st, out) = route_with_body(&mut e, "POST", "/api/push/run", &body);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["succeeded"], 1);
+        assert_eq!(out["items"][0]["status"], 200);
+        assert_eq!(out["items"][0]["attempts"], 1);
+        let got = server.requests.lock().unwrap().clone();
+        assert!(got
+            .iter()
+            .any(|r| r.method == "PUT" && r.path == "/pkg/seg000.ts" && r.body == b"tls-segment"));
+
+        // webhook test endpoint over HTTPS with OC_CAPTURE_TLS_CA_FILE
+        let body = json!({"url": format!("https://{}/hook", server.addr), "payload": {"tls": true}}).to_string();
+        let (st, out) = route_with_body(&mut e, "POST", "/api/webhooks/test", &body);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(out["status"], 200);
+        assert_eq!(out["response_body"], r#"{"ok":true}"#);
+        let got = server.requests.lock().unwrap().clone();
+        assert!(got.iter().any(|r| r.method == "POST" && r.path == "/hook"));
+
+        match prev {
+            Some(v) => std::env::set_var(crate::push_exec::TLS_CA_ENV, v),
+            None => std::env::remove_var(crate::push_exec::TLS_CA_ENV),
+        }
+
+        // Untrusted local TLS certificate (default public roots only) -> clear TLS error.
+        let untrusted = crate::push_exec::test_support::TestServer::start_tls(&["localhost", "127.0.0.1"]);
+        let body = json!({"url": format!("https://{}/hook", untrusted.addr), "timeout_ms": 4000}).to_string();
+        let (st, out) = route_with_body(&mut e, "POST", "/api/webhooks/test", &body);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["ok"], false, "{out}");
+        assert!(out["error"].as_str().unwrap_or("").starts_with("TLS error:"), "{out}");
+        assert!(untrusted.requests.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dib_probe_and_encode_routes() {
+        let mut e = CaptureEngine::new();
+        let (st, out) = route_with_body(&mut e, "POST", "/api/dib/probe", "{}");
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["ffmpeg"]["available"], true, "{out}");
+        let (st, out) = route_with_body(&mut e, "POST", "/api/dib/probe", r#"{"package":"HlsPackage"}"#);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["mapping"]["supported"], true);
+        assert_eq!(out["mapping"]["muxer"], "hls");
+        let (st, out) = route_with_body(
+            &mut e,
+            "POST",
+            "/api/dib/probe",
+            r#"{"input":"lavfi:testsrc=size=160x90:rate=10:duration=0.2"}"#,
+        );
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["input"]["probe"]["video_streams"], 1);
+        let (st, out) = route_with_body(&mut e, "POST", "/api/dib/probe", r#"{"bogus":1}"#);
+        assert_eq!(st, 400);
+        assert!(out["error"].is_string());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "oc-dib-route-{}-{}",
+            std::process::id(),
+            crate::workflow::unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // Unsupported valid catalog package -> 422, no output dir created.
+        let body = json!({
+            "input": "lavfi:testsrc=size=160x90:rate=10:duration=0.2",
+            "package": "AtsPackage", "out_dir": tmp.to_string_lossy()
+        })
+        .to_string();
+        let (st, out) = route_with_body(&mut e, "POST", "/api/dib/encode", &body);
+        assert_eq!(st, 422, "{out}");
+        assert_eq!(out["code"], "unsupported");
+        assert!(!tmp.exists());
+        // Invalid catalog name -> 400.
+        let body = json!({
+            "input": "lavfi:testsrc=size=160x90:rate=10:duration=0.2",
+            "package": "NopePackage", "out_dir": tmp.to_string_lossy()
+        })
+        .to_string();
+        let (st, out) = route_with_body(&mut e, "POST", "/api/dib/encode", &body);
+        assert_eq!(st, 400, "{out}");
+        assert_eq!(out["code"], "invalid_request");
+        assert!(!tmp.exists());
+        // FFmpeg failure -> 500, output dir cleaned up.
+        let body = json!({
+            "input": "lavfi:this_filter_does_not_exist=1",
+            "package": "HlsPackage", "duration_secs": 0.2, "out_dir": tmp.to_string_lossy()
+        })
+        .to_string();
+        let (st, out) = route_with_body(&mut e, "POST", "/api/dib/encode", &body);
+        assert_eq!(st, 500, "{out}");
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["code"], "encode_failed");
+        assert!(!tmp.exists());
+        // Successful real GIF encode through the route.
+        let body = json!({
+            "input": "lavfi:testsrc=size=160x90:rate=10:duration=0.2",
+            "container": "GIF", "duration_secs": 0.2, "out_dir": tmp.to_string_lossy()
+        })
+        .to_string();
+        let (st, out) = route_with_body(&mut e, "POST", "/api/dib/encode", &body);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["verified"], true, "{out}");
+        assert!(tmp.join("output.gif").is_file());
+        assert_eq!(out["files"][0]["magic"]["kind"], "gif");
+        assert_eq!(out["files"][0]["ffprobe"]["ok"], true, "{out}");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -182,7 +182,14 @@ pub fn spawn_daemon(dir: String, base_url: String, interval: Duration) -> (Arc<A
 /// are both set. Returns the stop flag/handle when started.
 pub fn maybe_spawn_from_env() -> Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> {
     let dir = std::env::var("OC_CAPTURE_PUSH_DIR").ok().filter(|s| !s.trim().is_empty())?;
-    let url = std::env::var("OC_CAPTURE_PUSH_URL").ok().filter(|s| !s.trim().is_empty())?;
+    let raw_url = std::env::var("OC_CAPTURE_PUSH_URL").ok().filter(|s| !s.trim().is_empty())?;
+    let url = match crate::push_exec::validate_http_url(&raw_url) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("opencapture: ignoring OC_CAPTURE_PUSH_URL: {e}");
+            return None;
+        }
+    };
     let interval_ms = std::env::var("OC_CAPTURE_PUSH_INTERVAL_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())

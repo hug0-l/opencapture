@@ -25,8 +25,10 @@ services, install dirs, binaries).
 
 ## HTTP API (all persisted in engine state)
 
-Dependencies: `serde_json` only (std HTTP server in `src/http.rs`). The OpenAPI 3.1 contract at
-`GET /api/openapi.json` documents every route below (`src/openapi.rs`).
+Dependencies: `serde_json` plus the verified-TLS outbound client crates `ureq`, `rustls`,
+`rustls-pemfile` and `webpki-roots` (dev-dependency `rcgen` for loopback TLS test certificates; see
+`THIRD_PARTY_NOTICES.md`). The HTTP API server itself remains std-only in `src/http.rs`. The OpenAPI 3.1
+contract at `GET /api/openapi.json` documents every route below (`src/openapi.rs`).
 
 | Route | Purpose |
 |---|---|
@@ -51,7 +53,8 @@ Dependencies: `serde_json` only (std HTTP server in `src/http.rs`). The OpenAPI 
 | `POST /api/mimir/record`, `POST /api/mimir/gop-plan` | ffmpeg segment muxer writing real `highres.%06d.ts`, scaled 640x360 H.264/AAC `webproxy.%06d.ts` proxy segments and 1 fps 320x180 `live.%05d.jpg` thumbnails; GOP sizing helper |
 | `POST /api/ingest/capture`, `POST /api/ingest/worker` | bounded ffmpeg capture to MPEG-TS; per-channel background ingest worker registry (`start`/`stop`/`status`) |
 | `POST /api/tape/stitch`, `POST /api/assemble/render` | ffmpeg concat stitcher; SubClipAssemble renderer `{clips:[{path,start,end}|{canvas:seconds}], out}` that trims by head/tail seconds, inserts optional black/silent canvas fillers and concatenates in order into an H.264/AAC file |
-| `GET /api/dib/catalog`, `POST /api/pipeline/plan`, `POST /api/hardware/{record}`, `POST /api/push/{plan,run}` | DIB catalog, pipeline stage graph, avio hardware bridge, CapturePush planning and threaded HTTP PUT uploads |
+| `GET /api/dib/catalog`, `POST /api/dib/probe`, `POST /api/dib/encode` | DIB catalog; FFmpeg-backed capability/mapping probe (`ffmpeg -encoders`/`-muxers`, optional mapping resolution and ffprobe input probe); real encode of validated package/container + codec mappings into a new or empty `out_dir` (HLS/HLS live/CMAF/CMAF live, DASH/DASH live, MPEG2_TS, MPEG4, FragmentedMPEG4, MXF/MXF_OP1A, ProRes, MOV, AVI, MKV, WEBM, FLV, ASF, GIF, PNG/DPX/TIFF/BMP sequences, Y4M, WAV/WAV64/AIFF/CAF, MPEG_AUDIO, AAC, FLAC, AC3, PCM, AMR, HssPackage) with 400 invalid catalog names, 422 unsupported combinations, bounded timeouts/cleanup, HLS/CMAF `variants` + `segment_duration`, and a JSON report (files, magic bytes, ffprobe summaries, native manifest inspection) |
+| `POST /api/pipeline/plan`, `POST /api/hardware/{record}`, `POST /api/push/{plan,run}`, `POST /api/webhooks/test` | pipeline stage graph, avio hardware bridge, CapturePush planning and threaded HTTP/HTTPS PUT uploads (verified TLS with public roots plus optional custom CA PEM via `OC_CAPTURE_TLS_CA_FILE`), webhook test/delivery endpoint using the same client |
 | `POST /api/stores/{name}/usage` | Record operator-reported `used_pct` for a Live Store; returns `{name, used_pct, state, thresholds}` using active settings thresholds (defaults 90/98); `GET /api/stores` exposes `used_pct`/`disk_state`/`state` |
 | `GET /api/schedule-info`, `POST /api/schedule/plan`, `POST /api/schedule/tick` | Trigger/schedule limits and planning helper (`plan_window` + optional `recurring_segment_count`, `caldav_queue_allows`, `valid_caldav_duration`); `tick` runs `CaptureEngine::tick_time(now_secs?)` and returns `{started: [job ids], now_secs, ingest?: [worker snapshots]}` |
 | `PUT /api/channels/{id}/options` | Per-channel console options: `gang`, `timecode_source` (`Source`, `Computer Clock`, `None`, `Analog LTC`, `RS422`), `labels`, `variables`, `primary_output`, `secondary_output`, `audio_muted`, `audio_pair` (1–8), `disable_cue`; partial and atomic |
@@ -154,6 +157,49 @@ The embedded console (`GET /`) now exposes the Capture operator surfaces with re
   prefix; a newly seen `prefix.N.ts` enqueues up to 5 missing prior segments (`N-1..N-5`) and skips
   the current file; `.jpg` files upload directly; `seen` de-duplicates uploads and failed Mimir files
   stay pending for retry. `OC_CAPTURE_PUSH_INTERVAL_MS` sets the poll interval (default 500 ms).
+  `OC_CAPTURE_PUSH_URL` accepts `http://` or `https://`; invalid URLs are ignored with a log line.
+- **Verified HTTPS outbound (push + webhooks)**: `push_exec::http_put` and the webhook test endpoint
+  share one `ureq` + `rustls` client with certificate and hostname verification. Trust anchors are the
+  public webpki roots plus every PEM certificate in the optional `OC_CAPTURE_TLS_CA_FILE` file.
+  `/api/push/run` keeps its 3-try semantics (retries transport/TLS errors, 408/429 and 5xx; stops on
+  other 4xx) and returns `(status, attempts)` per file; TLS failures are clear `TLS error: ...`
+  messages. `POST /api/webhooks/test` validates `url` (`http://` or `https://`), optional `timeout_ms`
+  (100..=30000, default 5000) and optional JSON `payload` (default
+  `{event: "webhook.test", source: "opencapture", test: true, timestamp_secs}`), sends one POST with
+  `Content-Type: application/json`, and returns `{ok, delivered, url, method, status, attempts,
+  elapsed_ms, request_bytes, response_content_type, response_body, response_body_truncated, error}`.
+  Non-2xx responses and transport/TLS errors are reported as `ok: false` with `error` and the body or
+  `status: null`; malformed requests return 400.
+- **DIB FFmpeg backend (`src/dib_exec.rs`, R-047)**: validated identifiers from the DIB catalog
+  (`src/dib.rs`: package types, container formats, video formats, audio formats) are mapped through
+  explicit tables to FFmpeg muxers/encoders and checked against `ffmpeg -muxers` / `ffmpeg -encoders`
+  at request time. `POST /api/dib/probe` returns the capability and mapping report (supported and
+  unsupported packages/containers, mapped video/audio formats, unmapped catalog identifiers) and
+  optionally resolves a `package`/`container`/`video_codec`/`audio_codec` mapping (`mapping.supported`,
+  `mapping.code`, `mapping.error`) and probes an `input` with ffprobe (`input.probe`).
+  `POST /api/dib/encode` requires `input` (local file, URL or `lavfi:<graph>`) and `out_dir` (must not
+  exist or be empty) plus `package` or `container`; optional fields are `video_codec`/`audio_codec`
+  (catalog name or `none`), `duration_secs` (0.1..=600; defaults to 1.0 for lavfi inputs),
+  `segment_duration` (0.25..=60, default 2), `timeout_ms` (1000..=120000, default 30000),
+  `video_bitrate`/`audio_bitrate` (e.g. `800k`, `2M`) and HLS/CMAF `variants` (1..=4 entries of
+  `{name?, width?, height?, video_bitrate?}`: each variant encodes `<name>/playlist.m3u8` with
+  segments in its subdirectory and a `master.m3u8` with `BANDWIDTH`/`RESOLUTION`/`NAME` is written).
+  `MP4` and `FMP4` are accepted as convenience aliases for the catalog names `MPEG4` and
+  `FragmentedMPEG4`. FFmpeg/ffprobe are invoked with argument arrays only (no shell), per-pass
+  timeouts and an output directory that is cleaned on failure. The report contains `files` (relative
+  path, size, magic bytes + sniffed kind, ffprobe summary for probeable media, native manifest data),
+  `manifests`, `passes` (actual FFmpeg args + elapsed ms), `mapping`, `master_playlist`, `variants`,
+  `probe_summary` (`formats`, `video_codecs`, `audio_codecs`, probe counts), `verified` and
+  `warnings`. Invalid catalog identifiers return 400; valid-but-unsupported packages/containers/codec
+  combinations or encoders/muxers missing from the local FFmpeg build return 422; FFmpeg failures and
+  timeouts return 500 with no partial outputs left behind. Live-style mappings (HLS live, CMAF live,
+  DASH live) emit EVENT playlists or streaming fragments while running and are finalized at EOF (HLS
+  EVENT playlists gain `#EXT-X-ENDLIST`, DASH MPD is `type="static"`). ProResRaw/ProResRaw_HQ, MXF
+  profile variants other than OP1a (AS-02/03/10/11/12, DCP, IMF, OP-Atom, RD9/RD25, ...), P2/DV/GXF/LXF,
+  AtsPackage/MssPackage and many legacy codecs/format identifiers without an FFmpeg mapping are
+  reported as unsupported rather than emulated; `GET /api/dib/catalog` remains the full identifier
+  catalog and `POST /api/dib/probe` lists `unmapped_containers` / `unmapped_video_formats` /
+  `unmapped_audio_formats`.
 
 ### Validation rules implemented
 
@@ -323,7 +369,16 @@ incomplete packet trimming, no temp files), output-template CRUD + legacy `outpu
 conversion/sync, discontinuity output splitting with Abort/Create precedence, thresholds, cooldown,
 whole-tape exception and counters, burn-in drawtext rendering/frame difference/availability errors
 and tape-capture metadata plans, concurrent bounded background group probes, and split-session
-snapshot persistence.
+snapshot persistence. M2 P0 adds loopback TLS tests (`rcgen`-generated CA/leaf certificates,
+`TestServer` in `push_exec::test_support`): trusted custom CA via `OC_CAPTURE_TLS_CA_FILE` succeeds
+for push PUT (`/api/push/run`) and webhook (`/api/webhooks/test`), untrusted certificates and
+hostname mismatches are rejected with clear `TLS error:` messages, plain `http://` still works, and
+5xx/4xx retry semantics are preserved. The DIB FFmpeg backend (`dib_exec`) tests probe capabilities,
+encode real HLS/HLS live/CMAF/CMAF live/DASH/DASH live/MPEG-TS/MP4/fragmented MP4/MXF/ProRes/AVI/GIF/
+PNG/DPX/Y4M/WAV/MP3/AAC/FLAC outputs from short generated or `lavfi:` sources, verify magic bytes and
+ffprobe codecs/formats, exercise HLS variants + `master.m3u8`, and assert 400 invalid DIB enums, 422
+unsupported combinations, 500 FFmpeg failure cleanup with no partial outputs and untouched non-empty
+`out_dir`.
 
 ## Status
 - [x] bundle manifest (`suite.rs`) for Capture + Source + Stream
@@ -343,6 +398,19 @@ snapshot persistence.
 - [x] clock-driven timed-recording scheduler (`tick_time`, nonblocking `serve` loop with ~200 ms
   tick, `POST /api/schedule/tick`), DAI per-channel start/stop intake, CalDAV event intake
   (duration 15–540 min, 1 h queue window, start now or queue for tick)
+- [x] outbound HTTPS for push/webhooks: verified `ureq` + `rustls` client with public roots and
+  optional custom CA PEM (`OC_CAPTURE_TLS_CA_FILE`), `POST /api/webhooks/test` delivery endpoint,
+  clear TLS errors, preserved push retry semantics, loopback HTTPS tests (trusted/untrusted/hostname
+  mismatch/plain HTTP)
+- [x] FFmpeg-backed native DIB package/container/codec backend (R-047): `POST /api/dib/probe` and
+  `POST /api/dib/encode` with explicit mapping tables, `ffmpeg -encoders`/`-muxers` capability
+  checks, real HLS/HLS live/CMAF/CMAF live/DASH/DASH live/TS/MP4/fMP4/MXF/ProRes/MOV/AVI/MKV/WEBM/
+  GIF/image-sequence/Y4M/WAV/AIFF/CAF/MP3/AAC/FLAC/AC3/PCM/AMR outputs, HLS/CMAF variants +
+  segment duration, bounded per-pass timeouts and failure cleanup, magic/ffprobe/native manifest
+  verification, and honest 422 reporting for unmapped DIB identifiers
+- [x] third-party notices: `THIRD_PARTY_NOTICES.md` + `third_party/licenses/<crate>-<version>/` for
+  every resolved Cargo.lock crate (exact version, SPDX expression, usage, copied license texts;
+  permissive licenses only)
 - [ ] live services (`oc-source`, `oc-live`, persistence service) and external `oc-snmp` daemon
   packaging, channel workers, real source adapters/encoders, bundle installer
 - [ ] Group Portal sign-in/authentication (groups and roles are stored, not enforced)
@@ -383,3 +451,13 @@ snapshot persistence.
   `OC_ENCODE_LOW_PRIORITY=0`. On Windows active jobs/threads are shared across all product
   processes (`capacity.scope = "system-shared"`, dead PIDs cleaned); explicit `encoder` is strict
   and `device` is an NVENC index or `any`; `filter_threads` also caps `-filter_complex_threads`.
+
+## Third-party notices
+
+All third-party crates resolved in `Cargo.lock` for the build and test graph are listed in
+`THIRD_PARTY_NOTICES.md` with exact versions, SPDX license expressions, roles/usage and paths to the
+copied license texts under `third_party/licenses/<crate>-<version>/`. Direct runtime additions for the
+HTTPS outbound client are `ureq`, `rustls`, `rustls-pemfile` and `webpki-roots`; `rcgen` is a
+test-only dev-dependency for loopback TLS certificates. Only permissive licenses are used (MIT,
+Apache-2.0, ISC, BSD-3-Clause, Unlicense, Unicode-3.0, CDLA-Permissive-2.0 and Apache-2.0 WITH
+LLVM-exception); no copyleft dependencies are present.

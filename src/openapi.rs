@@ -1021,17 +1021,85 @@ pub fn document() -> Value {
             },
             "/api/push/run": {
                 "post": {
-                    "summary": "Upload files from disk with a bounded HTTP PUT worker pool (default 32 workers, 3 local tries)",
+                    "summary": "Upload files from disk with a bounded HTTP/HTTPS PUT worker pool (default 32 workers, 3 tries). TLS uses rustls with public roots plus optional custom CA PEM via OC_CAPTURE_TLS_CA_FILE; retries transport/TLS errors, 408/429 and 5xx, stops on other 4xx",
                     "requestBody": json_body_schema(true, json!({
                         "type": "object",
                         "required": ["base_url", "files"],
                         "properties": {
-                            "base_url": { "type": "string" },
+                            "base_url": { "type": "string", "description": "http:// or https:// base URL; uploaded keys are appended as path segments" },
                             "workers": { "type": "integer", "minimum": 1, "maximum": 64 },
                             "files": { "type": "array", "items": { "type": "object", "required": ["path", "key"], "properties": { "path": { "type": "string" }, "key": { "type": "string" } } } }
                         }
                     })),
-                    "responses": { "200": json_response("Upload report"), "400": json_response("Invalid request") }
+                    "responses": { "200": json_response("Upload report ({ok, workers, total, succeeded, failed, items})"), "400": json_response("Invalid request or non-http(s) base_url") }
+                }
+            },
+            "/api/webhooks/test": {
+                "post": {
+                    "summary": "Deliver a test JSON webhook POST through the shared verified-TLS HTTP(S) client (single attempt) and report response status/body. Validation: http/https URL, timeout_ms 100..=30000 (default 5000), optional JSON payload; unknown fields rejected",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["url"],
+                        "properties": {
+                            "url": { "type": "string", "description": "http:// or https:// destination URL" },
+                            "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 30000, "default": 5000 },
+                            "payload": { "description": "JSON payload to send (default {event: webhook.test, source: opencapture, test: true, timestamp_secs})" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Webhook delivery report ({ok, delivered, url, method, status, attempts, elapsed_ms, request_bytes, response_content_type, response_body, response_body_truncated, error}); transport/TLS failures are reported with ok:false, status:null and a clear error"),
+                        "400": json_response("Invalid request, URL or timeout")
+                    }
+                }
+            },
+            "/api/dib/probe": {
+                "post": {
+                    "summary": "FFmpeg-backed DIB capability/mapping report: probes `ffmpeg -encoders`/`-muxers`, lists mapped/unsupported packages, containers, video and audio formats, optionally resolves a mapping (package/container/video_codec/audio_codec) and optionally probes an input (file path, URL or lavfi:<graph>) with ffprobe",
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "properties": {
+                            "input": { "type": "string", "description": "Local file path, URL or lavfi:<filtergraph> to probe with ffprobe" },
+                            "package": { "type": "string", "description": "DIB catalog package type to resolve (e.g. HlsPackage, CmafPackage, DashPackage)" },
+                            "container": { "type": "string", "description": "DIB catalog container format to resolve (e.g. MPEG2_TS, MXF, MPEG4, FragmentedMPEG4, WAV)" },
+                            "video_codec": { "type": "string", "description": "DIB catalog video format, or 'none' to disable video" },
+                            "audio_codec": { "type": "string", "description": "DIB catalog audio format, or 'none' to disable audio" },
+                            "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 120000 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Capability report with optional `mapping` ({supported, code, error} on failure) and `input.probe` ffprobe summary"),
+                        "400": json_response("Invalid body, unknown field, invalid DIB catalog name or bad input path"),
+                        "500": json_response("ffprobe failed")
+                    }
+                }
+            },
+            "/api/dib/encode": {
+                "post": {
+                    "summary": "Encode a validated DIB package/container + codec combination into real outputs with FFmpeg (args-array only, no shell), collect files, verify magic bytes and probe outputs with ffprobe plus native OpenCapture manifest helpers. Supports HLS/HLS live/CMAF/CMAF live, DASH/DASH live, MPEG2_TS, MPEG4, FragmentedMPEG4, MXF/MXF_OP1A, ProRes, MOV, AVI, MKV, WEBM, FLV, ASF, GIF, PNG/DPX/TIFF/BMP image sequences, Y4M, WAV/WAV64/AIFF/CAF, MPEG_AUDIO, AAC, FLAC, AC3, PCM, AMR, HssPackage and more; out_dir must be new or empty and is cleaned on failure",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["input", "out_dir"],
+                        "properties": {
+                            "input": { "type": "string", "description": "Local file path, URL (http/https/rtmp/rtmps/srt/udp/rtp/tcp/file) or lavfi:<filtergraph>" },
+                            "out_dir": { "type": "string", "description": "Output directory: must not exist or be empty; cleaned on failure" },
+                            "package": { "type": "string", "description": "DIB catalog package type (e.g. HlsPackage, HlsLivePackage, CmafPackage, CmafLivePackage, DashPackage, DashLivePackage, HssPackage)" },
+                            "container": { "type": "string", "description": "DIB catalog container format; required when package is omitted (MP4/FMP4 accepted as aliases for MPEG4/FragmentedMPEG4)" },
+                            "video_codec": { "type": "string", "description": "DIB catalog video format, or 'none' to disable video" },
+                            "audio_codec": { "type": "string", "description": "DIB catalog audio format, or 'none' to disable audio" },
+                            "duration_secs": { "type": "number", "minimum": 0.1, "maximum": 600, "description": "Output duration limit; defaults to 1.0 for lavfi inputs" },
+                            "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 120000, "description": "Per-FFmpeg-pass timeout (default 30000)" },
+                            "segment_duration": { "type": "number", "minimum": 0.25, "maximum": 60, "description": "HLS/DASH segment duration in seconds (default 2)" },
+                            "video_bitrate": { "type": "string", "description": "Optional video bitrate such as 800k or 2M" },
+                            "audio_bitrate": { "type": "string", "description": "Optional audio bitrate such as 128k" },
+                            "variants": { "type": "array", "minimum": 1, "maximum": 4, "description": "HLS/CMAF multi-variant renditions; each variant encodes a subdirectory playlist and a master.m3u8 is written", "items": { "type": "object", "properties": { "name": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,24}$" }, "width": { "type": "integer", "minimum": 16, "maximum": 7680 }, "height": { "type": "integer", "minimum": 16, "maximum": 7680 }, "video_bitrate": { "type": "string" } } } }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Encode report ({ok, verified, out_dir, package, container, profile, muxer, mapping, input, duration_secs, segment_duration, master_playlist, variants, passes, files:[{path,size_bytes,magic,probed,ffprobe?,native?}], manifests, probe_summary, warnings})"),
+                        "400": json_response("Invalid request, invalid DIB catalog name, missing input/out_dir, or non-empty out_dir"),
+                        "422": json_response("Valid catalog identifiers but unsupported package/container/codec combination or missing FFmpeg encoder/muxer"),
+                        "500": json_response("FFmpeg/ffprobe execution failure or timeout; output directory cleaned up")
+                    }
                 }
             },
             "/api/channels/{id}/options": {
@@ -1688,6 +1756,9 @@ mod tests {
         ("/api/mimir/gop-plan", &["post"]),
         ("/api/push/plan", &["post"]),
         ("/api/push/run", &["post"]),
+        ("/api/webhooks/test", &["post"]),
+        ("/api/dib/probe", &["post"]),
+        ("/api/dib/encode", &["post"]),
         ("/api/openapi.json", &["get"]),
     ];
 
@@ -1698,7 +1769,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 82);
+        assert_eq!(EXPECTED.len(), 85);
     }
 
     #[test]
