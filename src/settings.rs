@@ -409,6 +409,7 @@ pub fn host_metrics(file_drive: &str) -> ResourceMetrics {
 mod host {
     use super::ResourceMetrics;
     use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     #[repr(C)]
     struct FileTime { low: u32, high: u32 }
@@ -427,6 +428,10 @@ mod host {
         ull_avail_virtual: u64,
         ull_avail_extended_virtual: u64,
     }
+    #[repr(C)]
+    struct PdhFmtCounterValue { status: u32, _pad: u32, double_value: f64 }
+    #[repr(C)]
+    struct PdhItem { name: *const u16, value: PdhFmtCounterValue }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -439,15 +444,38 @@ mod host {
         fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
         fn GetSystemTimes(lp_idle_time: *mut FileTime, lp_kernel_time: *mut FileTime, lp_user_time: *mut FileTime) -> i32;
     }
+    #[link(name = "pdh")]
+    extern "system" {
+        fn PdhOpenQueryW(sz_data_source: *const u16, dw_user_data: usize, ph_query: *mut isize) -> u32;
+        fn PdhAddEnglishCounterW(h_query: isize, sz_full_counter_path: *const u16, dw_user_data: usize, ph_counter: *mut isize) -> u32;
+        fn PdhCollectQueryData(h_query: isize) -> u32;
+        fn PdhGetFormattedCounterArrayW(
+            h_counter: isize,
+            dw_format: u32,
+            lpdw_buffer_size: *mut u32,
+            lpdw_item_count: *mut u32,
+            item_buffer: *mut u8,
+        ) -> u32;
+        fn PdhRemoveCounter(h_counter: isize) -> u32;
+        fn PdhCloseQuery(h_query: isize) -> u32;
+    }
 
     static LAST_CPU: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    static GPU_CACHE: Mutex<Option<(Instant, Option<f64>)>> = Mutex::new(None);
+    static NIC_CACHE: Mutex<Option<(Instant, Option<f64>)>> = Mutex::new(None);
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
 
     fn disk_pct(path: &str) -> Option<f64> {
-        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let w = wide(path);
         let mut free = 0u64;
         let mut total = 0u64;
         let mut total_free = 0u64;
-        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) };
+        let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut free, &mut total, &mut total_free) };
         if ok == 0 || total == 0 {
             return None;
         }
@@ -468,11 +496,7 @@ mod host {
             ull_avail_extended_virtual: 0,
         };
         let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
-        if ok == 0 {
-            None
-        } else {
-            Some(f64::from(status.dw_memory_load))
-        }
+        if ok == 0 { None } else { Some(f64::from(status.dw_memory_load)) }
     }
 
     fn cpu_pct() -> Option<f64> {
@@ -485,9 +509,7 @@ mod host {
         let total = kernel.value().saturating_add(user.value());
         let mut guard = LAST_CPU.lock().unwrap_or_else(|e| e.into_inner());
         let (d_idle, d_total) = match *guard {
-            Some((prev_idle, prev_total)) if total >= prev_total && idle >= prev_idle => {
-                (idle - prev_idle, total - prev_total)
-            }
+            Some((prev_idle, prev_total)) if total >= prev_total && idle >= prev_idle => (idle - prev_idle, total - prev_total),
             _ => (idle, total),
         };
         *guard = Some((idle, total));
@@ -497,14 +519,167 @@ mod host {
         Some((1.0 - d_idle as f64 / d_total as f64) * 100.0)
     }
 
+    fn utf16_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut units = Vec::new();
+        for i in 0..512 {
+            let unit = unsafe { *ptr.add(i) };
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        String::from_utf16_lossy(&units)
+    }
+
+    fn query_counter_array(counter: isize) -> Option<Vec<(String, f64)>> {
+        let mut size = 0u32;
+        let mut count = 0u32;
+        let first = unsafe { PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, std::ptr::null_mut()) };
+        if first == 0 && count == 0 {
+            return Some(Vec::new());
+        }
+        if first != PDH_MORE_DATA || size == 0 || count == 0 {
+            return None;
+        }
+        let words = (size as usize + 7) / 8 + 1;
+        let mut buf: Vec<u64> = vec![0; words];
+        let mut size2 = size;
+        let mut count2 = count;
+        let rc = unsafe {
+            PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size2, &mut count2, buf.as_mut_ptr() as *mut u8)
+        };
+        if rc != 0 || count2 == 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count2 as usize);
+        let base = buf.as_ptr() as *const PdhItem;
+        for i in 0..count2 as usize {
+            let item = unsafe { std::ptr::read_unaligned(base.add(i)) };
+            let status = item.value.status;
+            // PDH_CSTATUS_VALID_DATA = 0, PDH_CSTATUS_NEW_DATA = 1.
+            if status > 1 || !item.value.double_value.is_finite() {
+                continue;
+            }
+            out.push((utf16_to_string(item.name), item.value.double_value));
+        }
+        Some(out)
+    }
+
+    /// Collect one or more wildcard PDH counters (two samples, ~120 ms apart).
+    fn sample_pdh(paths: &[&str]) -> Option<Vec<Vec<(String, f64)>>> {
+        let mut query: isize = 0;
+        if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 {
+            return None;
+        }
+        let mut handles: Vec<isize> = Vec::new();
+        for path in paths {
+            let w = wide(path);
+            let mut h: isize = 0;
+            if unsafe { PdhAddEnglishCounterW(query, w.as_ptr(), 0, &mut h) } != 0 {
+                for old in handles {
+                    unsafe { let _ = PdhRemoveCounter(old); }
+                }
+                unsafe { let _ = PdhCloseQuery(query); }
+                return None;
+            }
+            handles.push(h);
+        }
+        let mut ok = unsafe { PdhCollectQueryData(query) } == 0;
+        if ok {
+            std::thread::sleep(Duration::from_millis(120));
+            ok = unsafe { PdhCollectQueryData(query) } == 0;
+        }
+        let mut arrays = Vec::new();
+        if ok {
+            for h in &handles {
+                match query_counter_array(*h) {
+                    Some(items) => arrays.push(items),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        for h in handles {
+            unsafe { let _ = PdhRemoveCounter(h); }
+        }
+        unsafe { let _ = PdhCloseQuery(query); }
+        if ok { Some(arrays) } else { None }
+    }
+
+    /// GPU utilization from the Windows PDH `GPU Engine(*)\Utilization Percentage` counter
+    /// (max across engine instances). Cached briefly; `None` when no GPU counters exist.
+    fn gpu_util_pct() -> Option<f64> {
+        let mut guard = GPU_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, value)) = *guard {
+            if at.elapsed() < Duration::from_millis(1_500) {
+                return value;
+            }
+        }
+        let value = (|| -> Option<f64> {
+            let arrays = sample_pdh(&[r"\GPU Engine(*)\Utilization Percentage"])?;
+            let items = arrays.into_iter().next()?;
+            if items.is_empty() {
+                return None;
+            }
+            let mut best: f64 = 0.0;
+            for (_name, val) in items {
+                if val.is_finite() {
+                    best = best.max(val);
+                }
+            }
+            Some(best.clamp(0.0, 100.0))
+        })();
+        *guard = Some((Instant::now(), value));
+        value
+    }
+
+    /// NIC utilization from PDH `Network Interface(*)\Bytes Total/sec` against
+    /// `Network Interface(*)\Current Bandwidth` (max interface percentage). Cached briefly.
+    fn nic_pct() -> Option<f64> {
+        let mut guard = NIC_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, value)) = *guard {
+            if at.elapsed() < Duration::from_millis(1_500) {
+                return value;
+            }
+        }
+        let value = (|| -> Option<f64> {
+            let arrays = sample_pdh(&[
+                r"\Network Interface(*)\Bytes Total/sec",
+                r"\Network Interface(*)\Current Bandwidth",
+            ])?;
+            let bytes = arrays.first()?;
+            let bandwidth = arrays.get(1)?;
+            let mut best: f64 = 0.0;
+            for (name, rate) in bytes {
+                if !rate.is_finite() || *rate <= 0.0 {
+                    continue;
+                }
+                if let Some((_, speed)) = bandwidth.iter().find(|(n, _)| n == name) {
+                    if speed.is_finite() && *speed > 0.0 {
+                        let pct = (rate * 8.0) / speed * 100.0;
+                        best = best.max(pct);
+                    }
+                }
+            }
+            Some(best.clamp(0.0, 100.0))
+        })();
+        *guard = Some((Instant::now(), value));
+        value
+    }
+
     pub fn metrics(file_drive: &str) -> ResourceMetrics {
         ResourceMetrics {
             disk_pct: disk_pct(file_drive),
             cpu_pct: cpu_pct(),
-            gpu_util_pct: None,
+            gpu_util_pct: gpu_util_pct(),
             gpu_mem_pct: None,
             memory_pct: memory_pct(),
-            nic_pct: None,
+            nic_pct: nic_pct(),
         }
     }
 }
@@ -512,9 +687,12 @@ mod host {
 #[cfg(all(unix, not(windows)))]
 mod host {
     use super::ResourceMetrics;
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use std::time::Instant;
 
     static LAST_CPU: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    static LAST_NIC: Mutex<Option<(Instant, BTreeMap<String, u64>, u64)>> = Mutex::new(None);
 
     fn memory_pct() -> Option<f64> {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -544,14 +722,81 @@ mod host {
         if d_total == 0 { None } else { Some((1.0 - d_idle as f64 / d_total as f64) * 100.0) }
     }
 
+    /// GPU utilization from `/sys/class/drm/card*/device/gpu_busy_percent` when exposed.
+    fn gpu_util_pct() -> Option<f64> {
+        let dir = std::fs::read_dir("/sys/class/drm").ok()?;
+        let mut best: Option<f64> = None;
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(entry.path().join("device/gpu_busy_percent")) {
+                if let Ok(v) = text.trim().parse::<f64>() {
+                    if v.is_finite() {
+                        best = Some(best.map_or(v, |b: f64| b.max(v)));
+                    }
+                }
+            }
+        }
+        best.map(|v| v.clamp(0.0, 100.0))
+    }
+
+    fn nic_pct() -> Option<f64> {
+        let text = std::fs::read_to_string("/proc/net/dev").ok()?;
+        let mut counters: BTreeMap<String, u64> = BTreeMap::new();
+        let mut speeds: BTreeMap<String, f64> = BTreeMap::new();
+        for line in text.lines().skip(2) {
+            let Some((name, rest)) = line.split_once(':') else { continue };
+            let iface = name.trim().to_string();
+            let nums: Vec<u64> = rest.split_whitespace().filter_map(|p| p.parse().ok()).collect();
+            if nums.len() < 9 {
+                continue;
+            }
+            let total = nums[0].saturating_add(nums[8]);
+            counters.insert(iface.clone(), total);
+            if let Ok(speed) = std::fs::read_to_string(format!("/sys/class/net/{iface}/speed")) {
+                if let Ok(mbps) = speed.trim().parse::<f64>() {
+                    if mbps.is_finite() && mbps > 0.0 {
+                        speeds.insert(iface, mbps * 1_000_000.0);
+                    }
+                }
+            }
+        }
+        let total_bps: u64 = speeds.values().map(|v| *v as u64).sum();
+        let mut guard = LAST_NIC.lock().unwrap_or_else(|e| e.into_inner());
+        let result = match guard.as_ref() {
+            Some((prev_at, prev, _)) => {
+                let elapsed = prev_at.elapsed().as_secs_f64();
+                let mut delta = 0u64;
+                for (iface, speed) in &speeds {
+                    if let (Some(cur), Some(old)) = (counters.get(iface), prev.get(iface)) {
+                        if *speed > 0.0 && cur >= old {
+                            delta = delta.saturating_add(cur - old);
+                        }
+                    }
+                }
+                if elapsed > 0.05 && total_bps > 0 {
+                    let util = (delta as f64 * 8.0 / elapsed) / total_bps as f64 * 100.0;
+                    Some(util.clamp(0.0, 100.0))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        *guard = Some((Instant::now(), counters, total_bps));
+        result
+    }
+
     pub fn metrics(_file_drive: &str) -> ResourceMetrics {
         ResourceMetrics {
             disk_pct: None,
             cpu_pct: cpu_pct(),
-            gpu_util_pct: None,
+            gpu_util_pct: gpu_util_pct(),
             gpu_mem_pct: None,
             memory_pct: memory_pct(),
-            nic_pct: None,
+            nic_pct: nic_pct(),
         }
     }
 }
@@ -917,8 +1162,30 @@ mod tests {
         let fresh = ResourceReport { metrics: ResourceMetrics { gpu_util_pct: Some(95.0), gpu_mem_pct: Some(50.0), ..Default::default() }, at_epoch: now };
         let status = resource_status_json(&s, Some(&fresh));
         assert_eq!(status["detected"]["gpu"], true);
-        assert_eq!(status["detected"]["nic"], false);
+        assert!(status["detected"]["nic"].is_boolean());
         let warnings = status["warnings"].as_array().unwrap();
         assert!(warnings.iter().any(|w| w["resource"] == "gpu_util" && w["level"] == "High"));
+
+        // Host readers return either None or a bounded percentage; reported values override.
+        let host = host_metrics("Z:\\definitely-missing-drive");
+        for value in [host.disk_pct, host.cpu_pct, host.gpu_util_pct, host.gpu_mem_pct, host.memory_pct, host.nic_pct] {
+            if let Some(v) = value {
+                assert!(v.is_finite() && (0.0..=100.0).contains(&v), "host metric out of range: {v}");
+            }
+        }
+        let override_rep = ResourceReport {
+            metrics: ResourceMetrics {
+                disk_pct: Some(11.0), cpu_pct: Some(22.0), gpu_util_pct: Some(33.0),
+                gpu_mem_pct: Some(44.0), memory_pct: Some(55.0), nic_pct: Some(66.0),
+            },
+            at_epoch: now,
+        };
+        let merged = merged_metrics(&Settings::default(), Some(&override_rep), now);
+        assert_eq!(merged.disk_pct, Some(11.0));
+        assert_eq!(merged.cpu_pct, Some(22.0));
+        assert_eq!(merged.gpu_util_pct, Some(33.0));
+        assert_eq!(merged.gpu_mem_pct, Some(44.0));
+        assert_eq!(merged.memory_pct, Some(55.0));
+        assert_eq!(merged.nic_pct, Some(66.0));
     }
 }

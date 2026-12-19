@@ -1,9 +1,9 @@
-/* OpenCapture console — self-contained dashboard logic (no external dependencies). */
+﻿/* OpenCapture console â€” self-contained dashboard logic (no external dependencies). */
 (() => {
   'use strict';
 
   const REFRESH_MS = 2000;
-  const STATE_ORDER = ['Waiting', 'Queued', 'Recording', 'Pending', 'Complete', 'Failed'];
+  const STATE_ORDER = ['Waiting', 'Queued', 'Recording', 'Pending', 'Complete', 'Failed', 'WaitingForTape'];
   const ELIGIBLE_RECORD = ['Waiting', 'Queued'];
   const APPS = [
     'live-capture', 'tape-capture', 'source-manager', 'group-portal', 'live-stream',
@@ -55,6 +55,7 @@
     tapeJobs: [],
     tapes: [],
     clips: [],
+    tapeRuns: [],
     selectedTapeId: null,
     tapeClipEditingId: null,
     tapeOrderIds: [],
@@ -62,6 +63,7 @@
     tapeCapture: { mode: 'clips', clipIds: [] },
     tapePreview: { frames: 3600 * 30, playing: false, fast: false },
     tapeEditingId: null,
+    actionEditor: { id: null, action: 'Capture', tab: 'program' },
     groups: [],
     groupEditingId: null,
     selectedGroupId: null,
@@ -258,6 +260,28 @@
     indRemote: $('ind-remote'),
     indRs422: $('ind-rs422'),
     indAlarm: $('ind-alarm'),
+    tapeResumePrompt: $('tape-resume-prompt'),
+    tapeResumeText: $('tape-resume-text'),
+    btnTapeResume: $('btn-tape-resume'),
+    btnTapeAdvanceRun: $('btn-tape-advance-run'),
+    tapeMultiTape: $('tape-multi-tape'),
+    tapeMultiTapeField: $('tape-multi-tape-field'),
+    tapeMultiTapeNote: $('tape-multi-tape-note'),
+
+    // Action editor
+    actionEditor: $('action-editor'),
+    actionEditorMode: $('action-editor-mode'),
+    actionEditorWorkflow: $('action-editor-workflow'),
+    actionEditorName: $('action-editor-name'),
+    actionEditorAction: $('action-editor-action'),
+    actionEditorLoad: $('action-editor-load'),
+    actionEditorNew: $('action-editor-new'),
+    actionEditorTabs: $('action-editor-tabs'),
+    actionEditorSave: $('action-editor-save'),
+    actionEditorNote: $('action-editor-note'),
+    msgActionEditor: $('msg-action-editor'),
+    aeProgramVars: $('ae-program-vars'),
+    aeTapeVars: $('ae-tape-vars'),
 
     // Group Portal
     groupsCount: $('groups-count'),
@@ -375,7 +399,7 @@
   };
 
   /* ------------------------------------------------------------------ *
-   * DOM helpers — data is always written with textContent / text nodes. *
+   * DOM helpers â€” data is always written with textContent / text nodes. *
    * ------------------------------------------------------------------ */
 
   function append(node, children) {
@@ -419,7 +443,7 @@
   }
 
   function fmtValue(value) {
-    if (value === null || value === undefined) return '—';
+    if (value === null || value === undefined) return 'â€”';
     if (typeof value === 'string') return value === '' ? '""' : value;
     if (typeof value === 'number') return Number.isInteger(value) ? value.toLocaleString('en-US') : String(value);
     if (typeof value === 'object') return JSON.stringify(value);
@@ -430,7 +454,7 @@
     container.replaceChildren();
     const entries = obj && typeof obj === 'object' ? Object.entries(obj) : [];
     if (entries.length === 0) {
-      container.appendChild(h('dt', { text: '—' }));
+      container.appendChild(h('dt', { text: 'â€”' }));
       container.appendChild(h('dd', { class: 'muted', text: emptyText || 'No data' }));
       return;
     }
@@ -459,7 +483,7 @@
       'aria-label': 'Dismiss message',
       title: 'Dismiss',
       on: { click: () => hideAlert(id) },
-    }, '×'));
+    }, 'Ã—'));
     el.hidden = false;
   }
 
@@ -531,6 +555,7 @@
 
   /** Documented Current State wording derived from the API channel state + trigger. */
   function stateWord(c) {
+    if (c.state === 'WaitingForTape') return 'Waiting for Tape';
     if (c.state === 'Waiting') {
       if (c.trigger === 'WebService') return 'Listening...';
       if (c.trigger === 'CalDav') return 'Awaiting...';
@@ -618,7 +643,7 @@
       const fill = (val) => h('div', { class: 'meter-track' },
         h('div', { class: 'meter-fill' + (muted ? ' muted' : ''), style: 'width:' + Math.max(0, Math.min(100, Number(val) || 0)) + '%' }));
       rows.push(h('div', { class: 'meter-pair' + (active ? ' active' : ''), dataset: { pair: String(pair) } },
-        h('span', { class: 'meter-label', text: active ? '▶ P' + pair : 'P' + pair }),
+        h('span', { class: 'meter-label', text: active ? 'â–¶ P' + pair : 'P' + pair }),
         fill(lv.left),
         fill(lv.right)));
     }
@@ -647,11 +672,11 @@
         src: slateUrl(c),
         width: '640',
         height: '360',
-        alt: 'Preview thumbnail for ' + c.name + ' — state ' + c.state + ', source ' + c.source,
+        alt: 'Preview thumbnail for ' + c.name + ' â€” state ' + c.state + ', source ' + c.source,
         loading: 'lazy',
         decoding: 'async',
       }),
-      h('span', { class: 'thumb-tc', title: 'Timecode · ' + tcSource, text: c.timecode || '--:--:--:--' }),
+      h('span', { class: 'thumb-tc', title: 'Timecode Â· ' + tcSource, text: c.timecode || '--:--:--:--' }),
       h('span', { class: 'thumb-state', text: stateWord(c) }));
 
     const tcSelect = h('select', {
@@ -683,7 +708,7 @@
     return h('article', {
       class: 'channel-card' + (selected ? ' selected' : ''),
       dataset: { id: String(c.id) },
-      'aria-label': c.name + ' — ' + c.state,
+      'aria-label': c.name + ' â€” ' + c.state,
     },
       h('header', { class: 'channel-card-head' },
         h('button', {
@@ -710,11 +735,11 @@
       h('div', { class: 'card-job-counts' },
         h('button', {
           class: 'job-count queued', type: 'button', dataset: { openRecordings: String(c.id) },
-          disabled: queued === 0, title: 'Queued jobs for ' + c.name + ' — open Recordings',
+          disabled: queued === 0, title: 'Queued jobs for ' + c.name + ' â€” open Recordings',
         }, queued + ' queued'),
         h('button', {
           class: 'job-count failed', type: 'button', dataset: { openRecordings: String(c.id) },
-          disabled: failed === 0, title: 'Failed jobs for ' + c.name + ' — open Recordings',
+          disabled: failed === 0, title: 'Failed jobs for ' + c.name + ' â€” open Recordings',
         }, failed + ' failed')),
       h('div', { class: 'card-actions row-actions' },
         actions.map(([action, label]) => h('button', {
@@ -752,7 +777,7 @@
       },
         h('span', { class: 'name' },
           h('span', { text: g.name }),
-          h('span', { class: 'group-kind', text: ' · ' + kindLabel })),
+          h('span', { class: 'group-kind', text: ' Â· ' + kindLabel })),
         h('span', { class: 'sel-count', text: String(g.count) }));
     }));
 
@@ -795,7 +820,7 @@
     const c = findChannel(state.selectedChannelId);
     els.channelDisplay.replaceChildren();
     if (!c) {
-      els.displayStateChip.textContent = '—';
+      els.displayStateChip.textContent = 'â€”';
       els.channelDisplay.appendChild(h('p', { class: 'muted', text: 'No channel selected. Create a channel under Workflows & Jobs to see it here.' }));
       return;
     }
@@ -814,33 +839,38 @@
         src: slateSrc,
         width: '640',
         height: '360',
-        alt: 'Preview slate for ' + c.name + ' — state ' + c.state + ', source ' + c.source + ', trigger ' + c.trigger,
+        alt: 'Preview slate for ' + c.name + ' â€” state ' + c.state + ', source ' + c.source + ', trigger ' + c.trigger,
         loading: 'eager',
         decoding: 'async',
       }),
-      h('span', { class: 'pd-state', text: 'Preview · ' + word + (p && p.preview && p.preview.live ? ' · Live worker' : '') }),
-      h('span', { class: 'pd-note', text: p ? ('Timecode ' + p.timecode + ' · ' + p.timecode_source) : '/api/channels/' + c.id + '/slate.svg' }));
+      h('span', { class: 'pd-state', text: 'Preview Â· ' + word + (p && p.preview && p.preview.live ? ' Â· Live worker' : '') }),
+      h('span', { class: 'pd-note', text: p ? ('Timecode ' + p.timecode + ' Â· ' + p.timecode_source) : '/api/channels/' + c.id + '/slate.svg' }));
 
     const banner = h('div', { class: 'preview-banner', role: 'group', 'aria-label': 'Preview Banner' },
       h('strong', { text: c.name }),
       badge(c.state),
       h('span', { class: 'state-word', text: word }),
-      h('span', { class: 'muted', text: 'OpenCapture domain · Source ' + c.source }),
-      h('span', { class: 'muted', text: 'Timecode ' + (p ? p.timecode : '—') + ' (' + (p ? p.timecode_source : (c.timecode_source || 'Source')) + ')' }));
+      h('span', { class: 'muted', text: 'OpenCapture domain Â· Source ' + c.source }),
+      h('span', { class: 'muted', text: 'Timecode ' + (p ? p.timecode : 'â€”') + ' (' + (p ? p.timecode_source : (c.timecode_source || 'Source')) + ')' }));
 
-    const outputBlocks = p && p.outputs
-      ? h('div', { class: 'output-blocks' },
-        h('div', { class: 'output-block' },
-          h('span', { class: 'ob-label', text: 'Primary Output' }),
-          p.outputs.primary.configured
-            ? h('span', { class: 'ob-value' }, h('span', { class: 'tag kind', text: p.outputs.primary.kind || 'Output' }), ' ', p.outputs.primary.text)
-            : h('span', { class: 'ob-value ob-empty', text: 'Not configured' })),
-        h('div', { class: 'output-block' },
-          h('span', { class: 'ob-label', text: 'Secondary Output' }),
-          p.outputs.secondary.configured
-            ? h('span', { class: 'ob-value' }, h('span', { class: 'tag kind', text: p.outputs.secondary.kind || 'Output' }), ' ', p.outputs.secondary.text)
-            : h('span', { class: 'ob-value ob-empty', text: 'Not configured' })))
-      : h('div', { class: 'output-blocks' }, outputBlock('Primary Output', primary), outputBlock('Secondary Output', secondary));
+    let outputBlocks;
+    if (p && p.outputs) {
+      const outItems = [];
+      const addOut = (label, o) => {
+        outItems.push(h('div', { class: 'output-block' },
+          h('span', { class: 'ob-label', text: label }),
+          o && o.configured
+            ? h('span', { class: 'ob-value' }, h('span', { class: 'tag kind', text: o.kind || 'Output' }), ' ', o.text,
+              o.config_name ? ' Â· ' + o.config_name : '')
+            : h('span', { class: 'ob-value ob-empty', text: 'Not configured' })));
+      };
+      addOut('Primary Output', p.outputs.primary);
+      addOut('Secondary Output', p.outputs.secondary);
+      addOut('Tertiary Output', p.outputs.tertiary);
+      outputBlocks = h('div', { class: 'output-blocks' }, outItems);
+    } else {
+      outputBlocks = h('div', { class: 'output-blocks' }, outputBlock('Primary Output', primary), outputBlock('Secondary Output', secondary));
+    }
 
     const audio = p && p.audio ? p.audio : { pairs: 8, active_pair: 1, muted: false, levels: [], sample_rate: 48000, channels: 16, codec: 'mp2' };
     const activePair = Number(audio.active_pair) || 1;
@@ -857,15 +887,17 @@
     const audioPanel = h('div', { class: 'audio-panel', role: 'group', 'aria-label': 'Audio Meters and Controls' },
       h('div', { class: 'audio-panel-head' },
         h('strong', { text: 'Audio Meters and Controls (up to 8 pairs, one pair audible at a time)' }),
-        h('span', { class: 'row-actions' }, pairSelect, muteBtn)),
+        h('span', { class: 'row-actions' },
+          h('span', { class: 'chip audio-source-chip', title: audio.media_path || 'State-derived levels (no readable media file)', text: 'Audio source: ' + (audio.source || 'generated') }),
+          pairSelect, muteBtn)),
       meters);
 
     const v = p && p.video ? p.video : null;
     const a = p && p.audio ? p.audio : null;
     const videoAudioDetails = h('dl', { class: 'kv detail-list' },
-      h('dt', { text: 'Video Details' }), h('dd', { text: v ? (v.resolution + ' · ' + v.frame_rate + ' fps · ' + v.bit_depth + '-bit · ' + v.codec + ' · captions ' + v.captions) : '—' }),
-      h('dt', { text: 'Audio Details' }), h('dd', { text: a ? (a.channels + ' channels · ' + a.sample_rate + ' Hz · ' + a.codec + ' · ' + a.pairs + ' pairs') : '—' }),
-      h('dt', { text: 'Timecode' }), h('dd', { class: 'mono', text: p ? p.timecode : '—' }),
+      h('dt', { text: 'Video Details' }), h('dd', { text: v ? (v.resolution + ' Â· ' + v.frame_rate + ' fps Â· ' + v.bit_depth + '-bit Â· ' + v.codec + ' Â· captions ' + v.captions) : 'â€”' }),
+      h('dt', { text: 'Audio Details' }), h('dd', { text: a ? (a.channels + ' channels Â· ' + a.sample_rate + ' Hz Â· ' + a.codec + ' Â· ' + a.pairs + ' pairs') : 'â€”' }),
+      h('dt', { text: 'Timecode' }), h('dd', { class: 'mono', text: p ? p.timecode : 'â€”' }),
       h('dt', { text: 'Source File Selections' }), h('dd', null,
         p && Array.isArray(p.source_files) && p.source_files.length
           ? h('div', { class: 'tag-list' }, p.source_files.map((sf) => h('span', { class: 'tag', title: sf.value, text: sf.name + ' = ' + sf.value })))
@@ -881,8 +913,8 @@
       h('dt', { text: 'Source' }), h('dd', { text: c.source }),
       h('dt', { text: 'Trigger Type' }), h('dd', { text: c.trigger }),
       h('dt', { text: 'Current State' }), h('dd', null, badge(c.state), word !== c.state ? h('span', { class: 'state-word', text: ' ' + word }) : null),
-      h('dt', { text: 'Segment Duration' }), h('dd', { text: c.trigger === 'RecurringSegment' ? c.segment_minutes + ' min' : '—' }),
-      h('dt', { text: 'Queued / Failed Jobs' }), h('dd', { text: (Number(c.queued_jobs || 0)) + ' queued · ' + (Number(c.failed_jobs || 0)) + ' failed' }));
+      h('dt', { text: 'Segment Duration' }), h('dd', { text: c.trigger === 'RecurringSegment' ? c.segment_minutes + ' min' : 'â€”' }),
+      h('dt', { text: 'Queued / Failed Jobs' }), h('dd', { text: (Number(c.queued_jobs || 0)) + ' queued Â· ' + (Number(c.failed_jobs || 0)) + ' failed' }));
 
     append(els.channelDisplay, [banner, display, outputBlocks, audioPanel, details, videoAudioDetails]);
   }
@@ -912,7 +944,7 @@
       }
       if (okText) setAlert('msg-channels', okText, 'ok');
     } catch (err) {
-      setAlert('msg-channels', 'Channel #' + id + ' options failed — ' + err.message, 'error');
+      setAlert('msg-channels', 'Channel #' + id + ' options failed â€” ' + err.message, 'error');
     }
     await loadPreview();
     renderChannels();
@@ -930,7 +962,7 @@
         type: 'button',
         dataset: { select: String(c.id) },
         title: 'Select ' + c.name,
-      }, h('span', { class: 'strong', text: c.name }), h('span', { class: 'status-sub mono', text: ' #' + c.id + ' · ' + c.source }))),
+      }, h('span', { class: 'strong', text: c.name }), h('span', { class: 'status-sub mono', text: ' #' + c.id + ' Â· ' + c.source }))),
       h('td', null, h('span', { class: 'tag', text: c.trigger })),
       h('td', null, badge(c.state)))));
   }
@@ -950,7 +982,7 @@
     const groupOn = Boolean(group && group.kind !== 'all');
     els.groupFilterClear.hidden = !groupOn;
     if (groupOn) {
-      els.groupFilterClear.textContent = 'Group: ' + group.name + ' ×';
+      els.groupFilterClear.textContent = 'Group: ' + group.name + ' Ã—';
       els.groupFilterClear.title = 'Clear the channel group filter (' + group.name + ')';
     }
 
@@ -989,7 +1021,7 @@
       await loadPreview();
       renderChannels();
     } catch (err) {
-      setAlert('load-channels', 'Could not load channels — ' + err.message, 'error');
+      setAlert('load-channels', 'Could not load channels â€” ' + err.message, 'error');
     }
   }
 
@@ -1083,7 +1115,7 @@
       h('button', {
         class: 'dismiss', type: 'button', 'aria-label': 'Dismiss resource warning', title: 'Dismiss', 'aria-pressed': 'true',
         on: { click: () => { state.resourceAlertDismissed = signature; els.resourceAlert.hidden = true; } },
-      }, '×'),
+      }, 'Ã—'),
     ]);
   }
 
@@ -1126,22 +1158,22 @@
       const res = await api('POST', '/api/channels/gang', Object.assign({ action }, extra || {}));
       if (action === 'gang_all') {
         setAlert('msg-channels', 'Gang All: ' + ((res.ganged || []).length) + ' channel(s) ganged' +
-          ((res.skipped || []).length ? ' · ' + (res.skipped || []).length + ' skipped (trigger not gang-eligible).' : '.'), 'ok');
+          ((res.skipped || []).length ? ' Â· ' + (res.skipped || []).length + ' skipped (trigger not gang-eligible).' : '.'), 'ok');
       } else if (action === 'ungang_all') {
         setAlert('msg-channels', 'Ungang All: ' + ((res.unganged || []).length) + ' channel(s) unganged.', 'ok');
       } else if (action.startsWith('record')) {
-        const started = (res.started || []).map((s) => '#' + s.channel_id + ' → ' + s.state + (s.job_id ? ' (job #' + s.job_id + ')' : ''));
+        const started = (res.started || []).map((s) => '#' + s.channel_id + ' â†’ ' + s.state + (s.job_id ? ' (job #' + s.job_id + ')' : ''));
         const skipped = (res.skipped || []).map((s) => '#' + s.channel_id + ': ' + s.reason);
         setAlert('msg-channels', (action === 'record_all' ? 'Record All' : 'Record Ganged') + ': ' + started.join(', ') +
-          (skipped.length ? ' · Skipped: ' + skipped.join('; ') : ''), 'ok');
+          (skipped.length ? ' Â· Skipped: ' + skipped.join('; ') : ''), 'ok');
       } else if (action.startsWith('stop')) {
-        const stopped = (res.stopped || []).map((s) => '#' + s.channel_id + ' → ' + s.state);
+        const stopped = (res.stopped || []).map((s) => '#' + s.channel_id + ' â†’ ' + s.state);
         const skipped = (res.skipped || []).map((s) => '#' + s.channel_id + ': ' + s.reason);
         setAlert('msg-channels', (action === 'stop_all' ? 'Stop All' : 'Stop Ganged') + ': ' + stopped.join(', ') +
-          (skipped.length ? ' · Skipped: ' + skipped.join('; ') : ''), 'ok');
+          (skipped.length ? ' Â· Skipped: ' + skipped.join('; ') : ''), 'ok');
       }
     } catch (err) {
-      setAlert('msg-channels', 'Gang action ' + action + ' failed — ' + err.message, 'error');
+      setAlert('msg-channels', 'Gang action ' + action + ' failed â€” ' + err.message, 'error');
     }
     await loadChannels();
     await loadChannelGroups();
@@ -1190,18 +1222,18 @@
     return h('div', { class: 'field-row' },
       h('input', { type: 'text', value: key || '', placeholder: 'Name', dataset: { optKey: '1' }, 'aria-label': 'Option name', autocomplete: 'off' }),
       h('input', { type: 'text', value: value || '', placeholder: 'Value', dataset: { optValue: '1' }, 'aria-label': 'Option value', autocomplete: 'off' }),
-      h('button', { class: 'btn sm ghost', type: 'button', dataset: { removeField: '1' }, title: 'Remove field', 'aria-label': 'Remove field' }, '×'));
+      h('button', { class: 'btn sm ghost', type: 'button', dataset: { removeField: '1' }, title: 'Remove field', 'aria-label': 'Remove field' }, 'Ã—'));
   }
 
   function renderRecordingsTable(jobs) {
     const rows = jobs.map((job) => h('tr', null,
       h('td', null, badge(job.state)),
       h('td', { class: 'strong', text: job.state }),
-      h('td', { class: 'mono', text: job.base_name || '—' }),
-      h('td', { class: 'mono', text: job.duration_secs !== null && job.duration_secs !== undefined ? job.duration_secs + ' s' : '—' }),
-      h('td', { class: 'mono', text: job.primary_output || '—' }),
-      h('td', { class: 'mono', text: job.secondary_output || '—' }),
-      h('td', { class: 'job-timing', text: (jobTimingText(job) || 'Immediate') + (job.disable_cue ? ' · cue disabled' : '') })));
+      h('td', { class: 'mono', text: job.base_name || 'â€”' }),
+      h('td', { class: 'mono', text: job.duration_secs !== null && job.duration_secs !== undefined ? job.duration_secs + ' s' : 'â€”' }),
+      h('td', { class: 'mono', text: job.primary_output || 'â€”' }),
+      h('td', { class: 'mono', text: job.secondary_output || 'â€”' }),
+      h('td', { class: 'job-timing', text: (jobTimingText(job) || 'Immediate') + (job.disable_cue ? ' Â· cue disabled' : '') })));
     return h('div', { class: 'table-wrap flush' },
       h('table', { class: 'compact recordings-table' },
         h('thead', null, h('tr', null, ['Capture State', 'Job State', 'Name', 'Duration', 'Primary Output', 'Secondary Output', 'Customization']
@@ -1213,10 +1245,10 @@
     const c = findChannel(id);
     if (!c) return;
     state.channelOptionsDialog = { channelId: id, mode };
-    els.channelOptionsTitle.textContent = 'Channel Options — ' + c.name;
+    els.channelOptionsTitle.textContent = 'Channel Options â€” ' + c.name;
     els.channelOptionsSub.textContent = mode === 'recordings'
       ? 'Recordings for channel #' + id
-      : 'Channel #' + id + ' · ' + (mode === 'labels' ? 'Configure Labels' : 'Customize Parameters (Variables)');
+      : 'Channel #' + id + ' Â· ' + (mode === 'labels' ? 'Configure Labels' : 'Customize Parameters (Variables)');
     hideAlert('channel-options-msg');
     els.channelOptionsBody.replaceChildren();
     els.channelOptionsSave.hidden = mode === 'recordings';
@@ -1268,7 +1300,7 @@
       await loadPreview();
       renderChannels();
     } catch (err) {
-      setAlert('channel-options-msg', 'Save ' + d.mode + ' failed — ' + err.message, 'error');
+      setAlert('channel-options-msg', 'Save ' + d.mode + ' failed â€” ' + err.message, 'error');
     }
   }
 
@@ -1276,9 +1308,9 @@
     if (btn) btn.disabled = true;
     try {
       const res = await api('POST', '/api/channels/' + encodeURIComponent(id) + '/' + encodeURIComponent(action), {});
-      setAlert('msg-channels', 'Channel #' + id + ': ' + action + ' → ' + (res && res.state ? res.state : 'ok'), 'ok');
+      setAlert('msg-channels', 'Channel #' + id + ': ' + action + ' â†’ ' + (res && res.state ? res.state : 'ok'), 'ok');
     } catch (err) {
-      setAlert('msg-channels', 'Channel #' + id + ': ' + action + ' failed — ' + err.message, 'error');
+      setAlert('msg-channels', 'Channel #' + id + ': ' + action + ' failed â€” ' + err.message, 'error');
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -1321,7 +1353,7 @@
         input,
         h('span', { class: 'record-channel-name' },
           h('strong', { text: c.name }),
-          h('span', { class: 'muted', text: ' · ' + c.source })),
+          h('span', { class: 'muted', text: ' Â· ' + c.source })),
         badge(c.state));
     }));
 
@@ -1440,14 +1472,14 @@
     if (state.recordDialog.busy) return;
     state.recordDialog.busy = true;
     els.recordConfirmBtn.disabled = true;
-    els.recordConfirmBtn.textContent = 'Recording…';
+    els.recordConfirmBtn.textContent = 'Recordingâ€¦';
 
     const started = [];
     const failed = [];
     for (const id of selected) {
       try {
         const res = await api('POST', '/api/channels/' + encodeURIComponent(id) + '/record', payload);
-        started.push('#' + id + ' → ' + (res && res.state ? res.state : 'ok'));
+        started.push('#' + id + ' â†’ ' + (res && res.state ? res.state : 'ok'));
       } catch (err) {
         failed.push('#' + id + ': ' + err.message);
       }
@@ -1456,12 +1488,12 @@
     state.recordDialog.busy = false;
     resetRecordButton();
     closeRecordDialog();
-    const note = payload.base_name ? ' · base name "' + payload.base_name + '"' : '';
-    const timing = payload.timed ? ' · timed from ' + payload.start_timecode : '';
+    const note = payload.base_name ? ' Â· base name "' + payload.base_name + '"' : '';
+    const timing = payload.timed ? ' Â· timed from ' + payload.start_timecode : '';
     if (started.length && failed.length === 0) {
       setAlert('msg-channels', 'Record started: ' + started.join(', ') + note + timing + '.', 'ok');
     } else if (started.length) {
-      setAlert('msg-channels', 'Record started: ' + started.join(', ') + note + timing + ' · Failed: ' + failed.join('; '), 'error');
+      setAlert('msg-channels', 'Record started: ' + started.join(', ') + note + timing + ' Â· Failed: ' + failed.join('; '), 'error');
     } else {
       setAlert('msg-channels', 'Record failed: ' + failed.join('; '), 'error');
     }
@@ -1691,7 +1723,7 @@
         els.channelForm.reset();
         syncSegment(els.chTrigger, els.chSegment);
       } catch (err) {
-        setAlert('msg-channels', 'Create channel failed — ' + err.message, 'error');
+        setAlert('msg-channels', 'Create channel failed â€” ' + err.message, 'error');
       } finally {
         delete els.channelForm.dataset.busy;
         if (submitBtn) submitBtn.disabled = false;
@@ -1703,11 +1735,11 @@
   /* --------------------- Live Capture: workflows/jobs --------------- */
 
   function fmtTrigger(trigger) {
-    if (!trigger) return '—';
+    if (!trigger) return 'â€”';
     if (typeof trigger === 'string') return trigger;
-    const kind = trigger.kind || '—';
+    const kind = trigger.kind || 'â€”';
     if (kind === 'RecurringSegment' && trigger.segment_minutes) {
-      return kind + ' · ' + trigger.segment_minutes + ' min';
+      return kind + ' Â· ' + trigger.segment_minutes + ' min';
     }
     return kind;
   }
@@ -1727,7 +1759,7 @@
         ? h('div', { class: 'output-list' }, outputs.map((o) => h('div', { class: 'output' },
           h('span', { class: 'tag kind', text: o.kind }),
           h('span', { class: 'mono', text: o.name + ' ' + (o.template || '') }))))
-        : h('span', { class: 'muted', text: '—' })),
+        : h('span', { class: 'muted', text: 'â€”' })),
       h('td', null, h('div', { class: 'row-actions' },
         h('button', {
           class: 'btn sm action-run',
@@ -1755,7 +1787,7 @@
     if (state.workflows.length === 0) {
       els.workflowsBody.appendChild(emptyRow(7, 'No workflows yet. Create one above.'));
     } else {
-      append(els.workflowsBody, state.workflows.map((w) => workflowRow(w, false)));
+      append(els.workflowsBody, state.workflows.map((w) => workflowRow(w, true)));
     }
   }
 
@@ -1763,11 +1795,15 @@
     try {
       const data = await api('GET', '/api/workflows');
       state.workflows = data && Array.isArray(data.workflows) ? data.workflows : [];
+      if (state.actionEditor && state.actionEditor.id !== null && !state.workflows.some((w) => w.id === state.actionEditor.id)) {
+        state.actionEditor.id = null;
+      }
+      refreshActionEditorSelect();
       hideAlert('load-workflows');
       renderWorkflows();
       renderChannelDisplay();
     } catch (err) {
-      setAlert('load-workflows', 'Could not load workflows — ' + err.message, 'error');
+      setAlert('load-workflows', 'Could not load workflows â€” ' + err.message, 'error');
     }
   }
 
@@ -1776,14 +1812,14 @@
     try {
       if (action === 'run') {
         const res = await api('POST', '/api/workflows/' + encodeURIComponent(id) + '/run', {});
-        setAlert('msg-workflows', 'Workflow #' + id + ' started → channel #' + res.channel_id +
+        setAlert('msg-workflows', 'Workflow #' + id + ' started â†’ channel #' + res.channel_id +
           ' (' + (res.state || 'ok') + '), job #' + res.job_id + '.', 'ok');
       } else {
         await api('DELETE', '/api/workflows/' + encodeURIComponent(id));
         setAlert('msg-workflows', 'Workflow #' + id + ' deleted.', 'ok');
       }
     } catch (err) {
-      setAlert('msg-workflows', 'Workflow #' + id + ': ' + action + ' failed — ' + err.message, 'error');
+      setAlert('msg-workflows', 'Workflow #' + id + ': ' + action + ' failed â€” ' + err.message, 'error');
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -1805,7 +1841,7 @@
       else parts.push('immediate');
     }
     if (job.ignore_discontinuity) parts.push('ignore discontinuity');
-    return parts.length ? parts.join(' · ') : 'Immediate';
+    return parts.length ? parts.join(' Â· ') : 'Immediate';
   }
 
   function renderJobs() {
@@ -1816,7 +1852,7 @@
       h('td', null,
         h('span', { class: 'mono', text: '#' + job.channel_id }),
         names.has(job.channel_id) ? ' ' + names.get(job.channel_id) : ''),
-      h('td', { class: 'mono', text: job.base_name ? job.base_name : '—' }),
+      h('td', { class: 'mono', text: job.base_name ? job.base_name : 'â€”' }),
       h('td', { class: 'job-timing', text: jobTimingText(job) }),
       h('td', null, badge(job.state))));
     els.jobsBody.replaceChildren();
@@ -1831,7 +1867,7 @@
       hideAlert('load-jobs');
       renderJobs();
     } catch (err) {
-      setAlert('load-jobs', 'Could not load jobs — ' + err.message, 'error');
+      setAlert('load-jobs', 'Could not load jobs â€” ' + err.message, 'error');
     }
   }
 
@@ -1846,6 +1882,612 @@
     els.wfRawFields.hidden = !raw;
   }
 
+  /* ------------------------- Action Editor --------------------------- */
+
+  const AE_PROGRAM_VARIABLES = [
+    'Master Mob ID 1', 'Master Mob ID 2', 'Source Mob ID 1', 'Source Mob ID 2',
+    'Workflow Name', 'Primary File Path', 'Secondary File Path', 'Primary Folder Path',
+    'Secondary Folder Path', 'Primary Filename', 'Secondary Filename', 'Start Timecode',
+  ];
+  const AE_TAPE_VARIABLES = ['Is Output Stitched', 'Primary Configuration', 'Secondary Configuration', 'Master Mob ID', 'Source Mob ID', 'Workflow Name'];
+  const AE_OUTPUT_KINDS = [['', '(none)'], ['File', 'File'], ['Mimir', 'Mimir'], ['SRT', 'SRT'], ['HLS', 'HLS'], ['DASH', 'DASH'], ['S3Push', 'S3Push'], ['S3Deploy', 'S3Deploy']];
+  const AE_CONTAINERS = ['mxf', 'mov', 'mp4', 'ts', 'm2ts', 'mpegts', 'avi', 'mimir'];
+  let AE_FILENAME_TOKENS = [
+    ['{base}', 'Base Name'], ['{workflow}', 'Workflow Name'], ['{source}', 'Source Name'],
+    ['{var:reel}', 'Variable'], ['{date}', 'Date'], ['{time}', 'Time'], ['{mmm}', 'mmm'], ['{index}', 'Index'],
+  ];
+  async function loadFilenameTokens() {
+    try {
+      const data = await api('GET', '/api/filename/tokens');
+      if (data && Array.isArray(data.tokens) && data.tokens.length) {
+        const parsed = data.tokens
+          .filter((t) => t && typeof t.token === 'string' && typeof t.label === 'string')
+          .map((t) => [t.token === '{var:name}' ? '{var:reel}' : t.token, t.label]);
+        if (parsed.length) AE_FILENAME_TOKENS = parsed;
+      }
+    } catch (_) {
+      // Keep the built-in token labels when the catalog endpoint is unavailable.
+    }
+  }
+  const AE_OUTPUT_SLOTS = ['primary', 'secondary', 'tertiary', 'tape-primary', 'tape-secondary'];
+  const AE_SLOT_LABELS = {
+    primary: 'Primary Output', secondary: 'Secondary Output', tertiary: 'Tertiary Output',
+    'tape-primary': 'Tape Primary Output', 'tape-secondary': 'Tape Secondary Output',
+  };
+  const AE_SLOT_NAMES = { primary: 'Primary', secondary: 'Secondary', tertiary: 'Tertiary', 'tape-primary': 'Primary', 'tape-secondary': 'Secondary' };
+  const AE_TAPE_FIELDS = [
+    ['ae-tape-ignore-lost', 'ignore_lost_frames', 'bool'],
+    ['ae-pre-roll', 'pre_roll_secs', 'int'],
+    ['ae-post-roll', 'post_roll_secs', 'int'],
+    ['ae-tape-tc-override-enable', 'timecode_override_enable', 'bool'],
+    ['ae-tape-tc-override', 'timecode_override', 'str'],
+    ['ae-disc-threshold', 'discontinuity_threshold', 'int'],
+    ['ae-cooldown-enable', 'discontinuity_cooldown_enabled', 'bool'],
+    ['ae-cooldown-secs', 'discontinuity_cooldown_secs', 'int'],
+    ['ae-new-file-disc', 'create_new_file_on_discontinuity', 'bool'],
+    ['ae-abort-disc', 'abort_on_discontinuity', 'bool'],
+    ['ae-ignore-servo', 'ignore_frames_when_servo_not_locked', 'bool'],
+    ['ae-new-file-relock', 'create_new_file_when_servo_relocks', 'bool'],
+    ['ae-duration-over-markout', 'use_duration_over_markout', 'bool'],
+    ['ae-progressive', 'treat_input_as_progressive', 'bool'],
+    ['ae-rs422-delay', 'rs422_timecode_delay', 'int'],
+    ['ae-rewind-tape', 'rewind_tape', 'bool'],
+    ['ae-stitch-clips', 'stitch_clips', 'bool'],
+    ['ae-stitch-base', 'stitch_clip_base_name', 'str'],
+    ['ae-stitch-behavior', 'stitch_behavior', 'str-select'],
+    ['ae-allow-disable-secondary', 'allow_secondary_output_disabled', 'bool'],
+    ['ae-disable-reel-name', 'disable_tape_reel_name', 'bool'],
+    ['ae-ignore-discontinuity', 'ignore_discontinuity', 'bool'],
+    ['ae-stop-at-eot', 'stop_at_end_of_tape', 'bool'],
+  ];
+  const AE_TAPE_DEFAULTS = {
+    ignore_lost_frames: false, pre_roll_secs: 3, post_roll_secs: 0, timecode_override_enable: false,
+    timecode_override: '', discontinuity_threshold: 2, discontinuity_cooldown_enabled: false,
+    discontinuity_cooldown_secs: 0, create_new_file_on_discontinuity: false, abort_on_discontinuity: false,
+    ignore_frames_when_servo_not_locked: false, create_new_file_when_servo_relocks: false,
+    use_duration_over_markout: false, treat_input_as_progressive: false, rs422_timecode_delay: 0,
+    rewind_tape: false, stitch_clips: false, stitch_clip_base_name: 'StitchedClip',
+    stitch_behavior: 'Direct Convert', allow_secondary_output_disabled: false,
+    disable_tape_reel_name: false, ignore_discontinuity: false, stop_at_end_of_tape: true,
+  };
+  const AE_PROGRAM_DEFAULTS = {
+    cue_mode: 'Disabled', auto_recue: true, time_shift_secs: 0, timecode_override_enable: false,
+    timecode_override: '', ignore_lost_frames: false, delete_files_on_failure: false,
+    enforce_required_labels: false, create_708_caption_data: true, process_stagger_secs: 0,
+    restrict_input: false, frame_type: '', frame_rate: '', warning_only: false, enable_labels: false,
+  };
+  const AE_BURN_DEFAULTS = {
+    enable: false, x_position: 0, y_position: 0, font_size: 24, text_color: 'White',
+    background_color: 'Black', transparency: 1,
+  };
+
+  function aeNum(v, fallback) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : (fallback || 0);
+  }
+
+  function renderAeVariableChecks(container, name, list, selected) {
+    if (!container) return;
+    const chosen = new Set(Array.isArray(selected) ? selected : []);
+    container.replaceChildren(...list.map((item) => h('label', null,
+      h('input', { type: 'checkbox', name, value: item, dataset: { aeVar: name }, checked: chosen.has(item) }),
+      h('span', { text: item }))));
+  }
+
+  function aeCheckedValues(container) {
+    if (!container) return [];
+    return Array.from(container.querySelectorAll('input[type="checkbox"]:checked')).map((el) => el.value);
+  }
+
+  function aeField(label, input) {
+    return h('label', { class: 'cfg-field' }, h('span', { class: 'cfg-label', text: label }), input);
+  }
+
+  function outputEditorDefaults(slot, data) {
+    const isTapeSlot = slot.startsWith('tape-');
+    const defaultKind = (slot === 'primary' || slot === 'tape-primary') ? 'File' : '';
+    const kind = data && data.kind !== undefined ? data.kind : defaultKind;
+    const isModern = ['Mimir', 'HLS', 'DASH'].includes(kind);
+    const defaultTemplate = slot === 'primary' || slot === 'tape-primary'
+      ? (isTapeSlot ? '{base}' : '{workflow} - {source}') : '';
+    return {
+      kind,
+      name: (data && data.name) || AE_SLOT_NAMES[slot] || 'Output',
+      template: data && data.template !== undefined ? data.template : (kind ? defaultTemplate : ''),
+      location: (data && data.location) || '',
+      config_name: (data && data.config_name) || '',
+      container: (data && data.container) || (kind === 'Mimir' ? 'mimir' : 'mxf'),
+      video_codec: (data && data.video_codec) || (isModern ? 'h264' : 'mpeg2video'),
+      audio_codec: (data && data.audio_codec) || (isModern ? 'aac' : 'mp2'),
+      mimir: Object.assign({
+        segment_duration_secs: 2, gops_per_segment: 1, highres_bitrate: '8M', webproxy_bitrate: '1M',
+        webproxy_width: 640, webproxy_height: 360, audio_bitrate: '128k', audio_channels: 2,
+        audio_mapping: 'stereo', jpeg_quality: 85,
+      }, (data && data.mimir) || {}),
+      srt: Object.assign({ server: '', mode: 'Caller', password: '', timeout_secs: 15 }, (data && data.srt) || {}),
+    };
+  }
+
+  function buildOutputEditor(slot, data) {
+    const d = outputEditorDefaults(slot, data);
+    const kindSelect = h('select', { dataset: { outField: 'kind' } }, AE_OUTPUT_KINDS.map(([value, label]) => h('option', { value, selected: value === d.kind }, label)));
+    const containerValues = AE_CONTAINERS.includes(d.container) ? AE_CONTAINERS : AE_CONTAINERS.concat([d.container]);
+    const containerSelect = h('select', { dataset: { outField: 'container' } }, containerValues.map((value) => h('option', { value, selected: value === d.container }, value)));
+    const mimirCard = h('div', { class: 'output-subcard', dataset: { outCard: 'mimir' } },
+      h('h5', { text: 'Mimir Configuration' }),
+      h('div', { class: 'cfg-grid' },
+        aeField('Segment Duration (seconds)', h('input', { type: 'number', min: '1', max: '10', step: '1', value: String(d.mimir.segment_duration_secs), dataset: { outField: 'mimir.segment_duration_secs' } })),
+        aeField('Gops Per Segment', h('input', { type: 'number', min: '1', max: '30', step: '1', value: String(d.mimir.gops_per_segment), dataset: { outField: 'mimir.gops_per_segment' } })),
+        aeField('Highres Bitrate', h('input', { type: 'text', value: String(d.mimir.highres_bitrate), placeholder: '8M', dataset: { outField: 'mimir.highres_bitrate' } })),
+        aeField('Webproxy Bitrate', h('input', { type: 'text', value: String(d.mimir.webproxy_bitrate), placeholder: '1M', dataset: { outField: 'mimir.webproxy_bitrate' } })),
+        aeField('Webproxy Width', h('input', { type: 'number', min: '160', max: '3840', step: '1', value: String(d.mimir.webproxy_width), dataset: { outField: 'mimir.webproxy_width' } })),
+        aeField('Webproxy Height', h('input', { type: 'number', min: '90', max: '2160', step: '1', value: String(d.mimir.webproxy_height), dataset: { outField: 'mimir.webproxy_height' } })),
+        aeField('Audio Bitrate', h('input', { type: 'text', value: String(d.mimir.audio_bitrate), placeholder: '128k', dataset: { outField: 'mimir.audio_bitrate' } })),
+        aeField('Audio Channels (1–8)', h('input', { type: 'number', min: '1', max: '8', step: '1', value: String(d.mimir.audio_channels), dataset: { outField: 'mimir.audio_channels' } })),
+        aeField('Audio Mapping', h('input', { type: 'text', value: String(d.mimir.audio_mapping), placeholder: 'stereo', dataset: { outField: 'mimir.audio_mapping' } })),
+        aeField('JPEG Quality (1–100)', h('input', { type: 'number', min: '1', max: '100', step: '1', value: String(d.mimir.jpeg_quality), dataset: { outField: 'mimir.jpeg_quality' } }))));
+    const srtCard = h('div', { class: 'output-subcard', dataset: { outCard: 'srt' } },
+      h('h5', { text: 'SRT Output Mode (File-Based Location Required)' }),
+      h('div', { class: 'cfg-grid' },
+        aeField('Server', h('input', { type: 'text', value: d.srt.server, placeholder: 'host:port', dataset: { outField: 'srt.server' } })),
+        aeField('Mode', h('select', { dataset: { outField: 'srt.mode' } }, ['Caller', 'Listener', 'Rendezvous'].map((mode) => h('option', { value: mode, selected: mode === d.srt.mode }, mode)))),
+        aeField('Password (10–79 chars when set)', h('input', { type: 'password', value: d.srt.password, maxlength: '79', autocomplete: 'new-password', dataset: { outField: 'srt.password' } })),
+        aeField('Receiver Timeout (seconds)', h('input', { type: 'number', min: '1', max: '60', step: '1', value: String(d.srt.timeout_secs), dataset: { outField: 'srt.timeout_secs' } }))));
+    const patternInput = h('input', { type: 'text', value: d.template, placeholder: '{workflow} - {source}', autocomplete: 'off', spellcheck: 'false', dataset: { outField: 'template' } });
+    const tokenRow = h('div', { class: 'token-row' },
+      h('span', { class: 'muted', text: 'Insert token:' }),
+      AE_FILENAME_TOKENS.map(([token, label]) => h('button', { class: 'token-btn', type: 'button', dataset: { insertToken: token }, title: 'Insert ' + label + ' token' }, label + ' ' + token)));
+    const previewRow = h('div', { class: 'token-row' },
+      h('button', { class: 'btn sm', type: 'button', dataset: { previewPattern: '1' } }, 'Preview filename'),
+      h('span', { class: 'out-preview', dataset: { outPreview: '1' }, text: 'Filename preview uses /api/filename/preview' }));
+    return h('div', { class: 'output-editor-inner' },
+      h('h5', { text: AE_SLOT_LABELS[slot] + ' Editor' }),
+      h('div', { class: 'cfg-grid' },
+        aeField('Output Kind', kindSelect),
+        aeField('Output Location', h('input', { type: 'text', value: d.location, placeholder: 'Live Store location or Folder Address Book entry', autocomplete: 'off', dataset: { outField: 'location' } })),
+        aeField('Configuration Name', h('input', { type: 'text', value: d.config_name, placeholder: 'Configuration template name', autocomplete: 'off', dataset: { outField: 'config_name' } })),
+        aeField('Container', containerSelect),
+        aeField('Video Codec', h('input', { type: 'text', value: d.video_codec, autocomplete: 'off', dataset: { outField: 'video_codec' } })),
+        aeField('Audio Codec', h('input', { type: 'text', value: d.audio_codec, autocomplete: 'off', dataset: { outField: 'audio_codec' } }))),
+      aeField('Filename Pattern', patternInput),
+      tokenRow,
+      previewRow,
+      mimirCard,
+      srtCard);
+  }
+
+  function mountOutputEditor(slot, data) {
+    const container = els.actionEditor.querySelector('[data-output-slot="' + slot + '"]');
+    if (!container) return;
+    const d = outputEditorDefaults(slot, data);
+    container.dataset.outputName = (data && data.name) || AE_SLOT_NAMES[slot] || 'Output';
+    container.replaceChildren(buildOutputEditor(slot, data));
+    updateOutputKindVisibility(slot);
+  }
+
+  function updateOutputKindVisibility(slot) {
+    const container = els.actionEditor.querySelector('[data-output-slot="' + slot + '"]');
+    if (!container) return;
+    const kindEl = container.querySelector('[data-out-field="kind"]');
+    const kind = kindEl ? kindEl.value : '';
+    for (const card of container.querySelectorAll('[data-out-card]')) {
+      card.hidden = card.dataset.outCard !== (kind === 'Mimir' ? 'mimir' : kind === 'SRT' ? 'srt' : '');
+    }
+  }
+
+  function mountAllOutputEditors(outputs, existing) {
+    const list = Array.isArray(outputs) ? outputs : [];
+    const empty = existing ? { kind: '' } : undefined;
+    mountOutputEditor('primary', list[0] || empty);
+    mountOutputEditor('secondary', list[1] || empty);
+    mountOutputEditor('tertiary', list[2] || empty);
+    mountOutputEditor('tape-primary', list[0] || empty);
+    mountOutputEditor('tape-secondary', list[1] || empty);
+  }
+
+  function readOutputSlot(slot) {
+    const container = els.actionEditor.querySelector('[data-output-slot="' + slot + '"]');
+    if (!container) return null;
+    const field = (name) => {
+      const el = container.querySelector('[data-out-field="' + name + '"]');
+      return el ? el.value : '';
+    };
+    const kind = field('kind');
+    if (!kind) return null;
+    const out = {
+      name: container.dataset.outputName || AE_SLOT_NAMES[slot] || 'Output',
+      kind,
+      template: field('template').trim(),
+      location: field('location').trim(),
+      config_name: field('config_name').trim(),
+      container: field('container'),
+      video_codec: field('video_codec').trim(),
+      audio_codec: field('audio_codec').trim(),
+    };
+    if (kind === 'Mimir') {
+      out.mimir = {
+        segment_duration_secs: aeNum(field('mimir.segment_duration_secs')),
+        gops_per_segment: aeNum(field('mimir.gops_per_segment')),
+        highres_bitrate: field('mimir.highres_bitrate').trim(),
+        webproxy_bitrate: field('mimir.webproxy_bitrate').trim(),
+        webproxy_width: aeNum(field('mimir.webproxy_width')),
+        webproxy_height: aeNum(field('mimir.webproxy_height')),
+        audio_bitrate: field('mimir.audio_bitrate').trim(),
+        audio_channels: aeNum(field('mimir.audio_channels')),
+        audio_mapping: field('mimir.audio_mapping').trim(),
+        jpeg_quality: aeNum(field('mimir.jpeg_quality')),
+      };
+    }
+    if (kind === 'SRT') {
+      out.srt = {
+        server: field('srt.server').trim(),
+        mode: field('srt.mode'),
+        password: field('srt.password'),
+        timeout_secs: aeNum(field('srt.timeout_secs')),
+      };
+    }
+    return out;
+  }
+
+  async function refreshOutputPatternPreview(editor) {
+    const patternEl = editor.querySelector('[data-out-field="template"]');
+    const preview = editor.querySelector('[data-out-preview]');
+    if (!patternEl || !preview) return;
+    const pattern = patternEl.value.trim();
+    if (!pattern) {
+      preview.textContent = 'Pattern is empty.';
+      preview.classList.remove('preview-error');
+      return;
+    }
+    const sourceName = els.actionEditorAction.value === 'Tape'
+      ? ($('ae-tape-source') ? $('ae-tape-source').value.trim() : '')
+      : ($('ae-program-source') ? $('ae-program-source').value.trim() : '');
+    try {
+      const res = await api('POST', '/api/filename/preview', {
+        pattern,
+        base_name: 'BaseName',
+        workflow_name: els.actionEditorName.value.trim() || 'Workflow Name',
+        source_name: sourceName || 'Source Name',
+        variables: { reel: 'Reel1', source_file: 'source.mxf', index: '0' },
+        epoch_ms: Date.now(),
+      });
+      preview.textContent = res.filename || '';
+      preview.classList.remove('preview-error');
+    } catch (err) {
+      preview.textContent = 'Invalid pattern: ' + err.message;
+      preview.classList.add('preview-error');
+    }
+  }
+
+  function renderActionEditorVars() {
+    renderAeVariableChecks(els.aeProgramVars, 'ae-gen-program', AE_PROGRAM_VARIABLES, []);
+    renderAeVariableChecks(els.aeTapeVars, 'ae-gen-tape', AE_TAPE_VARIABLES, []);
+  }
+
+  function setAeCheckbox(id, value) { const el = $(id); if (el) el.checked = Boolean(value); }
+  function setAeValue(id, value) { const el = $(id); if (el) el.value = value === null || value === undefined ? '' : String(value); }
+  function getAeChecked(id) { const el = $(id); return el ? el.checked : false; }
+  function getAeValue(id) { const el = $(id); return el ? el.value : ''; }
+
+  function applyActionEditorAction() {
+    const action = els.actionEditorAction.value === 'Tape' ? 'Tape' : 'Capture';
+    state.actionEditor.action = action;
+    const tabs = Array.from(els.actionEditorTabs.querySelectorAll('[data-action-tab]'));
+    const allowedPanels = action === 'Capture' ? ['program', 'trigger', 'primary', 'secondary', 'tertiary'] : ['sources', 'labels', 'outputs', 'settings'];
+    if (!tabs.some((b) => b.dataset.actionSet === action && b.dataset.actionTab === state.actionEditor.tab)) {
+      state.actionEditor.tab = allowedPanels[0];
+    }
+    for (const b of tabs) {
+      const inSet = b.dataset.actionSet === action;
+      b.hidden = !inSet;
+      const selected = inSet && b.dataset.actionTab === state.actionEditor.tab;
+      b.setAttribute('aria-selected', selected ? 'true' : 'false');
+      b.tabIndex = selected ? 0 : -1;
+    }
+    for (const panel of els.actionEditor.querySelectorAll('[data-action-panel]')) {
+      panel.hidden = panel.dataset.actionPanel !== state.actionEditor.tab;
+    }
+    els.actionEditorMode.textContent = (state.actionEditor.id ? 'editing #' + state.actionEditor.id + ' ' : 'new ') + action + ' action';
+  }
+
+  function selectActionTab(tab) {
+    state.actionEditor.tab = tab;
+    applyActionEditorAction();
+  }
+
+  function refreshActionEditorSelect() {
+    if (!els.actionEditorWorkflow) return;
+    const current = state.actionEditor.id ? String(state.actionEditor.id) : '';
+    const options = [h('option', { value: '' }, 'New workflow')].concat(
+      (state.workflows || []).map((w) => h('option', { value: String(w.id) }, '#' + w.id + ' ' + w.name + ' · ' + (w.actions || []).join('/'))));
+    els.actionEditorWorkflow.replaceChildren(...options);
+    els.actionEditorWorkflow.value = (state.workflows || []).some((w) => String(w.id) === current) ? current : '';
+  }
+
+  function syncActionSourceFields() {
+    const action = els.actionEditorAction.value;
+    if (action === 'Tape') {
+      if (!$('ae-tape-source').value && $('ae-program-source').value) $('ae-tape-source').value = $('ae-program-source').value;
+      if (!$('ae-tape-channel-group').value && $('ae-program-channel-group').value) $('ae-tape-channel-group').value = $('ae-program-channel-group').value;
+    } else {
+      if (!$('ae-program-source').value && $('ae-tape-source').value) $('ae-program-source').value = $('ae-tape-source').value;
+      if (!$('ae-program-channel-group').value && $('ae-tape-channel-group').value) $('ae-program-channel-group').value = $('ae-tape-channel-group').value;
+    }
+  }
+
+  function fillActionEditorFromWorkflow(wf, keepName) {
+    const action = (wf.actions || []).includes('Capture') ? 'Capture' : ((wf.actions || []).includes('Tape') ? 'Tape' : 'Capture');
+    els.actionEditorAction.value = action;
+    els.actionEditorName.value = wf.name || '';
+    const trigger = wf.trigger && typeof wf.trigger === 'object' ? wf.trigger : { kind: wf.trigger || 'Manual' };
+    setAeValue('ae-trigger-kind', trigger.kind || 'Manual');
+    setAeValue('ae-segment-minutes', trigger.segment_minutes || 60);
+    const source = wf.source || '';
+    const group = wf.channel_group || '';
+    setAeValue('ae-program-source', source);
+    setAeValue('ae-program-channel-group', group);
+    setAeValue('ae-tape-source', source);
+    setAeValue('ae-tape-channel-group', group);
+    setAeValue('ae-labels', (Array.isArray(wf.labels) ? wf.labels : []).join('\n'));
+    const p = Object.assign({}, AE_PROGRAM_DEFAULTS, wf.program || {});
+    setAeValue('ae-cue-mode', p.cue_mode || 'Disabled');
+    setAeCheckbox('ae-auto-recue', p.auto_recue);
+    setAeValue('ae-time-shift', p.time_shift_secs);
+    setAeCheckbox('ae-tc-override-enable', p.timecode_override_enable);
+    setAeValue('ae-tc-override', p.timecode_override);
+    setAeCheckbox('ae-ignore-lost', p.ignore_lost_frames);
+    setAeCheckbox('ae-delete-on-failure', p.delete_files_on_failure);
+    setAeCheckbox('ae-enforce-labels', p.enforce_required_labels);
+    setAeCheckbox('ae-create-708', p.create_708_caption_data);
+    setAeValue('ae-stagger', p.process_stagger_secs);
+    setAeCheckbox('ae-restrict-input', p.restrict_input);
+    setAeValue('ae-frame-type', p.frame_type);
+    setAeValue('ae-frame-rate', p.frame_rate);
+    setAeCheckbox('ae-warning-only', p.warning_only);
+    setAeCheckbox('ae-enable-labels', p.enable_labels);
+    renderAeVariableChecks(els.aeProgramVars, 'ae-gen-program', AE_PROGRAM_VARIABLES, p.generate_variables || []);
+    const t = Object.assign({}, AE_TAPE_DEFAULTS, wf.tape_action || {});
+    for (const [id, key, type] of AE_TAPE_FIELDS) {
+      if (type === 'bool') setAeCheckbox(id, t[key]);
+      else if (type === 'int') setAeValue(id, t[key]);
+      else setAeValue(id, t[key] === undefined ? '' : t[key]);
+    }
+    setAeValue('ae-stitch-behavior', t.stitch_behavior || 'Direct Convert');
+    const b = Object.assign({}, AE_BURN_DEFAULTS, wf.burn_in || {});
+    setAeCheckbox('ae-burn-enable', b.enable);
+    setAeValue('ae-burn-x', b.x_position);
+    setAeValue('ae-burn-y', b.y_position);
+    setAeValue('ae-burn-font', b.font_size);
+    setAeValue('ae-burn-text-color', b.text_color || 'White');
+    setAeValue('ae-burn-bg-color', b.background_color || 'Black');
+    setAeValue('ae-burn-transparency', b.transparency);
+    renderAeVariableChecks(els.aeTapeVars, 'ae-gen-tape', AE_TAPE_VARIABLES, wf.generate_variables || []);
+    mountAllOutputEditors(wf.outputs || [], true);
+    applyActionEditorAction();
+    els.actionEditorNote.textContent = 'PUT /api/workflows/' + wf.id;
+    if (!keepName) state.actionEditor.id = wf.id;
+  }
+
+  function loadWorkflowIntoActionEditor(wf) {
+    if (!wf) return;
+    hideAlert('msg-action-editor');
+    state.actionEditor.id = wf.id;
+    refreshActionEditorSelect();
+    if (els.actionEditorWorkflow) els.actionEditorWorkflow.value = String(wf.id);
+    fillActionEditorFromWorkflow(wf);
+    if (typeof els.actionEditor.scrollIntoView === 'function') els.actionEditor.scrollIntoView({ block: 'nearest' });
+  }
+
+  function resetActionEditorFields(action) {
+    hideAlert('msg-action-editor');
+    state.actionEditor.id = null;
+    state.actionEditor.action = action;
+    state.actionEditor.tab = action === 'Tape' ? 'sources' : 'program';
+    els.actionEditorAction.value = action;
+    els.actionEditorName.value = action === 'Tape' ? 'VTR 1 - Tape' : 'SDI 1 - Capture';
+    const src = action === 'Tape' ? 'VTR 1' : 'SDI 1';
+    setAeValue('ae-program-source', src);
+    setAeValue('ae-tape-source', src);
+    setAeValue('ae-program-channel-group', '');
+    setAeValue('ae-tape-channel-group', '');
+    setAeValue('ae-labels', '');
+    setAeValue('ae-trigger-kind', 'Manual');
+    setAeValue('ae-segment-minutes', 60);
+    setAeValue('ae-cue-mode', AE_PROGRAM_DEFAULTS.cue_mode);
+    setAeCheckbox('ae-auto-recue', AE_PROGRAM_DEFAULTS.auto_recue);
+    setAeValue('ae-time-shift', AE_PROGRAM_DEFAULTS.time_shift_secs);
+    setAeCheckbox('ae-tc-override-enable', false);
+    setAeValue('ae-tc-override', '');
+    setAeCheckbox('ae-ignore-lost', false);
+    setAeCheckbox('ae-delete-on-failure', false);
+    setAeCheckbox('ae-enforce-labels', false);
+    setAeCheckbox('ae-create-708', true);
+    setAeValue('ae-stagger', 0);
+    setAeCheckbox('ae-restrict-input', false);
+    setAeValue('ae-frame-type', '');
+    setAeValue('ae-frame-rate', '');
+    setAeCheckbox('ae-warning-only', false);
+    setAeCheckbox('ae-enable-labels', false);
+    renderAeVariableChecks(els.aeProgramVars, 'ae-gen-program', AE_PROGRAM_VARIABLES, []);
+    for (const [id, key, type] of AE_TAPE_FIELDS) {
+      if (type === 'bool') setAeCheckbox(id, AE_TAPE_DEFAULTS[key]);
+      else setAeValue(id, AE_TAPE_DEFAULTS[key]);
+    }
+    setAeValue('ae-stitch-behavior', 'Direct Convert');
+    setAeCheckbox('ae-burn-enable', false);
+    setAeValue('ae-burn-x', 0);
+    setAeValue('ae-burn-y', 0);
+    setAeValue('ae-burn-font', 24);
+    setAeValue('ae-burn-text-color', 'White');
+    setAeValue('ae-burn-bg-color', 'Black');
+    setAeValue('ae-burn-transparency', 1);
+    renderAeVariableChecks(els.aeTapeVars, 'ae-gen-tape', AE_TAPE_VARIABLES, []);
+    mountAllOutputEditors([]);
+    applyActionEditorAction();
+    els.actionEditorNote.textContent = 'POST /api/workflows';
+  }
+
+  function buildActionEditorDoc() {
+    const action = els.actionEditorAction.value === 'Tape' ? 'Tape' : 'Capture';
+    const name = els.actionEditorName.value.trim();
+    const source = action === 'Tape' ? getAeValue('ae-tape-source').trim() : getAeValue('ae-program-source').trim();
+    const channelGroup = action === 'Tape' ? getAeValue('ae-tape-channel-group').trim() : getAeValue('ae-program-channel-group').trim();
+    if (!name) return { error: 'Workflow Name is required.' };
+    if (!source) return { error: 'Source is required.' };
+    const triggerKind = getAeValue('ae-trigger-kind');
+    let trigger = triggerKind;
+    if (triggerKind === 'RecurringSegment') {
+      const minutes = Number(getAeValue('ae-segment-minutes'));
+      if (!Number.isInteger(minutes) || minutes < 5 || minutes > 480) {
+        return { error: 'Segment minutes must be a whole number between 5 and 480.' };
+      }
+      trigger = { kind: triggerKind, segment_minutes: minutes };
+    }
+    const outputs = action === 'Capture'
+      ? ['primary', 'secondary', 'tertiary'].map(readOutputSlot).filter(Boolean)
+      : ['tape-primary', 'tape-secondary'].map(readOutputSlot).filter(Boolean);
+    if (action === 'Capture' && outputs.length === 0) {
+      return { error: 'A Capture workflow needs at least one output (Primary Output).' };
+    }
+    const labels = getAeValue('ae-labels').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const program = {
+      cue_mode: getAeValue('ae-cue-mode'),
+      auto_recue: getAeChecked('ae-auto-recue'),
+      time_shift_secs: aeNum(getAeValue('ae-time-shift')),
+      timecode_override_enable: getAeChecked('ae-tc-override-enable'),
+      timecode_override: getAeValue('ae-tc-override').trim(),
+      ignore_lost_frames: getAeChecked('ae-ignore-lost'),
+      delete_files_on_failure: getAeChecked('ae-delete-on-failure'),
+      enforce_required_labels: getAeChecked('ae-enforce-labels'),
+      create_708_caption_data: getAeChecked('ae-create-708'),
+      process_stagger_secs: aeNum(getAeValue('ae-stagger')),
+      restrict_input: getAeChecked('ae-restrict-input'),
+      frame_type: getAeValue('ae-frame-type'),
+      frame_rate: getAeValue('ae-frame-rate'),
+      warning_only: getAeChecked('ae-warning-only'),
+      enable_labels: getAeChecked('ae-enable-labels'),
+      generate_variables: aeCheckedValues(els.aeProgramVars),
+    };
+    const tapeAction = {};
+    for (const [id, key, type] of AE_TAPE_FIELDS) {
+      if (type === 'bool') tapeAction[key] = getAeChecked(id);
+      else if (type === 'int') tapeAction[key] = aeNum(getAeValue(id));
+      else tapeAction[key] = getAeValue(id).trim();
+    }
+    tapeAction.stitch_behavior = 'Direct Convert';
+    const burnIn = {
+      enable: getAeChecked('ae-burn-enable'),
+      x_position: aeNum(getAeValue('ae-burn-x')),
+      y_position: aeNum(getAeValue('ae-burn-y')),
+      font_size: aeNum(getAeValue('ae-burn-font')),
+      text_color: getAeValue('ae-burn-text-color').trim(),
+      background_color: getAeValue('ae-burn-bg-color').trim(),
+      transparency: aeNum(getAeValue('ae-burn-transparency'), 1),
+    };
+    const existing = state.workflows.find((w) => w.id === state.actionEditor.id) || null;
+    const actions = existing && Array.isArray(existing.actions) && existing.actions.includes(action) ? existing.actions.slice() : [action];
+    return {
+      doc: {
+        name, source, trigger, actions, outputs,
+        channel_group: channelGroup,
+        labels,
+        program,
+        generate_variables: aeCheckedValues(els.aeTapeVars),
+        tape_action: tapeAction,
+        burn_in: burnIn,
+        output_configurations: existing && Array.isArray(existing.output_configurations) ? existing.output_configurations : [],
+      },
+    };
+  }
+
+  async function saveActionEditor() {
+    const built = buildActionEditorDoc();
+    if (built.error) {
+      setAlert('msg-action-editor', built.error, 'error');
+      return;
+    }
+    hideAlert('msg-action-editor');
+    const action = els.actionEditorAction.value === 'Tape' ? 'Tape' : 'Capture';
+    const editingId = state.actionEditor.id;
+    els.actionEditorSave.disabled = true;
+    try {
+      const res = editingId
+        ? await api('PUT', '/api/workflows/' + encodeURIComponent(editingId), built.doc)
+        : await api('POST', '/api/workflows', built.doc);
+      state.actionEditor.id = res.id;
+      setAlert('msg-workflows', 'Workflow #' + res.id + ' "' + res.workflow.name + '" saved (' + action + ' action · ' + (res.workflow.outputs || []).length + ' outputs).', 'ok');
+      await loadWorkflows();
+      loadWorkflowIntoActionEditor(res.workflow);
+      await loadChannels();
+    } catch (err) {
+      setAlert('msg-action-editor', 'Save action failed — ' + err.message, 'error');
+    } finally {
+      els.actionEditorSave.disabled = false;
+    }
+  }
+
+  function initActionEditor() {
+    if (!els.actionEditor) return;
+    renderActionEditorVars();
+    loadFilenameTokens();
+    mountAllOutputEditors([]);
+    applyActionEditorAction();
+    refreshActionEditorSelect();
+  }
+
+  function bindActionEditor() {
+    if (!els.actionEditor) return;
+    els.actionEditorTabs.addEventListener('click', (ev) => {
+      const btn = closestFromEvent(ev, '[data-action-tab]');
+      if (btn) selectActionTab(btn.dataset.actionTab);
+    });
+    els.actionEditorAction.addEventListener('change', () => {
+      syncActionSourceFields();
+      applyActionEditorAction();
+    });
+    els.actionEditorLoad.addEventListener('click', () => {
+      const id = Number(els.actionEditorWorkflow.value);
+      if (!id) {
+        resetActionEditorFields(els.actionEditorAction.value === 'Tape' ? 'Tape' : 'Capture');
+        return;
+      }
+      const wf = state.workflows.find((w) => w.id === id);
+      if (wf) loadWorkflowIntoActionEditor(wf);
+    });
+    els.actionEditorNew.addEventListener('click', () => resetActionEditorFields(els.actionEditorAction.value === 'Tape' ? 'Tape' : 'Capture'));
+    els.actionEditorSave.addEventListener('click', saveActionEditor);
+    els.actionEditor.addEventListener('change', (ev) => {
+      const target = ev.target;
+      if (!(target instanceof Element)) return;
+      if (target.matches('[data-out-field="kind"]')) {
+        const container = target.closest('[data-output-slot]');
+        if (container) updateOutputKindVisibility(container.dataset.outputSlot);
+      }
+    });
+    els.actionEditor.addEventListener('click', (ev) => {
+      const tokenBtn = closestFromEvent(ev, '[data-insert-token]');
+      if (tokenBtn) {
+        const editor = tokenBtn.closest('.output-editor');
+        const input = editor ? editor.querySelector('[data-out-field="template"]') : null;
+        if (input) {
+          const token = tokenBtn.dataset.insertToken;
+          const start = input.selectionStart === null ? input.value.length : input.selectionStart;
+          const end = input.selectionEnd === null ? input.value.length : input.selectionEnd;
+          input.value = input.value.slice(0, start) + token + input.value.slice(end);
+          input.focus();
+          input.selectionStart = input.selectionEnd = start + token.length;
+          refreshOutputPatternPreview(editor);
+        }
+        return;
+      }
+      const previewBtn = closestFromEvent(ev, '[data-preview-pattern]');
+      if (previewBtn) {
+        const editor = previewBtn.closest('.output-editor');
+        if (editor) refreshOutputPatternPreview(editor);
+      }
+    });
+  }
+
   function bindWorkflows() {
     els.wfTrigger.addEventListener('change', () => syncSegment(els.wfTrigger, els.wfSegment));
     for (const radio of document.querySelectorAll('input[name="wf-mode"]')) {
@@ -1856,6 +2498,11 @@
       const btn = closestFromEvent(ev, 'button[data-action]');
       if (!btn || btn.disabled) return;
       const action = btn.dataset.action;
+      if (action === 'edit') {
+        const wf = state.workflows.find((w) => w.id === Number(btn.dataset.id));
+        if (wf) loadWorkflowIntoActionEditor(wf);
+        return;
+      }
       if (action === 'run' || action === 'delete') runWorkflowAction(btn.dataset.id, action, btn);
     });
 
@@ -1868,7 +2515,7 @@
         try {
           JSON.parse(text);
         } catch (err) {
-          setAlert('msg-workflows', 'Workflow JSON is invalid — ' + err.message, 'error');
+          setAlert('msg-workflows', 'Workflow JSON is invalid â€” ' + err.message, 'error');
           return;
         }
         body = text;
@@ -1902,7 +2549,7 @@
           try {
             outputs = JSON.parse(outputsText);
           } catch (err) {
-            setAlert('msg-workflows', 'Outputs must be a valid JSON array — ' + err.message, 'error');
+            setAlert('msg-workflows', 'Outputs must be a valid JSON array â€” ' + err.message, 'error');
             return;
           }
           if (!Array.isArray(outputs)) {
@@ -1921,7 +2568,7 @@
         const res = await api('POST', '/api/workflows', body);
         setAlert('msg-workflows', 'Workflow #' + res.id + ' "' + res.workflow.name + '" created.', 'ok');
       } catch (err) {
-        setAlert('msg-workflows', 'Create workflow failed — ' + err.message, 'error');
+        setAlert('msg-workflows', 'Create workflow failed â€” ' + err.message, 'error');
       } finally {
         delete els.workflowsForm.dataset.busy;
         if (submitBtn) submitBtn.disabled = false;
@@ -1945,7 +2592,7 @@
     SDI: 'SDI input configuration from the Source model (input port, 8-bit conversion, time-shift).',
     TS: 'Transport Stream over UDP/RTP input: multicast group, port, SSM, RTP framing and time-shift.',
     RTMP: 'RTMP listener source: stream name and listener port (documented default 1935).',
-    SRT: 'SRT receiver defaults are the normative OpenCapture values (buffer 120000000 B, latency 120 ms, flow control 81920 packets). Flow control × 1472 must exceed the buffer size.',
+    SRT: 'SRT receiver defaults are the normative OpenCapture values (buffer 120000000 B, latency 120 ms, flow control 81920 packets). Flow control Ã— 1472 must exceed the buffer size.',
     NDI: 'NDI source: stream identity from NDI Access Discovery (port 5960) and discovery port.',
     ST2110: 'ST 2110 + NMOS source: NMOS registration flag, registry API version 1.3, node port 4212, connection port 3215 and up to 4 audio streams.',
   };
@@ -1971,25 +2618,25 @@
     max_audio_streams: 'Max Audio Streams',
   };
   const CONFIG_HINTS = {
-    input_port: 'SDI input port (1–64)',
+    input_port: 'SDI input port (1â€“64)',
     force_8bit_video: 'Convert incoming video to 8-bit',
-    max_time_shift_secs: 'seconds; 0–10',
+    max_time_shift_secs: 'seconds; 0â€“10',
     multicast_ip: 'UDP multicast group address',
-    port: 'UDP port 1–65535',
+    port: 'UDP port 1â€“65535',
     enable_ssm: 'Source Specific Multicast (IGMPv3)',
     ts_over_rtp: 'Expect RTP framing on the UDP stream',
     stream_name: 'RTMP stream name (default myStream)',
-    listener_port: 'RTMP listener port 1–65535',
-    latency_ms: 'milliseconds (1–60000)',
+    listener_port: 'RTMP listener port 1â€“65535',
+    latency_ms: 'milliseconds (1â€“60000)',
     buffer_bytes: 'bytes; default 120000000 (120 MB)',
-    flow_control_packets: 'packets; flow control × 1472 must exceed buffer size',
+    flow_control_packets: 'packets; flow control Ã— 1472 must exceed buffer size',
     stream: 'Stream identity from Access Discovery',
-    discovery_port: 'NDI Access Discovery port 1–65535',
+    discovery_port: 'NDI Access Discovery port 1â€“65535',
     nmos: 'Register through NMOS IS-04/IS-05',
     registry_api_version: 'AMWA IS-04 Query API version',
-    node_port: 'NMOS node port 1–65535',
-    connection_port: 'AMWA IS-05 connection port 1–65535',
-    max_audio_streams: '1–4 discrete NMOS audio streams',
+    node_port: 'NMOS node port 1â€“65535',
+    connection_port: 'AMWA IS-05 connection port 1â€“65535',
+    max_audio_streams: '1â€“4 discrete NMOS audio streams',
   };
   const CONFIG_BOUNDS = {
     input_port: [1, 64],
@@ -2140,7 +2787,7 @@
         renderConfigureSources();
       }
     } catch (err) {
-      setAlert('load-sources', 'Could not load source types — ' + err.message, 'error');
+      setAlert('load-sources', 'Could not load source types â€” ' + err.message, 'error');
     }
   }
 
@@ -2211,7 +2858,7 @@
         const n = Number(raw);
         const bounds = CONFIG_BOUNDS[key];
         if (bounds && (n < bounds[0] || (bounds[1] !== null && n > bounds[1]))) {
-          setAlert('msg-source-defs', (CONFIG_LABELS[key] || key) + ' must be between ' + bounds[0] + ' and ' + (bounds[1] === null ? '…' : bounds[1]) + '.', 'error');
+          setAlert('msg-source-defs', (CONFIG_LABELS[key] || key) + ' must be between ' + bounds[0] + ' and ' + (bounds[1] === null ? 'â€¦' : bounds[1]) + '.', 'error');
           return;
         }
         config[key] = n;
@@ -2223,7 +2870,7 @@
     }
     if (kind === 'SRT' && typeof config.flow_control_packets === 'number' && typeof config.buffer_bytes === 'number' &&
         config.flow_control_packets * 1472 <= config.buffer_bytes) {
-      setAlert('msg-source-defs', 'SRT flow control × 1472 must exceed the buffer size (flow control × 1472 = ' + (config.flow_control_packets * 1472) + ' ≤ ' + config.buffer_bytes + ').', 'error');
+      setAlert('msg-source-defs', 'SRT flow control Ã— 1472 must exceed the buffer size (flow control Ã— 1472 = ' + (config.flow_control_packets * 1472) + ' â‰¤ ' + config.buffer_bytes + ').', 'error');
       return;
     }
     const editingId = form.dataset.editingId;
@@ -2238,7 +2885,7 @@
       resetSourceDefForm(form);
       await loadSourceDefs();
     } catch (err) {
-      setAlert('msg-source-defs', (editingId ? 'Update' : 'Create') + ' source failed — ' + err.message, 'error');
+      setAlert('msg-source-defs', (editingId ? 'Update' : 'Create') + ' source failed â€” ' + err.message, 'error');
     } finally {
       if (submit) submit.disabled = false;
     }
@@ -2253,13 +2900,13 @@
     }
     append(els.sourceDefsBody, state.sourceDefs.map((def) => {
       const cfg = def.config && typeof def.config === 'object' ? def.config : {};
-      const summary = Object.entries(cfg).map(([k, v]) => k + '=' + fmtValue(v)).join(' · ');
+      const summary = Object.entries(cfg).map(([k, v]) => k + '=' + fmtValue(v)).join(' Â· ');
       const id = String(def.id);
       return h('tr', null,
         h('td', { class: 'mono', text: '#' + id }),
         h('td', { class: 'strong', text: def.name }),
         h('td', null, h('span', { class: 'tag', text: def.kind })),
-        h('td', { class: 'mono cfg-summary-text', text: summary || '—' }),
+        h('td', { class: 'mono cfg-summary-text', text: summary || 'â€”' }),
         h('td', null, h('div', { class: 'row-actions' },
           h('button', { class: 'btn sm action-edit', type: 'button', dataset: { action: 'edit', id }, title: 'Edit source definition #' + id }, 'Edit'),
           h('button', { class: 'btn sm danger action-delete', type: 'button', dataset: { action: 'delete', id }, title: 'Delete source definition #' + id }, 'Delete'))));
@@ -2273,7 +2920,7 @@
       hideAlert('load-source-defs');
       renderSourceDefs();
     } catch (err) {
-      setAlert('load-source-defs', 'Could not load source definitions — ' + err.message, 'error');
+      setAlert('load-source-defs', 'Could not load source definitions â€” ' + err.message, 'error');
     }
   }
 
@@ -2312,7 +2959,7 @@
             .find((f) => f.dataset.editingId === String(id));
           if (form) resetSourceDefForm(form);
         } catch (err) {
-          setAlert('msg-source-defs', 'Delete source definition failed — ' + err.message, 'error');
+          setAlert('msg-source-defs', 'Delete source definition failed â€” ' + err.message, 'error');
         }
         await loadSourceDefs();
       }
@@ -2337,7 +2984,7 @@
       return h('tr', null,
         h('td', { class: 'strong', text: s.name }),
         h('td', { class: 'mono', text: s.location }),
-        h('td', { class: 'mono', text: s.alias ? s.alias : '—' }),
+        h('td', { class: 'mono', text: s.alias ? s.alias : 'â€”' }),
         h('td', null, h('span', { class: 'tag', text: s.enabled ? 'Enabled' : 'Disabled' })),
         h('td', { class: 'mono', text: String(used) + '%' }),
         h('td', null, h('span', { class: 'badge disk-' + stateName.toLowerCase(), title: 'disk_state ' + stateName + ' at ' + used + '% used (' + thText + ')', text: stateName })),
@@ -2354,7 +3001,7 @@
       hideAlert('load-stores');
       renderStores();
     } catch (err) {
-      setAlert('load-stores', 'Could not load Live Stores — ' + err.message, 'error');
+      setAlert('load-stores', 'Could not load Live Stores â€” ' + err.message, 'error');
     }
   }
 
@@ -2381,10 +3028,10 @@
       try {
         const res = await api('POST', '/api/stores', payload);
         const store = res && res.store ? res.store : {};
-        setAlert('msg-store', 'Live Store "' + store.name + '" added · disk state ' + store.disk_state + ' (' + store.used_pct + '% used).', 'ok');
+        setAlert('msg-store', 'Live Store "' + store.name + '" added Â· disk state ' + store.disk_state + ' (' + store.used_pct + '% used).', 'ok');
         els.storeForm.reset();
       } catch (err) {
-        setAlert('msg-store', 'Add Live Store failed — ' + err.message, 'error');
+        setAlert('msg-store', 'Add Live Store failed â€” ' + err.message, 'error');
       } finally {
         if (submit) submit.disabled = false;
       }
@@ -2399,7 +3046,7 @@
         await api('DELETE', '/api/stores/' + encodeURIComponent(name));
         setAlert('msg-store', 'Live Store "' + name + '" deleted.', 'ok');
       } catch (err) {
-        setAlert('msg-store', 'Delete Live Store failed — ' + err.message, 'error');
+        setAlert('msg-store', 'Delete Live Store failed â€” ' + err.message, 'error');
       }
       await loadStores();
     });
@@ -2464,7 +3111,7 @@
     els.liveStreamState.textContent = valid ? 'Configured' : 'Not configured';
     els.liveStreamInfo.replaceChildren(
       h('dt', { text: 'Live Stream URL' }),
-      h('dd', null, url ? h('code', { text: url }) : h('span', { class: 'muted', text: '—' })),
+      h('dd', null, url ? h('code', { text: url }) : h('span', { class: 'muted', text: 'â€”' })),
       h('dt', { text: 'Managed by' }), h('dd', { text: 'OpenCapture Stream' }),
       h('dt', { text: 'Default' }), h('dd', null, h('code', { text: 'localhost:8089' })));
     if (valid) {
@@ -2487,8 +3134,8 @@
       applySettingsToControls();
       renderResourceStatus();
     } catch (err) {
-      setAlert('load-stream', 'Could not load settings — ' + err.message, 'error');
-      setAlert('load-settings', 'Could not load settings — ' + err.message, 'error');
+      setAlert('load-stream', 'Could not load settings â€” ' + err.message, 'error');
+      setAlert('load-settings', 'Could not load settings â€” ' + err.message, 'error');
     }
   }
 
@@ -2516,7 +3163,7 @@
       await loadResourceStatus();
       return true;
     } catch (err) {
-      setAlert(msgId, 'Save settings failed — ' + err.message, 'error');
+      setAlert(msgId, 'Save settings failed â€” ' + err.message, 'error');
       return false;
     }
   }
@@ -2805,18 +3452,18 @@
     list.forEach((c, index) => {
       const actions = h('div', { class: 'row-actions' },
         h('button', { class: 'btn sm', type: 'button', dataset: { clipAction: 'edit', id: String(c.id) }, title: 'Edit clip ' + c.name }, 'Edit'),
-        h('button', { class: 'btn sm', type: 'button', dataset: { clipAction: 'up', id: String(c.id) }, title: 'Move clip up' }, '↑'),
-        h('button', { class: 'btn sm', type: 'button', dataset: { clipAction: 'down', id: String(c.id) }, title: 'Move clip down' }, '↓'),
+        h('button', { class: 'btn sm', type: 'button', dataset: { clipAction: 'up', id: String(c.id) }, title: 'Move clip up' }, 'â†‘'),
+        h('button', { class: 'btn sm', type: 'button', dataset: { clipAction: 'down', id: String(c.id) }, title: 'Move clip down' }, 'â†“'),
         h('button', { class: 'btn sm', type: 'button', dataset: { clipAction: 'trash', id: String(c.id) }, title: c.trashed ? 'Restore clip' : 'Move clip to trash' }, c.trashed ? 'Restore' : 'Trash'),
         h('button', { class: 'btn sm danger', type: 'button', dataset: { clipAction: 'delete', id: String(c.id) }, title: 'Delete clip ' + c.name }, 'Delete'));
       const row = h('tr', { class: c.id === state.tapeClipEditingId ? 'selected-row' : null, dataset: { clipId: String(c.id) } },
         h('td', { class: 'mono', text: String(index + 1) }),
         h('td', null, h('span', { class: 'strong', text: c.name }), c.trashed ? h('span', { class: 'tag', text: ' Trashed' }) : null),
-        h('td', { class: 'mono', text: c.mark_in || '—' }),
-        h('td', { class: 'mono', text: c.mark_out || '—' }),
-        h('td', { class: 'mono', text: c.duration_secs === null || c.duration_secs === undefined ? '—' : c.duration_secs + ' s' }),
-        h('td', null, c.duration_locked ? h('span', { class: 'tag', text: 'Locked' }) : h('span', { class: 'muted', text: '—' })),
-        h('td', null, c.captured ? h('span', { class: 'tag', text: 'Captured' }) : h('span', { class: 'muted', text: '—' })),
+        h('td', { class: 'mono', text: c.mark_in || 'â€”' }),
+        h('td', { class: 'mono', text: c.mark_out || 'â€”' }),
+        h('td', { class: 'mono', text: c.duration_secs === null || c.duration_secs === undefined ? 'â€”' : c.duration_secs + ' s' }),
+        h('td', null, c.duration_locked ? h('span', { class: 'tag', text: 'Locked' }) : h('span', { class: 'muted', text: 'â€”' })),
+        h('td', null, c.captured ? h('span', { class: 'tag', text: 'Captured' }) : h('span', { class: 'muted', text: 'â€”' })),
         h('td', null, actions));
       els.clipsBody.appendChild(row);
     });
@@ -2848,20 +3495,20 @@
     if (c) {
       els.tapePreviewImg.hidden = false;
       els.tapePreviewImg.src = slateUrl(c);
-      els.tapePreviewImg.alt = 'Tape preview source ' + c.source + ' — ' + stateWord(c);
-      els.tapePreviewSource.textContent = 'Source Display · ' + c.source + ' · ' + c.name;
+      els.tapePreviewImg.alt = 'Tape preview source ' + c.source + ' â€” ' + stateWord(c);
+      els.tapePreviewSource.textContent = 'Source Display Â· ' + c.source + ' Â· ' + c.name;
       const v = p && p.video ? p.video : null;
       const a = p && p.audio ? p.audio : null;
       els.tapeMediaDetails.replaceChildren(
-        h('dt', { text: 'Video' }), h('dd', { text: v ? (v.resolution + ' · ' + v.frame_rate + ' fps · ' + v.bit_depth + '-bit · ' + v.codec) : 'No channel capture details' }),
-        h('dt', { text: 'Audio' }), h('dd', { text: a ? (a.channels + ' channels · ' + a.sample_rate + ' Hz · ' + a.pairs + ' pairs') : '—' }),
+        h('dt', { text: 'Video' }), h('dd', { text: v ? (v.resolution + ' Â· ' + v.frame_rate + ' fps Â· ' + v.bit_depth + '-bit Â· ' + v.codec) : 'No channel capture details' }),
+        h('dt', { text: 'Audio' }), h('dd', { text: a ? (a.channels + ' channels Â· ' + a.sample_rate + ' Hz Â· ' + a.pairs + ' pairs') : 'â€”' }),
         h('dt', { text: 'Source Lock' }), h('dd', { text: p && p.preview && p.preview.live ? 'Locked to live ingest worker' : 'Preview only (not locked)' }),
         h('dt', { text: 'Clip Stitch Override' }), h('dd', { class: 'mono', text: state.tapeTimecodeOverride || '01:00:00;00' }));
       renderAudioMeters(els.tapeAudioMeters, a ? a.levels : [], a ? Number(a.active_pair) : 1, Boolean(a && a.muted));
     } else {
       els.tapePreviewImg.hidden = true;
       els.tapePreviewImg.removeAttribute('src');
-      els.tapePreviewSource.textContent = 'Source Display · no channel available';
+      els.tapePreviewSource.textContent = 'Source Display Â· no channel available';
       els.tapeMediaDetails.replaceChildren(
         h('dt', { text: 'Video / Audio details' }), h('dd', { text: 'Create a channel to bind a tape source preview.' }));
       renderAudioMeters(els.tapeAudioMeters, [], 1, false);
@@ -2884,12 +3531,12 @@
     state.tapeOrderIds.forEach((id, idx) => {
       const clip = state.clips.find((c) => c.id === id);
       if (!clip) return;
-      const range = (clip.mark_in || clip.mark_out) ? (' · ' + (clip.mark_in || '—') + ' → ' + (clip.mark_out || '—')) : '';
+      const range = (clip.mark_in || clip.mark_out) ? (' Â· ' + (clip.mark_in || 'â€”') + ' â†’ ' + (clip.mark_out || 'â€”')) : '';
       els.orderClipList.appendChild(h('div', { class: 'order-row' },
         h('span', { class: 'order-index', text: String(idx + 1) }),
         h('span', { class: 'order-name', text: clip.name + range }),
-        h('button', { class: 'btn sm', type: 'button', dataset: { orderMove: 'up', id: String(id) }, title: 'Move clip up', 'aria-label': 'Move ' + clip.name + ' up' }, '↑'),
-        h('button', { class: 'btn sm', type: 'button', dataset: { orderMove: 'down', id: String(id) }, title: 'Move clip down', 'aria-label': 'Move ' + clip.name + ' down' }, '↓')));
+        h('button', { class: 'btn sm', type: 'button', dataset: { orderMove: 'up', id: String(id) }, title: 'Move clip up', 'aria-label': 'Move ' + clip.name + ' up' }, 'â†‘'),
+        h('button', { class: 'btn sm', type: 'button', dataset: { orderMove: 'down', id: String(id) }, title: 'Move clip down', 'aria-label': 'Move ' + clip.name + ' down' }, 'â†“')));
     });
   }
 
@@ -2930,19 +3577,22 @@
     }
     state.tapeCapture.mode = mode;
     hideAlert('tape-capture-msg');
-    els.tapeCaptureWorkflow.replaceChildren(...state.tapeWorkflows.map((w) => h('option', { value: String(w.id) }, '#' + w.id + ' ' + w.name + ' · ' + w.source)));
+    els.tapeCaptureWorkflow.replaceChildren(...state.tapeWorkflows.map((w) => h('option', { value: String(w.id) }, '#' + w.id + ' ' + w.name + ' Â· ' + w.source)));
     els.tapeBaseName.value = '';
     els.tapeOutputLocation.value = '';
     els.tapePrimaryConfig.value = '';
     els.tapeSecondaryConfig.value = '';
     els.tapeDisableSecondary.checked = false;
+    if (els.tapeMultiTape) els.tapeMultiTape.checked = false;
+    if (els.tapeMultiTapeField) els.tapeMultiTapeField.hidden = mode !== 'clips';
+    if (els.tapeMultiTapeNote) els.tapeMultiTapeNote.hidden = true;
     if (mode === 'whole') {
       state.tapeCapture.clipIds = [];
       els.tapeCaptureTitle.textContent = 'Whole Tape Capture';
       els.tapeCaptureSub.textContent = 'Rewinds and records the whole tape through the selected Tape workflow.';
       els.tapeClipNameField.hidden = false;
       els.tapeClipName.value = 'Whole Tape Capture';
-      els.tapeCaptureNote.textContent = 'Tape: ' + tape.name + ' · Tape Name and Clip Name default to Whole Tape Capture. Abort on Discontinuity is ignored for whole tape capture.';
+      els.tapeCaptureNote.textContent = 'Tape: ' + tape.name + ' Â· Tape Name and Clip Name default to Whole Tape Capture. Abort on Discontinuity is ignored for whole tape capture.';
       els.tapeCaptureSubmit.textContent = 'Capture Whole Tape';
     } else {
       const ids = clipsForTape().filter((c) => !c.trashed).map((c) => c.id);
@@ -2954,8 +3604,8 @@
       els.tapeCaptureTitle.textContent = 'Capture Clips';
       els.tapeCaptureSub.textContent = 'Capture the clips on the selected tape in stitch order through a Tape workflow.';
       els.tapeClipNameField.hidden = true;
-      els.tapeCaptureNote.textContent = 'Tape: ' + tape.name + ' · ' + plural(ids.length, 'clip') + ' in stitch order (output starts ' +
-        (state.tapeTimecodeOverride || '01:00:00;00') + '). Output Location and configuration templates override the workflow defaults.';
+      els.tapeCaptureNote.textContent = 'Tape: ' + tape.name + ' Â· ' + plural(ids.length, 'clip') + ' in stitch order (output starts ' +
+        (state.tapeTimecodeOverride || '01:00:00;00') + '). Output Location and configuration templates override the workflow defaults. Enable Multi-tape capture to capture clips across tapes with Resume prompts.';
       els.tapeCaptureSubmit.textContent = 'Capture Clips';
     }
     if (!els.tapeCaptureDialog.open) els.tapeCaptureDialog.showModal();
@@ -2989,6 +3639,17 @@
     if (els.tapeDisableSecondary.checked) body.disable_secondary = true;
     if (mode === 'whole') {
       body.clip_name = els.tapeClipName.value.trim() || 'Whole Tape Capture';
+    } else if (els.tapeMultiTape && els.tapeMultiTape.checked) {
+      const allIds = [];
+      for (const t of state.tapes) {
+        if (t.trashed) continue;
+        state.clips
+          .filter((c) => c.tape_id === t.id && !c.trashed)
+          .sort((a, b) => (a.order - b.order) || (a.id - b.id))
+          .forEach((c) => allIds.push(c.id));
+      }
+      body.clip_ids = allIds;
+      body.multi_tape = true;
     } else {
       body.clip_ids = state.tapeCapture.clipIds.slice();
     }
@@ -2998,13 +3659,14 @@
     try {
       const res = await api('POST', url, body);
       closeTapeCaptureDialog();
+      const multiNote = res.multi_tape ? ' Â· multi-tape run #' + res.run_id + ' (' + plural((res.stages || []).length, 'tape') + ')' : '';
       setAlert('msg-tape-clips', (mode === 'whole' ? 'Whole Tape Capture' : 'Capture Clips') + ': job #' + res.job_id +
-        ' → channel #' + res.channel_id + ' (' + res.state + ', base "' + res.base_name + '").', 'ok');
+        ' â†’ channel #' + res.channel_id + ' (' + res.state + ', base "' + res.base_name + '")' + multiNote + '.', 'ok');
       await loadChannels();
       await loadTape();
       renderTape();
     } catch (err) {
-      setAlert('tape-capture-msg', (mode === 'whole' ? 'Whole Tape Capture' : 'Capture Clips') + ' failed — ' + err.message, 'error');
+      setAlert('tape-capture-msg', (mode === 'whole' ? 'Whole Tape Capture' : 'Capture Clips') + ' failed â€” ' + err.message, 'error');
     } finally {
       submit.disabled = false;
     }
@@ -3027,7 +3689,7 @@
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       setAlert('msg-tape-clips', 'EDL exported: ' + (data.filename || 'tape.csv') + ' (' + plural(Number(data.rows || 0), 'clip') + ').', 'ok');
     } catch (err) {
-      setAlert('msg-tape-clips', 'EDL export failed — ' + err.message, 'error');
+      setAlert('msg-tape-clips', 'EDL export failed â€” ' + err.message, 'error');
     }
   }
 
@@ -3040,6 +3702,37 @@
 
   function closeEdlImport() {
     if (els.edlDialog.open) els.edlDialog.close();
+  }
+
+  function renderTapeResumePrompt() {
+    if (!els.tapeResumePrompt) return;
+    const runs = Array.isArray(state.tapeRuns) ? state.tapeRuns : [];
+    const waiting = runs.find((r) => r.status === 'waiting_for_tape');
+    const active = runs.slice().reverse().find((r) => r.status === 'recording' && Array.isArray(r.stages) && r.stages.length > 1);
+    if (waiting) {
+      els.tapeResumePrompt.hidden = false;
+      els.tapeResumePrompt.classList.add('waiting');
+      els.tapeResumeText.textContent = 'Waiting for Tape: insert "' + (waiting.next_tape || 'next tape') + '" (' +
+        plural(waiting.stage_count || (waiting.stages || []).length, 'tape') + ', stage ' + ((Number(waiting.current) || 0) + 1) + ') and press Resume.';
+      els.btnTapeResume.hidden = false;
+      els.btnTapeResume.dataset.runId = String(waiting.id);
+      els.btnTapeAdvanceRun.hidden = true;
+    } else if (active) {
+      const stageIndex = Number(active.current) || 0;
+      els.tapeResumePrompt.hidden = false;
+      els.tapeResumePrompt.classList.remove('waiting');
+      els.tapeResumeText.textContent = 'Multi-tape capture recording "' + (active.current_tape || 'tape') + '" (stage ' + (stageIndex + 1) + ' of ' + (active.stage_count || active.stages.length) + '). When this tape ends, press End Tape / Next Tape' +
+        (active.next_tape ? ' to wait for "' + active.next_tape + '".' : ' to complete the run.');
+      els.btnTapeResume.hidden = true;
+      els.btnTapeAdvanceRun.hidden = false;
+      els.btnTapeAdvanceRun.dataset.runId = String(active.id);
+    } else {
+      els.tapeResumePrompt.hidden = true;
+      els.tapeResumePrompt.classList.remove('waiting');
+      els.btnTapeResume.hidden = true;
+      els.btnTapeAdvanceRun.hidden = true;
+      els.tapeResumeText.textContent = '';
+    }
   }
 
   function renderTape() {
@@ -3062,29 +3755,32 @@
         return h('tr', null,
           h('td', { class: 'mono', text: '#' + job.id }),
           h('td', null, h('span', { class: 'mono', text: '#' + job.channel_id }), channelName ? ' ' + channelName : ''),
-          h('td', { class: 'strong', text: channelName || '—' }),
-          h('td', { class: 'mono', text: job.base_name ? job.base_name : '—' }),
+          h('td', { class: 'strong', text: channelName || 'â€”' }),
+          h('td', { class: 'mono', text: job.base_name ? job.base_name : 'â€”' }),
           h('td', { class: 'job-timing', text: jobTimingText(job) }),
           h('td', null, badge(job.state)));
       }));
     }
     renderTapes();
     renderClips();
+    renderTapeResumePrompt();
     renderTapePreview();
   }
 
   async function loadTape() {
     try {
-      const [wfData, jobData, tapesData, clipsData] = await Promise.all([
+      const [wfData, jobData, tapesData, clipsData, runsData] = await Promise.all([
         api('GET', '/api/workflows?action=Tape'),
         api('GET', '/api/jobs?action=Tape'),
         api('GET', '/api/tape/tapes'),
         api('GET', '/api/tape/clips'),
+        api('GET', '/api/tape/capture/runs'),
       ]);
       state.tapeWorkflows = wfData && Array.isArray(wfData.workflows) ? wfData.workflows : [];
       state.tapeJobs = jobData && Array.isArray(jobData.jobs) ? jobData.jobs : [];
       state.tapes = tapesData && Array.isArray(tapesData.tapes) ? tapesData.tapes : [];
       state.clips = clipsData && Array.isArray(clipsData.clips) ? clipsData.clips : [];
+      state.tapeRuns = runsData && Array.isArray(runsData.runs) ? runsData.runs : [];
       state.tapeTimecodeOverride = clipsData && clipsData.timecode_override ? clipsData.timecode_override : '01:00:00;00';
       if (state.selectedTapeId === null || !state.tapes.some((t) => t.id === state.selectedTapeId)) {
         const first = state.tapes.find((t) => !t.trashed) || state.tapes[0];
@@ -3099,7 +3795,7 @@
       hideAlert('load-tape');
       hideAlert('load-tape-clips');
     } catch (err) {
-      setAlert('load-tape', 'Could not load Tape Capture data — ' + err.message, 'error');
+      setAlert('load-tape', 'Could not load Tape Capture data â€” ' + err.message, 'error');
     }
     renderTape();
   }
@@ -3137,7 +3833,7 @@
         try {
           outputs = JSON.parse(outputsText);
         } catch (err) {
-          setAlert('msg-tape', 'Outputs must be a valid JSON array — ' + err.message, 'error');
+          setAlert('msg-tape', 'Outputs must be a valid JSON array â€” ' + err.message, 'error');
           return;
         }
         if (!Array.isArray(outputs)) {
@@ -3156,7 +3852,7 @@
         setAlert('msg-tape', 'Tape workflow #' + res.id + ' "' + res.workflow.name + '" ' + (editingId ? 'updated' : 'created') + ' with actions ["Tape"].', 'ok');
         resetTapeForm();
       } catch (err) {
-        setAlert('msg-tape', (editingId ? 'Update' : 'Create') + ' Tape workflow failed — ' + err.message, 'error');
+        setAlert('msg-tape', (editingId ? 'Update' : 'Create') + ' Tape workflow failed â€” ' + err.message, 'error');
       } finally {
         delete els.tapeForm.dataset.busy;
         els.tapeSubmit.disabled = false;
@@ -3179,7 +3875,7 @@
       try {
         if (action === 'run') {
           const res = await api('POST', '/api/workflows/' + encodeURIComponent(id) + '/run', {});
-          setAlert('msg-tape', 'Tape workflow #' + id + ' started → channel #' + res.channel_id +
+          setAlert('msg-tape', 'Tape workflow #' + id + ' started â†’ channel #' + res.channel_id +
             ' (' + (res.state || 'ok') + '), job #' + res.job_id + '.', 'ok');
         } else if (action === 'delete') {
           await api('DELETE', '/api/workflows/' + encodeURIComponent(id));
@@ -3189,7 +3885,7 @@
           return;
         }
       } catch (err) {
-        setAlert('msg-tape', 'Tape workflow #' + id + ': ' + action + ' failed — ' + err.message, 'error');
+        setAlert('msg-tape', 'Tape workflow #' + id + ': ' + action + ' failed â€” ' + err.message, 'error');
       }
       await loadTape();
       await loadChannels();
@@ -3216,7 +3912,7 @@
         setAlert('msg-tape-clips', 'Tape #' + res.id + ' "' + res.tape.name + '" created.', 'ok');
         await loadTape();
       } catch (err) {
-        setAlert('msg-tape-clips', 'Create tape failed — ' + err.message, 'error');
+        setAlert('msg-tape-clips', 'Create tape failed â€” ' + err.message, 'error');
       }
     });
 
@@ -3243,7 +3939,7 @@
           await api('PUT', '/api/tape/tapes/' + encodeURIComponent(id), { name: name.trim() });
           setAlert('msg-tape-clips', 'Tape #' + id + ' renamed to "' + name.trim() + '".', 'ok');
         } catch (err) {
-          setAlert('msg-tape-clips', 'Rename tape failed — ' + err.message, 'error');
+          setAlert('msg-tape-clips', 'Rename tape failed â€” ' + err.message, 'error');
         }
         await loadTape();
         return;
@@ -3253,7 +3949,7 @@
           const res = await api('PUT', '/api/tape/tapes/' + encodeURIComponent(id), { trashed: !tape.trashed });
           setAlert('msg-tape-clips', 'Tape "' + tape.name + '" ' + (res.tape.trashed ? 'moved to trash.' : 'restored.'), 'ok');
         } catch (err) {
-          setAlert('msg-tape-clips', 'Tape trash update failed — ' + err.message, 'error');
+          setAlert('msg-tape-clips', 'Tape trash update failed â€” ' + err.message, 'error');
         }
         await loadTape();
         return;
@@ -3264,7 +3960,7 @@
             const res = await api('DELETE', '/api/tape/tapes/' + encodeURIComponent(id));
             setAlert('msg-tape-clips', 'Tape "' + tape.name + '" deleted (' + plural(Number(res.clips_deleted || 0), 'clip') + ' removed).', 'ok');
           } catch (err) {
-            setAlert('msg-tape-clips', 'Delete tape failed — ' + err.message, 'error');
+            setAlert('msg-tape-clips', 'Delete tape failed â€” ' + err.message, 'error');
           }
           await loadTape();
         });
@@ -3306,17 +4002,17 @@
         if (editingId === null) {
           const res = await api('POST', '/api/tape/clips', payload);
           setAlert('msg-tape-clips', 'Clip #' + res.id + ' "' + res.clip.name + '" saved' +
-            (res.clip.duration_secs !== null && res.clip.duration_secs !== undefined ? ' · ' + res.clip.duration_secs + ' s' : '') +
-            (res.clip.mark_in ? ' · ' + res.clip.mark_in + ' → ' + (res.clip.mark_out || '—') : '') + '.', 'ok');
+            (res.clip.duration_secs !== null && res.clip.duration_secs !== undefined ? ' Â· ' + res.clip.duration_secs + ' s' : '') +
+            (res.clip.mark_in ? ' Â· ' + res.clip.mark_in + ' â†’ ' + (res.clip.mark_out || 'â€”') : '') + '.', 'ok');
         } else {
           const res = await api('PUT', '/api/tape/clips/' + encodeURIComponent(editingId), payload);
           setAlert('msg-tape-clips', 'Clip #' + res.id + ' "' + res.clip.name + '" updated' +
-            (res.clip.duration_secs !== null && res.clip.duration_secs !== undefined ? ' · ' + res.clip.duration_secs + ' s' : '') + '.', 'ok');
+            (res.clip.duration_secs !== null && res.clip.duration_secs !== undefined ? ' Â· ' + res.clip.duration_secs + ' s' : '') + '.', 'ok');
         }
         resetClipForm();
         await loadTape();
       } catch (err) {
-        setAlert('msg-tape-clips', (editingId === null ? 'Save clip' : 'Update clip') + ' failed — ' + err.message, 'error');
+        setAlert('msg-tape-clips', (editingId === null ? 'Save clip' : 'Update clip') + ' failed â€” ' + err.message, 'error');
       } finally {
         els.clipSaveBtn.disabled = false;
       }
@@ -3338,7 +4034,7 @@
         await api('POST', '/api/tape/order', { tape_id: state.selectedTapeId, clip_ids: ids });
         setAlert('msg-tape-clips', 'Clip order updated.', 'ok');
       } catch (err) {
-        setAlert('msg-tape-clips', 'Set clip order failed — ' + err.message, 'error');
+        setAlert('msg-tape-clips', 'Set clip order failed â€” ' + err.message, 'error');
       }
       await loadTape();
     };
@@ -3363,7 +4059,7 @@
           const res = await api('PUT', '/api/tape/clips/' + encodeURIComponent(id), { trashed: !clip.trashed });
           setAlert('msg-tape-clips', 'Clip "' + clip.name + '" ' + (res.clip.trashed ? 'moved to trash.' : 'restored.'), 'ok');
         } catch (err) {
-          setAlert('msg-tape-clips', 'Trash clip failed — ' + err.message, 'error');
+          setAlert('msg-tape-clips', 'Trash clip failed â€” ' + err.message, 'error');
         }
         await loadTape();
         return;
@@ -3375,7 +4071,7 @@
             if (state.tapeClipEditingId === id) resetClipForm();
             setAlert('msg-tape-clips', 'Clip "' + clip.name + '" deleted.', 'ok');
           } catch (err) {
-            setAlert('msg-tape-clips', 'Delete clip failed — ' + err.message, 'error');
+            setAlert('msg-tape-clips', 'Delete clip failed â€” ' + err.message, 'error');
           }
           await loadTape();
         });
@@ -3410,10 +4106,10 @@
           timecode_override: override || null,
         });
         closeOrderDialog();
-        setAlert('msg-tape-clips', 'Clip stitch order saved · timecode override ' + res.timecode_override + '.', 'ok');
+        setAlert('msg-tape-clips', 'Clip stitch order saved Â· timecode override ' + res.timecode_override + '.', 'ok');
         await loadTape();
       } catch (err) {
-        setAlert('order-msg', 'Save clip order failed — ' + err.message, 'error');
+        setAlert('order-msg', 'Save clip order failed â€” ' + err.message, 'error');
       }
     });
 
@@ -3447,15 +4143,44 @@
       try {
         const res = await api('POST', '/api/tape/edl/import', { csv });
         closeEdlImport();
-        setAlert('msg-tape-clips', 'EDL imported: ' + plural(Number(res.imported || 0), 'clip') + ' · ' +
+        setAlert('msg-tape-clips', 'EDL imported: ' + plural(Number(res.imported || 0), 'clip') + ' Â· ' +
           plural(Number(res.tapes_created || 0), 'new tape') + '.', 'ok');
         await loadTape();
       } catch (err) {
-        setAlert('edl-msg', 'EDL import failed — ' + err.message, 'error');
+        setAlert('edl-msg', 'EDL import failed â€” ' + err.message, 'error');
       } finally {
         els.edlImportSubmit.disabled = false;
       }
     });
+
+    if (els.tapeMultiTape) {
+      els.tapeMultiTape.addEventListener('change', () => {
+        if (els.tapeMultiTapeNote) els.tapeMultiTapeNote.hidden = !els.tapeMultiTape.checked;
+      });
+    }
+    const runTapeAction = async (runId, action) => {
+      if (!runId) return;
+      try {
+        const res = await api('POST', '/api/tape/capture/run/' + encodeURIComponent(runId) + '/' + action, {});
+        if (action === 'resume') {
+          setAlert('msg-tape-clips', 'Resumed capture run #' + res.run_id + ' on tape "' + res.tape_name + '" (resume #' + res.resumed + ').', 'ok');
+        } else if (res.status === 'waiting_for_tape') {
+          setAlert('msg-tape-clips', 'Capture run #' + res.run_id + ' waiting for tape: ' + res.prompt + '.', 'ok');
+        } else {
+          setAlert('msg-tape-clips', 'Capture run #' + res.run_id + ' completed.', 'ok');
+        }
+      } catch (err) {
+        setAlert('msg-tape-clips', 'Capture run ' + action + ' failed â€” ' + err.message, 'error');
+      }
+      await loadChannels();
+      await loadTape();
+    };
+    if (els.btnTapeResume) {
+      els.btnTapeResume.addEventListener('click', () => runTapeAction(els.btnTapeResume.dataset.runId, 'resume'));
+    }
+    if (els.btnTapeAdvanceRun) {
+      els.btnTapeAdvanceRun.addEventListener('click', () => runTapeAction(els.btnTapeAdvanceRun.dataset.runId, 'advance'));
+    }
 
     for (const el of [els.clipMarkIn, els.clipMarkOut]) {
       if (!el) continue;
@@ -3578,8 +4303,8 @@
         h('td', { class: 'mono', text: g.address }),
         h('td', { class: 'mono', text: String(g.port) }),
         h('td', null, users.length
-          ? h('div', { class: 'tag-list' }, users.map((u) => h('span', { class: 'tag', title: u.role, text: u.name + ' · ' + u.role })))
-          : h('span', { class: 'muted', text: '—' })),
+          ? h('div', { class: 'tag-list' }, users.map((u) => h('span', { class: 'tag', title: u.role, text: u.name + ' Â· ' + u.role })))
+          : h('span', { class: 'muted', text: 'â€”' })),
         h('td', null, h('div', { class: 'row-actions' },
           h('button', { class: 'btn sm', type: 'button', dataset: { action: 'details', id }, title: 'Show Group Details for #' + id }, 'Details'),
           h('button', { class: 'btn sm action-edit', type: 'button', dataset: { action: 'edit', id }, title: 'Edit group #' + id }, 'Edit'),
@@ -3609,9 +4334,16 @@
     const users = Array.isArray(g.users) ? g.users : [];
     const extraServers = Array.isArray(g.extra_servers) ? g.extra_servers : [];
     const inactive = Array.isArray(g.inactive_specifications) ? g.inactive_specifications : [];
+    const probe = conn.probe || null;
+    const connValue = conn.chiclet || 'Configured';
+    const connExtra = (conn.address || g.address) + ':' + (conn.port || g.port) +
+      (probe
+        ? ' Â· ' + (probe.status || conn.status || 'probed') + (probe.latency_ms !== null && probe.latency_ms !== undefined ? ' Â· ' + probe.latency_ms + ' ms' : '')
+        : ' Â· not probed');
+    const connClass = connValue === 'Offline' ? 'bad' : (probe && probe.reachable ? 'ok' : '');
     const chipRow = h('div', { class: 'chiclet-row' },
-      chiclet('Connection', conn.chiclet || 'Configured', (conn.address || g.address) + ':' + (conn.port || g.port), 'ok'),
-      chiclet('Authentication', auth.chiclet || 'Local Users', (auth.mode || 'Local Users') + ' · ' + plural(users.length, 'user'), users.length ? 'ok' : 'warn'),
+      chiclet('Connection', connValue, connExtra, connClass),
+      chiclet('Authentication', auth.chiclet || 'Local Users', (auth.mode || 'Local Users') + ' Â· ' + plural(users.length, 'user'), users.length ? 'ok' : 'warn'),
       chiclet('Redundancy', red.chiclet || 'Standalone', red.mode || 'Standalone', extraServers.length ? 'ok' : ''),
       chiclet('Licensing', 'Open Source', (d.licensing && d.licensing.note) || 'Not applicable in this build', 'ok'));
 
@@ -3620,13 +4352,13 @@
       h('td', { class: 'strong', text: s.name }),
       h('td', { text: s.source }),
       h('td', { class: 'mono', text: s.role }),
-      h('td', null, h('span', { class: 'tag', text: s.status + ' · ' + s.state }))));
+      h('td', null, h('span', { class: 'tag', text: s.status + ' Â· ' + s.state }))));
     const systemsPane = h('div', { class: 'tape-pane' },
       h('div', { class: 'pane-head' }, h('h4', { text: 'Systems' }), h('span', { class: 'chip', text: plural(systems.length, 'system') })),
       h('div', { class: 'table-wrap flush' }, h('table', { class: 'compact' },
         h('thead', null, h('tr', null, ['Name', 'Source', 'Role', 'Status'].map((label) => h('th', { scope: 'col', text: label })))),
         h('tbody', null, systemRows.length ? systemRows : emptyRow(4, 'No systems yet. Create channels to register capture systems in this group.')))),
-      h('p', { class: 'hint', text: 'Connect System peer: ' + (d.peer_address || g.address) + ' · ' + ((d.connect_system && d.connect_system.connected) ? 'connected' : 'no systems connected') + '.' }));
+      h('p', { class: 'hint', text: 'Connect System peer: ' + (d.peer_address || g.address) + ' Â· ' + ((d.connect_system && d.connect_system.connected) ? 'connected' : 'no systems connected') + '.' }));
 
     const splitList = (value) => String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
     const serversPane = h('div', { class: 'tape-pane' },
@@ -3640,7 +4372,7 @@
       h('div', { class: 'inline-form' },
         h('input', { type: 'text', id: 'group-inactive-input', value: inactive.join(', '), placeholder: 'legacy-encoder', 'aria-label': 'Inactive specifications' }),
         h('button', { class: 'btn sm primary', type: 'button', id: 'group-inactive-save' }, 'Save Inactive Specifications')),
-      h('h4', { text: 'Group Settings · Peer Address' }),
+      h('h4', { text: 'Group Settings Â· Peer Address' }),
       h('div', { class: 'inline-form' },
         h('input', { type: 'text', id: 'group-peer-input', value: g.address || '', placeholder: '10.0.0.20', 'aria-label': 'Peer address' }),
         h('button', { class: 'btn sm primary', type: 'button', id: 'group-peer-save' }, 'Update Peer Address')));
@@ -3666,13 +4398,19 @@
 
     els.groupDetail.replaceChildren(
       h('div', { class: 'pane-head' },
-        h('h3', { text: g.name + ' · Group Details' }),
-        h('span', { class: 'chip', text: '#' + g.id + ' · ' + g.address + ':' + g.port })),
+        h('h3', { text: g.name + ' Â· Group Details' }),
+        h('div', { class: 'row-actions' },
+          h('span', { class: 'chip', text: '#' + g.id + ' Â· ' + g.address + ':' + g.port }),
+          h('button', { class: 'btn sm', type: 'button', id: 'group-probe-btn', title: 'Probe group peer reachability with a bounded TCP connect' }, 'Probe Connection'))),
       chipRow,
       h('div', { class: 'detail-columns' }, systemsPane, h('div', null, serversPane, usersPane)));
   }
 
-  async function loadGroupDetail(id) {
+  async function loadGroupDetail(id, forceRender) {
+    if (forceRender && document.activeElement && els.groupDetail.contains(document.activeElement) &&
+        typeof document.activeElement.blur === 'function') {
+      document.activeElement.blur();
+    }
     try {
       const data = await api('GET', '/api/groups/' + encodeURIComponent(id));
       if (state.selectedGroupId === id) {
@@ -3709,7 +4447,7 @@
         renderGroupDetail();
       }
     } catch (err) {
-      setAlert('load-groups', 'Could not load groups — ' + err.message, 'error');
+      setAlert('load-groups', 'Could not load groups â€” ' + err.message, 'error');
     }
   }
 
@@ -3758,7 +4496,7 @@
         setAlert('msg-groups', 'Group #' + res.id + ' "' + res.group.name + '" (' + res.group.address + ':' + res.group.port + ', ' + plural((res.group.users || []).length, 'user') + ') ' + (editingId ? 'updated' : 'created') + '.', 'ok');
         resetGroupForm();
       } catch (err) {
-        setAlert('msg-groups', (editingId ? 'Update' : 'Create') + ' group failed — ' + err.message, 'error');
+        setAlert('msg-groups', (editingId ? 'Update' : 'Create') + ' group failed â€” ' + err.message, 'error');
       } finally {
         delete els.groupForm.dataset.busy;
         els.groupSubmit.disabled = false;
@@ -3775,7 +4513,7 @@
         state.selectedGroupId = id;
         state.groupDetail = null;
         renderGroups();
-        await loadGroupDetail(id);
+        await loadGroupDetail(id, true);
         if (typeof els.groupDetail.scrollIntoView === 'function') els.groupDetail.scrollIntoView({ block: 'nearest' });
         return;
       }
@@ -3794,7 +4532,7 @@
           }
           setAlert('msg-groups', 'Group #' + id + ' "' + group.name + '" deleted.', 'ok');
         } catch (err) {
-          setAlert('msg-groups', 'Delete group failed — ' + err.message, 'error');
+          setAlert('msg-groups', 'Delete group failed â€” ' + err.message, 'error');
         }
         await loadGroups();
       }
@@ -3805,6 +4543,21 @@
       const data = state.groupDetail;
       const g = data && data.group;
       if (!g) return;
+      if (closestFromEvent(ev, '#group-probe-btn')) {
+        const probeBtn = closestFromEvent(ev, '#group-probe-btn');
+        if (probeBtn) probeBtn.disabled = true;
+        try {
+          const res = await api('POST', '/api/groups/' + encodeURIComponent(g.id) + '/probe', {});
+          const probe = res.probe || {};
+          setAlert('msg-groups', probe.reachable
+            ? 'Group "' + g.name + '" peer ' + (probe.target || g.address) + ' is online' + (probe.latency_ms !== null && probe.latency_ms !== undefined ? ' (' + probe.latency_ms + ' ms)' : '') + '.'
+            : 'Group "' + g.name + '" peer ' + (probe.target || g.address) + ' is offline' + (probe.error ? ' â€” ' + probe.error : '') + '.', probe.reachable ? 'ok' : 'error');
+        } catch (err) {
+          setAlert('msg-groups', 'Probe connection failed â€” ' + err.message, 'error');
+        }
+        await loadGroupDetail(g.id, true);
+        return;
+      }
       const userBtn = closestFromEvent(ev, '[data-guser-action]');
       if (userBtn) {
         const name = userBtn.dataset.name || '';
@@ -3816,18 +4569,18 @@
             await api('PUT', '/api/groups/' + encodeURIComponent(g.id) + '/users/' + encodeURIComponent(name), { role: select.value });
             setAlert('msg-groups', 'User "' + name + '" role set to ' + select.value + '.', 'ok');
           } catch (err) {
-            setAlert('msg-groups', 'Update user failed — ' + err.message, 'error');
+            setAlert('msg-groups', 'Update user failed â€” ' + err.message, 'error');
           }
-          await loadGroupDetail(g.id);
+          await loadGroupDetail(g.id, true);
         } else if (userBtn.dataset.guserAction === 'remove') {
           showConfirm('Remove user?', 'Remove user "' + name + '" from group "' + g.name + '"?', 'Remove', async () => {
             try {
               await api('DELETE', '/api/groups/' + encodeURIComponent(g.id) + '/users/' + encodeURIComponent(name));
               setAlert('msg-groups', 'User "' + name + '" removed from "' + g.name + '".', 'ok');
             } catch (err) {
-              setAlert('msg-groups', 'Remove user failed — ' + err.message, 'error');
+              setAlert('msg-groups', 'Remove user failed â€” ' + err.message, 'error');
             }
-            await loadGroupDetail(g.id);
+            await loadGroupDetail(g.id, true);
           });
         }
         return;
@@ -3843,17 +4596,17 @@
           await api('PUT', '/api/groups/' + encodeURIComponent(g.id), { extra_servers: listFrom('group-extra-input') });
           setAlert('msg-groups', 'Extra servers saved for "' + g.name + '".', 'ok');
         } catch (err) {
-          setAlert('msg-groups', 'Save extra servers failed — ' + err.message, 'error');
+          setAlert('msg-groups', 'Save extra servers failed â€” ' + err.message, 'error');
         }
-        await loadGroupDetail(g.id);
+        await loadGroupDetail(g.id, true);
       } else if (target.closest('#group-inactive-save')) {
         try {
           await api('PUT', '/api/groups/' + encodeURIComponent(g.id), { inactive_specifications: listFrom('group-inactive-input') });
           setAlert('msg-groups', 'Inactive specifications saved for "' + g.name + '".', 'ok');
         } catch (err) {
-          setAlert('msg-groups', 'Save inactive specifications failed — ' + err.message, 'error');
+          setAlert('msg-groups', 'Save inactive specifications failed â€” ' + err.message, 'error');
         }
-        await loadGroupDetail(g.id);
+        await loadGroupDetail(g.id, true);
       } else if (target.closest('#group-peer-save')) {
         const input = $('group-peer-input');
         const address = input ? input.value.trim() : '';
@@ -3865,10 +4618,10 @@
           await api('PUT', '/api/groups/' + encodeURIComponent(g.id), { address });
           setAlert('msg-groups', 'Peer address updated to "' + address + '".', 'ok');
         } catch (err) {
-          setAlert('msg-groups', 'Update peer address failed — ' + err.message, 'error');
+          setAlert('msg-groups', 'Update peer address failed â€” ' + err.message, 'error');
         }
         await refreshGroupsAfterChange();
-        await loadGroupDetail(g.id);
+        await loadGroupDetail(g.id, true);
       }
     });
     els.groupDetail.addEventListener('submit', async (ev) => {
@@ -3891,9 +4644,9 @@
         if (nameInput) nameInput.value = '';
         setAlert('msg-groups', 'User "' + name + '" (' + role + ') added to "' + g.name + '".', 'ok');
       } catch (err) {
-        setAlert('msg-groups', 'Add user failed — ' + err.message, 'error');
+        setAlert('msg-groups', 'Add user failed â€” ' + err.message, 'error');
       }
-      await loadGroupDetail(g.id);
+      await loadGroupDetail(g.id, true);
     });
 
     // Group export / import.
@@ -3909,7 +4662,7 @@
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         setAlert('msg-groups-io', 'Exported ' + plural(Number(data.count || 0), 'group') + ' to groups.json.', 'ok');
       } catch (err) {
-        setAlert('msg-groups-io', 'Export groups failed — ' + err.message, 'error');
+        setAlert('msg-groups-io', 'Export groups failed â€” ' + err.message, 'error');
       }
     });
     els.groupsImportBtn.addEventListener('click', () => {
@@ -3933,7 +4686,7 @@
       }
       let parsed;
       try { parsed = JSON.parse(text); } catch (err) {
-        setAlert('group-import-msg', 'groups.json is invalid — ' + err.message, 'error');
+        setAlert('group-import-msg', 'groups.json is invalid â€” ' + err.message, 'error');
         return;
       }
       const groups = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.groups) ? parsed.groups : null;
@@ -3951,7 +4704,7 @@
         setAlert('msg-groups-io', 'Groups imported: ' + plural(Number(res.imported || 0), 'group') + ' (' + Number(res.added || 0) + ' added, ' + Number(res.updated || 0) + ' updated).', 'ok');
         await loadGroups();
       } catch (err) {
-        setAlert('group-import-msg', 'Import groups failed — ' + err.message, 'error');
+        setAlert('group-import-msg', 'Import groups failed â€” ' + err.message, 'error');
       } finally {
         els.groupImportSubmit.disabled = false;
       }
@@ -4023,7 +4776,7 @@
     } else {
       els.snmpSourcesHead.replaceChildren(h('tr', null, keys.map(oidHeader)));
       els.snmpSourcesBody.replaceChildren(...sources.map((row) => h('tr', null, keys.map((key) => {
-        const value = row && Object.prototype.hasOwnProperty.call(row, key) ? row[key] : '—';
+        const value = row && Object.prototype.hasOwnProperty.call(row, key) ? row[key] : 'â€”';
         const classes = key.includes('.') ? 'mono oid' : 'mono';
         return h('td', { class: classes, text: fmtValue(value) });
       }))));
@@ -4035,8 +4788,8 @@
       els.snmpStatusBody.replaceChildren(emptyRow(2, 'No status group entries'));
     } else {
       els.snmpStatusBody.replaceChildren(...statusGroup.map((entry) => h('tr', null,
-        h('td', { text: entry && entry.name !== undefined ? String(entry.name) : '—' }),
-        h('td', { class: 'mono oid', text: entry && entry.oid !== undefined ? String(entry.oid) : '—' }))));
+        h('td', { text: entry && entry.name !== undefined ? String(entry.name) : 'â€”' }),
+        h('td', { class: 'mono oid', text: entry && entry.oid !== undefined ? String(entry.oid) : 'â€”' }))));
     }
   }
 
@@ -4047,7 +4800,7 @@
       hideAlert('load-snmp');
       renderSnmp();
     } catch (err) {
-      setAlert('load-snmp', 'Could not load SNMP view — ' + err.message, 'error');
+      setAlert('load-snmp', 'Could not load SNMP view â€” ' + err.message, 'error');
     }
   }
 
@@ -4061,7 +4814,7 @@
         els.daiOutput.textContent = JSON.stringify(data, null, 2);
         setAlert('msg-dai', 'Parsed ' + (data && data.count !== undefined ? data.count : 0) + ' DAI rule(s).', 'ok');
       } catch (err) {
-        setAlert('msg-dai', 'Parse rules failed — ' + err.message, 'error');
+        setAlert('msg-dai', 'Parse rules failed â€” ' + err.message, 'error');
       }
     });
     els.daiForm.addEventListener('submit', async (ev) => {
@@ -4079,7 +4832,7 @@
           : 'No rule matched this marker.';
         setAlert('msg-dai', msg, data && data.matched ? 'ok' : 'error');
       } catch (err) {
-        setAlert('msg-dai', 'Match marker failed — ' + err.message, 'error');
+        setAlert('msg-dai', 'Match marker failed â€” ' + err.message, 'error');
       }
     });
   }
@@ -4114,7 +4867,7 @@
         els.snmpTrapOutput.textContent = JSON.stringify(data, null, 2);
         setAlert('msg-snmp-trap', 'Trap preview ready: ' + (data && data.trapOid ? data.trapOid : 'ok') + '.', 'ok');
       } catch (err) {
-        setAlert('msg-snmp-trap', 'Trap preview failed — ' + err.message, 'error');
+        setAlert('msg-snmp-trap', 'Trap preview failed â€” ' + err.message, 'error');
       }
     });
   }
@@ -4297,6 +5050,8 @@
   resetTapeForm();
   resetGroupForm();
   resetClipForm();
+  initActionEditor();
+  bindActionEditor();
   applyAdvancedMode();
   applySettingsToControls();
   syncRecordTimed();

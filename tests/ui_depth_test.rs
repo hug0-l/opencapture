@@ -316,7 +316,7 @@ fn preferences_notifications_and_resource_status_routes() {
     assert_eq!(st, 200, "{st0}");
     assert_eq!(st0["enabled"], true);
     assert_eq!(st0["thresholds"]["disk"]["high"], 85);
-    assert_eq!(st0["detected"]["gpu"], false);
+    assert!(st0["detected"]["gpu"].is_boolean());
     assert!(st0["metrics"].as_object().unwrap().contains_key("cpu_pct"));
 
     // Report high disk / critical CPU -> non-blocking warnings.
@@ -768,4 +768,429 @@ fn serve_exposes_csv_edl_ui_assets_and_status_over_http() {
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn audio_meters_use_real_media_and_fallback() {
+    use std::process::Command;
+    let tmp = std::env::temp_dir().join(format!("oc-audio-media-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let ffmpeg = std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
+    let tone = tmp.join("tone.wav");
+    let silence = tmp.join("silence.wav");
+    let st = Command::new(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000:duration=1", "-ac", "2", "-c:a", "pcm_s16le"])
+        .arg(&tone)
+        .status()
+        .expect("ffmpeg available");
+    assert!(st.success());
+    let st = Command::new(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "1", "-c:a", "pcm_s16le"])
+        .arg(&silence)
+        .status()
+        .expect("ffmpeg available");
+    assert!(st.success());
+
+    let mut e = CaptureEngine::new();
+    let tone_ch = e.add_channel("Tone Channel", "SDI 1", opencapture_core::TriggerKind::Manual, 0).unwrap();
+    let silent_ch = e.add_channel("Silence Channel", "SDI 2", opencapture_core::TriggerKind::Manual, 0).unwrap();
+    let fallback_ch = e.add_channel("Fallback Channel", "SDI 3", opencapture_core::TriggerKind::Manual, 0).unwrap();
+    let missing = tmp.join("does-not-exist.wav");
+    put(&mut e, &format!("/api/channels/{tone_ch}"), json!({"capture_out": tone.to_string_lossy()})).0;
+    put(&mut e, &format!("/api/channels/{silent_ch}"), json!({"capture_out": silence.to_string_lossy()})).0;
+    put(&mut e, &format!("/api/channels/{fallback_ch}"), json!({"capture_out": missing.to_string_lossy()})).0;
+    for id in [tone_ch, silent_ch, fallback_ch] {
+        let (st, out) = post(&mut e, &format!("/api/channels/{id}/record"), json!({}));
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["state"], "Recording");
+    }
+
+    // Tone media: analyzed levels are non-silent and reported as source "media".
+    let (st, p) = get(&mut e, &format!("/api/channels/{tone_ch}/preview?now=100"));
+    assert_eq!(st, 200, "{p}");
+    assert_eq!(p["audio"]["source"], "media");
+    assert_eq!(p["audio"]["media_path"], tone.to_string_lossy().as_ref());
+    let levels = p["audio"]["levels"].as_array().unwrap();
+    assert_eq!(levels.len(), 8);
+    assert!(levels.iter().all(|l| l["left"].as_u64().unwrap() > 20 && l["right"].as_u64().unwrap() > 20), "{levels:?}");
+    assert!(levels.iter().all(|l| l["peak"].as_u64().unwrap() <= 100));
+    // Cached repeat returns the same analysis for the unchanged file.
+    let (_, p_again) = get(&mut e, &format!("/api/channels/{tone_ch}/preview?now=200"));
+    assert_eq!(p_again["audio"]["levels"], p["audio"]["levels"]);
+    assert_eq!(p_again["audio"]["source"], "media");
+
+    // Silent media: analyzed as real media with zero levels.
+    let (st, p_silent) = get(&mut e, &format!("/api/channels/{silent_ch}/preview?now=100"));
+    assert_eq!(st, 200, "{p_silent}");
+    assert_eq!(p_silent["audio"]["source"], "media");
+    let silent_levels = p_silent["audio"]["levels"].as_array().unwrap();
+    assert!(silent_levels.iter().all(|l| l["left"] == 0 && l["right"] == 0 && l["peak"] == 0), "{silent_levels:?}");
+
+    // Missing media: deterministic generated fallback with non-silent Recording levels.
+    let (st, p_fallback) = get(&mut e, &format!("/api/channels/{fallback_ch}/preview?now=100"));
+    assert_eq!(st, 200, "{p_fallback}");
+    assert_eq!(p_fallback["audio"]["source"], "generated");
+    assert_eq!(p_fallback["audio"]["media_path"], Value::Null);
+    let fallback_levels = p_fallback["audio"]["levels"].as_array().unwrap();
+    assert!(fallback_levels.iter().all(|l| l["left"].as_u64().unwrap() >= 35), "{fallback_levels:?}");
+
+    // Muting zeroes levels while keeping the media source marker.
+    put(&mut e, &format!("/api/channels/{tone_ch}/options"), json!({"audio_muted": true})).0;
+    let (_, muted) = get(&mut e, &format!("/api/channels/{tone_ch}/preview?now=100"));
+    assert_eq!(muted["audio"]["source"], "media");
+    assert_eq!(muted["audio"]["muted"], true);
+    assert!(muted["audio"]["levels"].as_array().unwrap().iter().all(|l| l["left"] == 0 && l["right"] == 0));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn multi_tape_capture_waiting_for_tape_and_resume_flow() {
+    let mut e = CaptureEngine::new();
+    let (st, wf) = post(&mut e, "/api/workflows", json!({
+        "name": "Multi Tape Workflow", "source": "VTR 1", "trigger": "Manual", "actions": ["Tape"],
+        "outputs": [{"name": "Primary", "kind": "File", "template": "{base}.mxf"}]
+    }));
+    assert_eq!(st, 201, "{wf}");
+    let wf_id = wf["id"].as_u64().unwrap();
+    let (_, t1) = post(&mut e, "/api/tape/tapes", json!({"name": "Reel 1"}));
+    let (_, t2) = post(&mut e, "/api/tape/tapes", json!({"name": "Reel 2"}));
+    let t1_id = t1["id"].as_u64().unwrap();
+    let t2_id = t2["id"].as_u64().unwrap();
+    let (_, c1) = post(&mut e, "/api/tape/clips", json!({"tape_id": t1_id, "name": "R1 Clip", "mark_in": "00:00:00:00", "mark_out": "00:00:05:00"}));
+    let (_, c2) = post(&mut e, "/api/tape/clips", json!({"tape_id": t2_id, "name": "R2 Clip", "mark_in": "00:00:05:00", "mark_out": "00:00:10:00"}));
+    let c1_id = c1["id"].as_u64().unwrap();
+    let c2_id = c2["id"].as_u64().unwrap();
+
+    // Multi-tape requires clips from at least two tapes when multi_tape=true.
+    let (st, out) = post(&mut e, "/api/tape/capture/clips", json!({"tape_id": t1_id, "clip_ids": [c1_id], "multi_tape": true}));
+    assert_eq!(st, 400, "{out}");
+    // A single clip from a different tape is rejected for the requested tape context.
+    let (st, out) = post(&mut e, "/api/tape/capture/clips", json!({"tape_id": t1_id, "clip_ids": [c2_id]}));
+    assert_eq!(st, 400, "{out}");
+    assert!(out["error"].as_str().unwrap().contains("is not on tape"));
+    assert_eq!(post(&mut e, "/api/tape/capture/clips", json!({"tape_id": t1_id, "clip_ids": [c1_id, c2_id], "multi_tape": "yes"})).0, 400);
+
+    // Start multi-tape capture run: stage 0 recording, stage 1 pending.
+    let (st, started) = post(&mut e, "/api/tape/capture/clips", json!({
+        "tape_id": t1_id, "clip_ids": [c1_id, c2_id], "multi_tape": true, "workflow_id": wf_id,
+        "base_name": "MultiRun", "output_location": "/media/multi"
+    }));
+    assert_eq!(st, 200, "{started}");
+    assert_eq!(started["multi_tape"], true);
+    assert_eq!(started["action"], "capture_clips");
+    let run_id = started["run_id"].as_u64().unwrap();
+    let cid = started["channel_id"].as_u64().unwrap();
+    let jid = started["job_id"].as_u64().unwrap();
+    assert_eq!(started["state"], "Recording");
+    assert_eq!(started["job_state"], "Recording");
+    assert_eq!(started["stages"].as_array().unwrap().len(), 2);
+    assert_eq!(started["stages"][0]["status"], "recording");
+    assert_eq!(started["stages"][1]["status"], "pending");
+    assert_eq!(started["stages"][0]["tape_name"], "Reel 1");
+    assert_eq!(started["stages"][1]["tape_name"], "Reel 2");
+    // Stage 0 clip is captured now; stage 1 clip is not yet captured.
+    let (_, clips_after_start) = get(&mut e, "/api/tape/clips");
+    let find_clip = |clips: &Value, id: u64| clips["clips"].as_array().unwrap().iter().find(|c| c["id"] == id).cloned().unwrap();
+    let c1_now = find_clip(&clips_after_start, c1_id);
+    let c2_now = find_clip(&clips_after_start, c2_id);
+    assert_eq!(c1_now["captured"], true);
+    assert_eq!(c1_now["metadata"]["run_id"], run_id.to_string());
+    assert_eq!(c1_now["metadata"]["stage_index"], "0");
+    assert_eq!(c1_now["output_location"], "/media/multi");
+    assert_eq!(c2_now["captured"], false);
+
+    // Runs list exposes the active recording run.
+    let (st, runs) = get(&mut e, "/api/tape/capture/runs");
+    assert_eq!(st, 200, "{runs}");
+    assert_eq!(runs["count"], 1);
+    assert_eq!(runs["active"]["id"], run_id);
+    assert_eq!(runs["waiting"], Value::Null);
+
+    // Advance stage 0 -> WaitingForTape state + prompt for Reel 2.
+    let (st, adv) = post(&mut e, &format!("/api/tape/capture/run/{run_id}/advance"), json!({}));
+    assert_eq!(st, 200, "{adv}");
+    assert_eq!(adv["status"], "waiting_for_tape");
+    assert_eq!(adv["next_tape"], "Reel 2");
+    assert_eq!(adv["next_tape_id"], t2_id);
+    assert_eq!(adv["prompt"], "Insert tape \"Reel 2\" and press Resume");
+    assert_eq!(adv["channel_state"], "WaitingForTape");
+    assert_eq!(adv["job_state"], "WaitingForTape");
+    assert_eq!(adv["run"]["current"], 1);
+    assert_eq!(adv["run"]["stages"][0]["status"], "captured");
+    assert_eq!(get(&mut e, &format!("/api/channels/{cid}")).1["state"], "WaitingForTape");
+    assert_eq!(get(&mut e, &format!("/api/channels/{cid}/preview?now=100")).1["state_word"], "Waiting for Tape");
+    let jobs = get(&mut e, "/api/jobs?action=Tape").1;
+    let job = jobs["jobs"].as_array().unwrap().iter().find(|j| j["id"] == jid).unwrap();
+    assert_eq!(job["state"], "WaitingForTape");
+    let (_, runs2) = get(&mut e, "/api/tape/capture/runs");
+    assert_eq!(runs2["waiting"]["id"], run_id);
+    assert_eq!(runs2["waiting"]["next_tape"], "Reel 2");
+    assert_eq!(runs2["active"], Value::Null);
+    // Advancing while waiting is rejected.
+    assert_eq!(post(&mut e, &format!("/api/tape/capture/run/{run_id}/advance"), json!({})).0, 409);
+
+    // Resume with the next tape: channel/job return to Recording and stage 1 clip is marked captured.
+    let (st, resumed) = post(&mut e, &format!("/api/tape/capture/run/{run_id}/resume"), json!({}));
+    assert_eq!(st, 200, "{resumed}");
+    assert_eq!(resumed["status"], "recording");
+    assert_eq!(resumed["resumed"], 1);
+    assert_eq!(resumed["stage_index"], 1);
+    assert_eq!(resumed["tape_name"], "Reel 2");
+    assert_eq!(resumed["channel_state"], "Recording");
+    assert_eq!(resumed["job_state"], "Recording");
+    assert_eq!(resumed["clips"][0]["captured"], true);
+    assert_eq!(resumed["clips"][0]["metadata"]["run_id"], run_id.to_string());
+    assert_eq!(resumed["clips"][0]["metadata"]["stage_index"], "1");
+    assert_eq!(get(&mut e, &format!("/api/channels/{cid}")).1["state"], "Recording");
+    assert_eq!(post(&mut e, &format!("/api/tape/capture/run/{run_id}/resume"), json!({})).0, 409);
+    // The generic channel action also resumes WaitingForTape channels (tested separately below).
+
+    // Advance final stage -> run complete, channel reset to Waiting, job Complete.
+    let (st, done) = post(&mut e, &format!("/api/tape/capture/run/{run_id}/advance"), json!({}));
+    assert_eq!(st, 200, "{done}");
+    assert_eq!(done["status"], "complete");
+    assert_eq!(done["channel_state"], "Waiting");
+    assert_eq!(done["job_state"], "Complete");
+    assert_eq!(done["next_tape"], Value::Null);
+    assert_eq!(done["run"]["status"], "complete");
+    let jobs = get(&mut e, "/api/jobs?action=Tape").1;
+    let job = jobs["jobs"].as_array().unwrap().iter().find(|j| j["id"] == jid).unwrap();
+    assert_eq!(job["state"], "Complete");
+    let (_, runs3) = get(&mut e, "/api/tape/capture/runs");
+    assert_eq!(runs3["waiting"], Value::Null);
+    assert_eq!(runs3["active"], Value::Null);
+    assert_eq!(post(&mut e, &format!("/api/tape/capture/run/{run_id}/advance"), json!({})).0, 409);
+    assert_eq!(post(&mut e, &format!("/api/tape/capture/run/{run_id}/resume"), json!({})).0, 409);
+    assert_eq!(post(&mut e, "/api/tape/capture/run/999/advance", json!({})).0, 404);
+    assert_eq!(post(&mut e, "/api/tape/capture/run/abc/advance", json!({})).0, 400);
+    assert_eq!(post(&mut e, &format!("/api/tape/capture/run/{run_id}/bogus"), json!({})).0, 404);
+
+    // Implicit multi-tape (selected clip_ids spanning tapes without explicit multi_tape flag)
+    // and the channel `resume` action.
+    let (st, auto) = post(&mut e, "/api/tape/capture/clips", json!({"tape_id": t1_id, "clip_ids": [c1_id, c2_id]}));
+    assert_eq!(st, 200, "{auto}");
+    assert_eq!(auto["multi_tape"], true);
+    let run2 = auto["run_id"].as_u64().unwrap();
+    assert_eq!(auto["stages"][0]["tape_name"], "Reel 1");
+    assert_eq!(auto["stages"][1]["tape_name"], "Reel 2");
+    let (_, adv2) = post(&mut e, &format!("/api/tape/capture/run/{run2}/advance"), json!({}));
+    assert_eq!(adv2["status"], "waiting_for_tape");
+    let cid2 = auto["channel_id"].as_u64().unwrap();
+    let (st, ch_resume) = post(&mut e, &format!("/api/channels/{cid2}/resume"), json!({}));
+    assert_eq!(st, 200, "{ch_resume}");
+    assert_eq!(ch_resume["state"], "Recording");
+    let (st, done2) = post(&mut e, &format!("/api/tape/capture/run/{run2}/advance"), json!({}));
+    assert_eq!(st, 200, "{done2}");
+    assert_eq!(done2["status"], "complete");
+    assert_eq!(done2["run"]["resumes"], 1);
+}
+
+#[test]
+fn group_probe_reports_cached_online_and_offline_chiclets() {
+    use std::net::TcpListener;
+    let mut e = CaptureEngine::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (st, g) = post(&mut e, "/api/groups", json!({"name": "Probe Group", "address": "127.0.0.1", "port": port}));
+    assert_eq!(st, 201, "{g}");
+    let gid = g["id"].as_u64().unwrap();
+    // Without a probe the connection stays "Configured" (not probed yet).
+    let (_, detail0) = get(&mut e, &format!("/api/groups/{gid}"));
+    assert_eq!(detail0["details"]["connection"]["chiclet"], "Configured");
+    assert_eq!(detail0["details"]["connection"]["status"], "Not Probed");
+    assert_eq!(detail0["details"]["connection"]["probe"], Value::Null);
+
+    // Active probe against the local listening socket -> Online with latency.
+    let (st, probe) = post(&mut e, &format!("/api/groups/{gid}/probe"), json!({}));
+    assert_eq!(st, 200, "{probe}");
+    assert_eq!(probe["ok"], true);
+    assert_eq!(probe["probe"]["reachable"], true);
+    assert_eq!(probe["probe"]["status"], "online");
+    assert!(probe["probe"]["latency_ms"].is_u64());
+    assert_eq!(probe["probe"]["target"], format!("127.0.0.1:{port}"));
+    assert_eq!(probe["probe"]["method"], "tcp");
+    assert_eq!(probe["details"]["connection"]["chiclet"], "Online");
+    assert_eq!(probe["details"]["connection"]["status"], "online");
+    assert_eq!(probe["details"]["connection"]["reachable"], true);
+    // Cached result is returned by GET group details and reflected in the chiclet.
+    let (_, detail1) = get(&mut e, &format!("/api/groups/{gid}"));
+    assert_eq!(detail1["details"]["connection"]["chiclet"], "Online");
+    assert_eq!(detail1["details"]["connection"]["probe"]["status"], "online");
+
+    // Invalid timeout values are rejected.
+    assert_eq!(post(&mut e, &format!("/api/groups/{gid}/probe"), json!({"timeout_ms": 10})).0, 400);
+    assert_eq!(post(&mut e, &format!("/api/groups/{gid}/probe"), json!({"timeout_ms": "fast"})).0, 400);
+    assert_eq!(post(&mut e, &format!("/api/groups/{gid}/probe"), json!([])).0, 400);
+    // Explicit bounded timeout accepted.
+    let (st, ok_probe) = post(&mut e, &format!("/api/groups/{gid}/probe"), json!({"timeout_ms": 200}));
+    assert_eq!(st, 200, "{ok_probe}");
+    assert_eq!(ok_probe["probe"]["reachable"], true);
+
+    // Closed local port -> Offline without hanging.
+    drop(listener);
+    let started = std::time::Instant::now();
+    let (st, off) = post(&mut e, &format!("/api/groups/{gid}/probe"), json!({"timeout_ms": 300}));
+    assert_eq!(st, 200, "{off}");
+    assert!(started.elapsed().as_millis() < 1500, "probe must stay bounded");
+    assert_eq!(off["probe"]["reachable"], false);
+    assert_eq!(off["probe"]["status"], "offline");
+    assert_eq!(off["probe"]["latency_ms"], Value::Null);
+    assert!(off["probe"]["error"].is_string());
+    assert_eq!(off["details"]["connection"]["chiclet"], "Offline");
+    assert_eq!(get(&mut e, &format!("/api/groups/{gid}")).1["details"]["connection"]["chiclet"], "Offline");
+
+    // Changing address/port invalidates the cached probe.
+    let (st, upd) = put(&mut e, &format!("/api/groups/{gid}"), json!({"port": port.wrapping_add(1).max(1).min(65535)}));
+    assert_eq!(st, 200, "{upd}");
+    let (_, detail2) = get(&mut e, &format!("/api/groups/{gid}"));
+    assert_eq!(detail2["details"]["connection"]["chiclet"], "Configured");
+    assert_eq!(detail2["details"]["connection"]["probe"], Value::Null);
+
+    // Unknown group -> 404; deleted group removes probe state.
+    assert_eq!(post(&mut e, "/api/groups/999/probe", json!({})).0, 404);
+    assert_eq!(route(&mut e, "DELETE", &format!("/api/groups/{gid}")).0, 200);
+    assert_eq!(post(&mut e, &format!("/api/groups/{gid}/probe"), json!({})).0, 404);
+}
+
+#[test]
+fn action_editor_workflow_docs_filename_preview_and_tertiary_outputs() {
+    let mut e = CaptureEngine::new();
+    let doc = json!({
+        "name": "Editor Capture", "source": "SDI 1", "trigger": "Manual", "actions": ["Capture"],
+        "channel_group": "Studio A", "labels": ["Operator", "Segment"],
+        "program": {
+            "cue_mode": "Enabled", "auto_recue": false, "time_shift_secs": 4,
+            "timecode_override_enable": true, "timecode_override": "01:00:00:00",
+            "ignore_lost_frames": true, "delete_files_on_failure": true,
+            "enforce_required_labels": true, "create_708_caption_data": false,
+            "process_stagger_secs": 2, "restrict_input": true, "frame_type": "1080i",
+            "frame_rate": "25", "warning_only": true, "enable_labels": true,
+            "generate_variables": ["Workflow Name", "Primary Filename", "Start Timecode"]
+        },
+        "generate_variables": ["Is Output Stitched", "Primary Configuration", "Workflow Name"],
+        "outputs": [
+            {"name": "Primary", "kind": "Mimir", "template": "{workflow} - {source}_{date}_{time}_{mmm}",
+             "location": "/media/primary", "config_name": "Mimir Main", "container": "mimir",
+             "video_codec": "h264", "audio_codec": "aac",
+             "mimir": {"segment_duration_secs": 4, "gops_per_segment": 2, "highres_bitrate": "10M",
+                       "webproxy_bitrate": "1500k", "webproxy_width": 640, "webproxy_height": 360,
+                       "audio_bitrate": "192k", "audio_channels": 4, "audio_mapping": "stereo",
+                       "jpeg_quality": 72}},
+            {"name": "Secondary", "kind": "SRT", "template": "{var:reel}", "location": "/media/secondary",
+             "srt": {"server": "192.0.2.10:9000", "mode": "Rendezvous", "password": "0123456789ab", "timeout_secs": 15}},
+            {"name": "Tertiary", "kind": "File", "template": "{base}.ts", "location": "\\\\nas\\tertiary",
+             "container": "ts", "video_codec": "mpeg2video", "audio_codec": "mp2"}
+        ],
+        "tape_action": {
+            "ignore_lost_frames": true, "pre_roll_secs": 5, "post_roll_secs": 1,
+            "timecode_override_enable": true, "timecode_override": "01:00:00:00",
+            "discontinuity_threshold": 4, "discontinuity_cooldown_enabled": true,
+            "discontinuity_cooldown_secs": 20, "create_new_file_on_discontinuity": true,
+            "abort_on_discontinuity": false, "ignore_frames_when_servo_not_locked": true,
+            "create_new_file_when_servo_relocks": true, "use_duration_over_markout": true,
+            "treat_input_as_progressive": true, "rs422_timecode_delay": 2, "rewind_tape": true,
+            "stitch_clips": true, "stitch_clip_base_name": "StitchedClip", "stitch_behavior": "Direct Convert",
+            "allow_secondary_output_disabled": true, "disable_tape_reel_name": true,
+            "ignore_discontinuity": true, "stop_at_end_of_tape": false
+        },
+        "burn_in": {
+            "enable": true, "x_position": 100, "y_position": 200, "font_size": 32,
+            "text_color": "White", "background_color": "Black", "transparency": 0.5
+        },
+        "output_configurations": [
+            {"name": "MP4 Main", "container": "mp4", "video_codec": "h264", "audio_codec": "aac"},
+            {"name": "TS Proxy", "container": "ts", "video_codec": "mpeg2video", "audio_codec": "mp2"}
+        ]
+    });
+    let (st, created) = post(&mut e, "/api/workflows", doc.clone());
+    assert_eq!(st, 201, "{created}");
+    let wid = created["id"].as_u64().unwrap();
+    let wf = &created["workflow"];
+    assert_eq!(wf["outputs"].as_array().unwrap().len(), 3);
+    assert_eq!(wf["outputs"][0]["mimir"]["jpeg_quality"], 72);
+    assert_eq!(wf["outputs"][0]["mimir"]["highres_bitrate"], "10M");
+    assert_eq!(wf["outputs"][1]["srt"]["mode"], "Rendezvous");
+    assert_eq!(wf["outputs"][1]["srt"]["server"], "192.0.2.10:9000");
+    assert_eq!(wf["outputs"][2]["name"], "Tertiary");
+    assert_eq!(wf["outputs"][2]["location"], "\\\\nas\\tertiary");
+    assert_eq!(wf["program"]["cue_mode"], "Enabled");
+    assert_eq!(wf["program"]["frame_type"], "1080i");
+    assert_eq!(wf["burn_in"]["transparency"], 0.5);
+    assert_eq!(wf["burn_in"]["x_position"], 100);
+    assert_eq!(wf["tape_action"].as_object().unwrap().len(), 23);
+    assert_eq!(wf["tape_action"]["pre_roll_secs"], 5);
+    assert_eq!(wf["output_configurations"].as_array().unwrap().len(), 2);
+    assert_eq!(wf["channel_group"], "Studio A");
+    assert_eq!(wf["labels"], json!(["Operator", "Segment"]));
+    assert_eq!(wf["generate_variables"].as_array().unwrap().len(), 3);
+
+    // GET returns the same persisted document; PUT updates it.
+    let (st, got) = get(&mut e, &format!("/api/workflows/{wid}"));
+    assert_eq!(st, 200);
+    assert_eq!(&got, wf);
+    let mut edited = doc.clone();
+    edited["tape_action"]["pre_roll_secs"] = json!(9);
+    edited["outputs"][2]["template"] = json!("{base}_{date}.ts");
+    let (st, updated) = put(&mut e, &format!("/api/workflows/{wid}"), edited);
+    assert_eq!(st, 200, "{updated}");
+    assert_eq!(updated["workflow"]["tape_action"]["pre_roll_secs"], 9);
+    assert_eq!(updated["workflow"]["outputs"][2]["template"], "{base}_{date}.ts");
+
+    // Invalid workflow documents are rejected via the HTTP API.
+    for mut bad in [
+        { let mut d = doc.clone(); d["outputs"][0]["mimir"]["jpeg_quality"] = json!(101); d },
+        { let mut d = doc.clone(); d["outputs"][1]["srt"]["password"] = json!("short"); d },
+        { let mut d = doc.clone(); d["outputs"][2]["template"] = json!("{nope}"); d },
+        { let mut d = doc.clone(); d["tape_action"]["rs422_timecode_delay"] = json!(4); d },
+        { let mut d = doc.clone(); d["burn_in"]["font_size"] = json!(121); d },
+        { let mut d = doc.clone(); d["program"]["generate_variables"] = json!(["Nope"]); d },
+    ] {
+        bad["name"] = json!(format!("Bad Editor {}", bad["name"].as_str().unwrap_or("x")));
+        let (st, out) = post(&mut e, "/api/workflows", bad);
+        assert_eq!(st, 400, "{out}");
+    }
+
+    // Run creates the channel named after the workflow; preview exposes Tertiary output.
+    let (st, run) = post(&mut e, &format!("/api/workflows/{wid}/run"), json!({"base_name": "EditorTake"}));
+    assert_eq!(st, 200, "{run}");
+    let cid = run["channel_id"].as_u64().unwrap();
+    let (_, p) = get(&mut e, &format!("/api/channels/{cid}/preview?now=100"));
+    assert_eq!(p["outputs"]["primary"]["kind"], "Mimir");
+    assert_eq!(p["outputs"]["primary"]["mimir"]["jpeg_quality"], 72);
+    assert_eq!(p["outputs"]["secondary"]["kind"], "SRT");
+    assert_eq!(p["outputs"]["secondary"]["srt"]["mode"], "Rendezvous");
+    assert_eq!(p["outputs"]["tertiary"]["configured"], true);
+    assert_eq!(p["outputs"]["tertiary"]["kind"], "File");
+    assert_eq!(p["outputs"]["tertiary"]["location"], "\\\\nas\\tertiary");
+
+    // Filename token catalog + deterministic preview endpoint.
+    let (st, tokens) = get(&mut e, "/api/filename/tokens");
+    assert_eq!(st, 200, "{tokens}");
+    assert_eq!(tokens["tokens"].as_array().unwrap().len(), 9);
+    assert!(tokens["tokens"].as_array().unwrap().iter().any(|t| t["token"] == "{mmm}" && t["label"] == "Milliseconds"));
+    let (st, preview) = post(&mut e, "/api/filename/preview", json!({
+        "pattern": "{workflow} - {source}_{date}_{time}_{mmm}_{var:reel}_{index}",
+        "base_name": "Take 1", "workflow_name": "Editor Capture", "source_name": "SDI 1",
+        "variables": {"reel": "Reel7", "index": "4"}, "epoch_ms": 1_797_642_123_456u64
+    }));
+    assert_eq!(st, 200, "{preview}");
+    assert_eq!(preview["filename"], "Editor Capture - SDI 1_20261219_010203_456_Reel7_4");
+    let (st, preview2) = post(&mut e, "/api/filename/preview", json!({"pattern": "{base}.{index}", "base_name": "Base", "epoch_ms": 0}));
+    assert_eq!(st, 200, "{preview2}");
+    assert_eq!(preview2["filename"], "Base.0");
+    for bad in [
+        json!({}),
+        json!({"pattern": 5}),
+        json!({"pattern": "{unknown}"}),
+        json!({"pattern": "bad/name"}),
+        json!({"pattern": "{var:reel}", "variables": {"reel": "a/b"}}),
+        json!({"pattern": "{base}", "base_name": 5}),
+        json!({"pattern": "{base}", "variables": "nope"}),
+        json!({"pattern": "{base}", "variables": {"x": 5}}),
+        json!({"pattern": "{base}", "epoch_ms": -1}),
+    ] {
+        let (st, out) = post(&mut e, "/api/filename/preview", bad.clone());
+        assert_eq!(st, 400, "{bad} -> {out}");
+    }
 }

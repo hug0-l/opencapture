@@ -461,11 +461,17 @@ fn openapi_advertises_all_runtime_wired_routes() {
     let mut e = CaptureEngine::new();
     let (st, doc) = route(&mut e, "GET", "/api/openapi.json");
     assert_eq!(st, 200);
-    assert_eq!(doc["paths"].as_object().unwrap().len(), 70);
+    assert_eq!(doc["paths"].as_object().unwrap().len(), 76);
     let expected: &[(&str, &[&str])] = &[
         ("/api/channels/{id}/options", &["put"]),
         ("/api/channels/{id}/preview", &["get"]),
         ("/api/channels/gang", &["post"]),
+        ("/api/filename/tokens", &["get"]),
+        ("/api/filename/preview", &["post"]),
+        ("/api/tape/capture/runs", &["get"]),
+        ("/api/tape/capture/run/{id}/advance", &["post"]),
+        ("/api/tape/capture/run/{id}/resume", &["post"]),
+        ("/api/groups/{id}/probe", &["post"]),
         ("/api/groups/{id}", &["get", "put", "delete"]),
         ("/api/groups/export", &["get"]),
         ("/api/groups/import", &["post"]),

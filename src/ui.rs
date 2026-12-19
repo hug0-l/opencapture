@@ -285,6 +285,42 @@ mod tests {
             assert!(APP_JS.contains(token), "Tape Capture JS missing {token}");
         }
 
+        // Follow-up depth: real audio source chip, action editor tabs/outputs/tape settings,
+        // multi-tape resume prompt and active group connection probing.
+        for id in [
+            "action-editor", "action-editor-workflow", "action-editor-name", "action-editor-action",
+            "action-editor-tabs", "action-editor-save", "ae-program-source", "ae-cue-mode",
+            "ae-trigger-kind", "ae-stitch-base", "ae-burn-enable", "ae-burn-transparency",
+            "ae-labels", "ae-program-vars", "ae-tape-vars", "tape-resume-prompt",
+            "tape-resume-text", "btn-tape-resume", "btn-tape-advance-run", "tape-multi-tape",
+            "tape-multi-tape-note",
+        ] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "follow-up UI missing control {id}");
+        }
+        for label in [
+            "Action Editor", "Tertiary Output", "Primary Output", "Secondary Output",
+            "Tape Action Settings (23)", "Pre-Roll Duration", "Post-Roll Duration",
+            "Discontinuity Threshold", "RS422 Time Code Delay", "Stitch Clip Base Name",
+            "Stitch Behavior", "Time Code Burn-in Filter", "Timecode Transparency",
+            "Multi-tape capture", "WaitingForTape", "Discontinuity Cooldown", "Rewind Tape",
+            "Stitch Clips", "Disable Tape Reel Name",
+        ] {
+            assert!(INDEX_HTML.contains(label), "follow-up Action Editor/Tape UI missing label {label}");
+        }
+        for token in [
+            "Filename Pattern", "Base Name", "Workflow Name", "Source Name", "Variable",
+            "Date", "Time", "mmm", "Segment Duration", "Gops Per Segment", "Highres Bitrate",
+            "Webproxy Bitrate", "Audio Bitrate", "Audio Channels", "Audio Mapping",
+            "JPEG Quality", "SRT Output Mode", "Server", "Password", "Caller", "Listener",
+            "Rendezvous", "'/api/filename/tokens'", "'/api/filename/preview'",
+            "'/api/tape/capture/runs'", "waiting_for_tape", "multi_tape", "'/probe'",
+            "Probe Connection", "group-probe-btn", "Audio source", "audio.media_path",
+            "renderTapeResumePrompt", "runTapeAction", "loadWorkflowIntoActionEditor",
+            "refreshOutputPatternPreview", "buildOutputEditor",
+        ] {
+            assert!(APP_JS.contains(token), "follow-up console JS missing {token}");
+        }
+
         // Group Portal details, users CRUD, export/import.
         for id in [
             "group-detail", "groups-export-btn", "groups-import-btn", "group-import-dialog",

@@ -1,4 +1,4 @@
-//! Console UI domain state and logic for OpenCapture Capture:
+﻿//! Console UI domain state and logic for OpenCapture Capture:
 //! - per-channel options (Gang toggle, Timecode Source, Labels, Variables, output defaults,
 //!   audio pair/mute, Disable Cue) with validation;
 //! - generated channel preview payloads (timecode, 8 audio pairs, video/audio details, state);
@@ -6,6 +6,11 @@
 //!   stitch order, CSV EDL import/export;
 //! - persisted resource report state used by Notification Settings warnings.
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -23,6 +28,113 @@ pub const AUDIO_PAIRS: u8 = 8;
 pub const TIMECODE_SOURCES: [&str; 5] = ["Source", "Computer Clock", "None", "Analog LTC", "RS422"];
 /// Default stitched output timecode when no override is configured.
 pub const DEFAULT_STITCH_TIMECODE: &str = "01:00:00;00";
+/// Bounded audio sampling: at most 1 s of 48 kHz stereo s16le PCM, process timeout 2.5 s.
+const AUDIO_SAMPLE_RATE: u32 = 48_000;
+const AUDIO_SAMPLE_SECS: u32 = 1;
+const AUDIO_MAX_BYTES: usize = (AUDIO_SAMPLE_RATE as usize) * 2 * 2 * (AUDIO_SAMPLE_SECS as usize);
+const AUDIO_PROCESS_TIMEOUT_MS: u64 = 2_500;
+
+/// Audio readings derived from a real media file through bounded ffmpeg decoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaAudio {
+    /// 8 stereo pair readings (left, right) in 0..=100 meter units.
+    pub pairs: Vec<(u64, u64)>,
+    pub path: String,
+}
+
+#[derive(Clone, Debug)]
+struct AudioCacheEntry {
+    key: (String, u64, u64),
+    levels: Option<Vec<(u64, u64)>>,
+}
+
+/// Cached bounded TCP peer probe result for Group Portal connection chiclets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupProbe {
+    pub reachable: bool,
+    pub status: String,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+    pub target: String,
+    pub port: u16,
+    pub method: String,
+    pub probed_at_epoch: u64,
+}
+
+impl GroupProbe {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "reachable": self.reachable,
+            "status": self.status,
+            "latency_ms": self.latency_ms,
+            "error": self.error,
+            "target": self.target,
+            "port": self.port,
+            "method": self.method,
+            "probed_at_epoch": self.probed_at_epoch,
+        })
+    }
+}
+
+/// One tape stage of a multi-tape capture run (prompt/resume flow).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TapeCaptureStage {
+    pub tape_id: u32,
+    pub tape_name: String,
+    pub clip_ids: Vec<u32>,
+    pub status: String,
+}
+
+/// Multi-tape capture run: starts stage 0, waits for the next tape at each boundary,
+/// and resumes the same channel/job when the operator presses Resume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TapeCaptureRun {
+    pub id: u64,
+    pub workflow_id: u32,
+    pub channel_id: u32,
+    pub job_id: u64,
+    pub base_name: String,
+    pub output_location: Option<String>,
+    pub stages: Vec<TapeCaptureStage>,
+    /// Index of the current stage while recording; index of the next stage while waiting.
+    pub current: usize,
+    pub status: String,
+    pub resumes: u32,
+}
+
+impl TapeCaptureRun {
+    pub fn to_json(&self) -> Value {
+        let current_tape = self.stages.get(self.current).map(|s| s.tape_name.clone());
+        let next_tape = if self.status == "waiting_for_tape" {
+            self.stages.get(self.current).map(|s| s.tape_name.clone())
+        } else if self.status == "recording" {
+            self.stages.get(self.current + 1).map(|s| s.tape_name.clone())
+        } else {
+            None
+        };
+        let stages: Vec<Value> = self.stages.iter().map(|s| json!({
+            "tape_id": s.tape_id,
+            "tape_name": s.tape_name,
+            "clip_ids": s.clip_ids,
+            "status": s.status,
+        })).collect();
+        json!({
+            "id": self.id,
+            "workflow_id": self.workflow_id,
+            "channel_id": self.channel_id,
+            "job_id": self.job_id,
+            "base_name": self.base_name,
+            "output_location": self.output_location,
+            "stages": stages,
+            "stage_count": self.stages.len(),
+            "current": self.current,
+            "current_tape": current_tape,
+            "next_tape": next_tape,
+            "status": self.status,
+            "resumes": self.resumes,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimecodeSource {
@@ -195,6 +307,7 @@ pub fn state_word(c: &Channel) -> &'static str {
             TriggerKind::CalDav => "Awaiting...",
             _ => "Ready",
         },
+        ChannelState::WaitingForTape => "Waiting for Tape",
         other => other.as_str(),
     }
 }
@@ -227,14 +340,10 @@ pub fn timecode_for(source: TimecodeSource, channel_id: u32, now_epoch: f64) -> 
     }
 }
 
-/// Deterministic visual audio levels (0..=100) for the 8 stereo pairs. Recording channels
-/// show moving levels; Pending decays; other states are silent. A muted channel is all zero.
-pub fn audio_levels(state: ChannelState, muted: bool, active_pair: u8, seed: u32, now_ms: u64) -> Vec<Value> {
+fn generated_pair_levels(state: ChannelState, active_pair: u8, seed: u32, now_ms: u64) -> Vec<(u64, u64)> {
     let mut out = Vec::with_capacity(AUDIO_PAIRS as usize);
     for pair in 1..=AUDIO_PAIRS {
-        let (mut left, mut right) = if muted {
-            (0u64, 0u64)
-        } else {
+        let (mut left, mut right) = {
             let t = now_ms / 150;
             match state {
                 ChannelState::Recording => {
@@ -250,21 +359,182 @@ pub fn audio_levels(state: ChannelState, muted: bool, active_pair: u8, seed: u32
                 _ => (0, 0),
             }
         };
-        if !muted && state == ChannelState::Recording && pair == active_pair {
+        if state == ChannelState::Recording && pair == active_pair {
             left = (left + 10).min(100);
             right = (right + 10).min(100);
         }
-        let peak = left.max(right);
+        out.push((left, right));
+    }
+    out
+}
+
+/// Format 8 stereo pair readings as meter JSON entries.
+pub fn audio_levels_json(pairs: &[(u64, u64)], active_pair: u8) -> Vec<Value> {
+    let mut out = Vec::with_capacity(AUDIO_PAIRS as usize);
+    for pair in 1..=AUDIO_PAIRS {
+        let (left, right) = pairs.get((pair - 1) as usize).copied().unwrap_or((0, 0));
         out.push(json!({
             "pair": pair,
             "label": format!("Pair {pair}"),
             "left": left,
             "right": right,
-            "peak": peak,
+            "peak": left.max(right),
             "active": pair == active_pair,
         }));
     }
     out
+}
+
+/// Deterministic visual audio levels (0..=100) for the 8 stereo pairs, used only when no
+/// real media file can be analyzed. Recording channels show moving levels; Pending decays;
+/// other states are silent. A muted channel is all zero.
+pub fn audio_levels(state: ChannelState, muted: bool, active_pair: u8, seed: u32, now_ms: u64) -> Vec<Value> {
+    let pairs = if muted {
+        vec![(0u64, 0u64); AUDIO_PAIRS as usize]
+    } else {
+        generated_pair_levels(state, active_pair, seed, now_ms)
+    };
+    audio_levels_json(&pairs, active_pair)
+}
+
+/// Channel output media path: the channel's `capture_out` when set, otherwise the default
+/// `data/captures/channel-<id>.ts` ingest target.
+pub fn channel_media_path(c: &Channel) -> PathBuf {
+    match c.capture_out.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from("data").join("captures").join(format!("channel-{}.ts", c.id)),
+    }
+}
+
+fn local_capture_input(c: &Channel) -> Option<PathBuf> {
+    let raw = c.capture_input.as_deref()?.trim();
+    if raw.is_empty() || raw.starts_with("lavfi:") || raw.contains("://") {
+        return None;
+    }
+    Some(PathBuf::from(raw))
+}
+
+fn analyze_media_file(path: &Path) -> Result<Vec<(u64, u64)>, String> {
+    let ffmpeg = std::env::var("FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
+    let mut child = Command::new(&ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-t", "1", "-i"])
+        .arg(path)
+        .args([
+            "-vn", "-ac", "2", "-ar", &AUDIO_SAMPLE_RATE.to_string(), "-f", "s16le", "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+    let stdout = child.stdout.take().ok_or_else(|| "ffmpeg stdout unavailable".to_string())?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(AUDIO_MAX_BYTES.min(128 * 1024));
+        let mut limited = stdout.take((AUDIO_MAX_BYTES + 2) as u64);
+        let _ = limited.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_millis(AUDIO_PROCESS_TIMEOUT_MS);
+    let mut status = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                status = Some(st);
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    let bytes = reader.join().unwrap_or_default();
+    if let Some(st) = status {
+        if !st.success() {
+            return Err("ffmpeg audio decode failed".into());
+        }
+    }
+    let usable = bytes.len() - (bytes.len() % 4);
+    let frames = usable / 4;
+    if frames == 0 {
+        return Err("no audio samples decoded".into());
+    }
+    let mut pairs = Vec::with_capacity(AUDIO_PAIRS as usize);
+    for seg in 0..AUDIO_PAIRS as usize {
+        let start = seg * frames / AUDIO_PAIRS as usize;
+        let end = (seg + 1) * frames / AUDIO_PAIRS as usize;
+        let mut sum_l = 0.0f64;
+        let mut sum_r = 0.0f64;
+        let count = end.saturating_sub(start).max(1);
+        for f in start..end {
+            let off = f * 4;
+            if off + 4 > bytes.len() {
+                break;
+            }
+            let l = i16::from_le_bytes([bytes[off], bytes[off + 1]]) as f64 / 32768.0;
+            let r = i16::from_le_bytes([bytes[off + 2], bytes[off + 3]]) as f64 / 32768.0;
+            sum_l += l * l;
+            sum_r += r * r;
+        }
+        let rms_db = |sum: f64| -> f64 {
+            let rms = (sum / count as f64).sqrt();
+            if rms <= 1e-9 { -120.0 } else { 20.0 * rms.log10() }
+        };
+        let meter = |db: f64| -> u64 {
+            if db <= -60.0 { 0 } else { (((db + 60.0) / 60.0) * 100.0).clamp(0.0, 100.0).round() as u64 }
+        };
+        let l = meter(rms_db(sum_l));
+        let r = meter(rms_db(sum_r));
+        pairs.push((l, r));
+    }
+    Ok(pairs)
+}
+
+impl ConsoleState {
+    /// Analyze actual channel media (capture output or a local capture input file) with a
+    /// bounded ffmpeg decode, caching by path/size/mtime per channel. Returns `None` when no
+    /// readable media with audio exists so callers fall back to generated state levels.
+    pub fn channel_media_audio(&mut self, c: &Channel, _now_epoch: f64) -> Option<MediaAudio> {
+        let mut candidates: Vec<PathBuf> = vec![channel_media_path(c)];
+        if let Some(input) = local_capture_input(c) {
+            if !candidates.contains(&input) {
+                candidates.push(input);
+            }
+        }
+        for path in candidates {
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) if m.is_file() && m.len() > 0 => m,
+                _ => continue,
+            };
+            let size = meta.len();
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs().saturating_mul(1_000_000_000).saturating_add(u64::from(d.subsec_nanos())))
+                .unwrap_or(0);
+            let key = (path.display().to_string(), size, mtime_ns);
+            if let Some(entry) = self.audio_cache.get(&c.id) {
+                if entry.key == key {
+                    if let Some(levels) = &entry.levels {
+                        return Some(MediaAudio { pairs: levels.clone(), path: entry.key.0.clone() });
+                    }
+                    continue;
+                }
+            }
+            let analyzed = analyze_media_file(&path).ok();
+            self.audio_cache.insert(c.id, AudioCacheEntry { key: key.clone(), levels: analyzed.clone() });
+            if let Some(levels) = analyzed {
+                return Some(MediaAudio { pairs: levels, path: key.0 });
+            }
+        }
+        None
+    }
 }
 
 fn parse_capture_format(input: Option<&str>) -> (u32, u32, u32) {
@@ -302,7 +572,7 @@ fn job_count(engine: &CaptureEngine, cid: u32, state: ChannelState) -> usize {
 }
 
 fn output_info(engine: &CaptureEngine, c: &Channel, index: usize, override_location: &str) -> Value {
-    let label = if index == 0 { "Primary Output" } else { "Secondary Output" };
+    let label = if index == 0 { "Primary Output" } else if index == 1 { "Secondary Output" } else { "Tertiary Output" };
     let wf_out = engine
         .workflows
         .iter()
@@ -311,31 +581,41 @@ fn output_info(engine: &CaptureEngine, c: &Channel, index: usize, override_locat
         .cloned();
     match (wf_out, override_location.is_empty()) {
         (Some(o), _) => {
-            let location = if override_location.is_empty() { String::new() } else { override_location.to_string() };
+            let location = if override_location.is_empty() { o.location.clone() } else { override_location.to_string() };
             let text = if location.is_empty() {
                 format!("{} {} {}", o.kind, o.name, o.template)
             } else {
-                format!("{} · {} {}", location, o.kind, o.name)
+                format!("{} Â· {} {}", location, o.kind, o.name)
             };
             json!({
                 "name": o.name, "kind": o.kind, "template": o.template,
                 "location": location, "text": text.trim().to_string(), "configured": true,
+                "config_name": o.config_name, "container": o.container,
+                "video_codec": o.video_codec, "audio_codec": o.audio_codec,
+                "mimir": o.mimir.as_ref().map(|m| m.to_json()),
+                "srt": o.srt.as_ref().map(|s| s.to_json()),
             })
         }
         (None, false) => json!({
-            "name": if index == 0 { "Primary" } else { "Secondary" },
+            "name": if index == 0 { "Primary" } else if index == 1 { "Secondary" } else { "Tertiary" },
             "kind": "File", "template": "", "location": override_location,
             "text": format!("{label}: {override_location}"), "configured": true,
         }),
         (None, true) => json!({
-            "name": if index == 0 { "Primary" } else { "Secondary" },
+            "name": if index == 0 { "Primary" } else if index == 1 { "Secondary" } else { "Tertiary" },
             "kind": "", "template": "", "location": "", "text": "Not configured", "configured": false,
         }),
     }
 }
 
 /// Build the `GET /api/channels/{id}/preview` payload from real engine state + worker snapshot.
-pub fn preview_json(engine: &CaptureEngine, c: &Channel, now_epoch: f64, worker: Option<Value>) -> Value {
+pub fn preview_json(
+    engine: &CaptureEngine,
+    c: &Channel,
+    now_epoch: f64,
+    worker: Option<Value>,
+    media: Option<&MediaAudio>,
+) -> Value {
     let opts = engine.console.options(c.id);
     let active_job = engine
         .jobs
@@ -366,7 +646,24 @@ pub fn preview_json(engine: &CaptureEngine, c: &Channel, now_epoch: f64, worker:
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let now_ms = (now_epoch.max(0.0) * 1000.0) as u64;
-    let levels = audio_levels(c.state, opts.audio_muted, opts.audio_pair, c.id, now_ms);
+    let zeros = || vec![(0u64, 0u64); AUDIO_PAIRS as usize];
+    let (base_pairs, audio_source, media_path) = match media {
+        Some(m) => {
+            let mut pairs = m.pairs.clone();
+            pairs.resize(AUDIO_PAIRS as usize, (0, 0));
+            let pairs = if opts.audio_muted { zeros() } else { pairs };
+            (pairs, "media", Some(m.path.clone()))
+        }
+        None => {
+            let pairs = if opts.audio_muted {
+                zeros()
+            } else {
+                generated_pair_levels(c.state, opts.audio_pair, c.id, now_ms)
+            };
+            (pairs, "generated", None)
+        }
+    };
+    let levels = audio_levels_json(&base_pairs, opts.audio_pair);
     let tc = timecode_for(opts.timecode_source, c.id, now_epoch);
     let source_files: Vec<Value> = opts
         .variables
@@ -403,11 +700,14 @@ pub fn preview_json(engine: &CaptureEngine, c: &Channel, now_epoch: f64, worker:
         "outputs": {
             "primary": output_info(engine, c, 0, &primary_override),
             "secondary": output_info(engine, c, 1, &secondary_override),
+            "tertiary": output_info(engine, c, 2, ""),
         },
         "audio": {
             "pairs": AUDIO_PAIRS,
             "active_pair": opts.audio_pair,
             "muted": opts.audio_muted,
+            "source": audio_source,
+            "media_path": media_path,
             "levels": levels,
             "sample_rate": 48000,
             "channels": 16,
@@ -643,8 +943,12 @@ pub struct ConsoleState {
     pub tapes: Vec<Tape>,
     pub clips: Vec<Clip>,
     pub tape_timecode_override: Option<String>,
+    pub tape_runs: Vec<TapeCaptureRun>,
+    pub group_probes: BTreeMap<u32, GroupProbe>,
     next_tape_id: u32,
     next_clip_id: u32,
+    next_run_id: u64,
+    audio_cache: BTreeMap<u32, AudioCacheEntry>,
 }
 
 impl ConsoleState {
@@ -654,6 +958,59 @@ impl ConsoleState {
 
     pub fn options_mut(&mut self, channel_id: u32) -> &mut ChannelOptions {
         self.channel_options.entry(channel_id).or_default()
+    }
+
+    /// Start (stage 0 recording) or record a multi-tape capture run.
+    pub fn add_tape_run(
+        &mut self,
+        workflow_id: u32,
+        channel_id: u32,
+        job_id: u64,
+        base_name: &str,
+        output_location: Option<String>,
+        stages: Vec<(u32, String, Vec<u32>)>,
+    ) -> TapeCaptureRun {
+        self.next_run_id += 1;
+        let stages: Vec<TapeCaptureStage> = stages
+            .into_iter()
+            .enumerate()
+            .map(|(i, (tape_id, tape_name, clip_ids))| TapeCaptureStage {
+                tape_id,
+                tape_name,
+                clip_ids,
+                status: if i == 0 { "recording".into() } else { "pending".into() },
+            })
+            .collect();
+        let run = TapeCaptureRun {
+            id: self.next_run_id,
+            workflow_id,
+            channel_id,
+            job_id,
+            base_name: base_name.to_string(),
+            output_location,
+            stages,
+            current: 0,
+            status: "recording".into(),
+            resumes: 0,
+        };
+        self.tape_runs.push(run.clone());
+        run
+    }
+
+    pub fn tape_run(&self, id: u64) -> Option<&TapeCaptureRun> {
+        self.tape_runs.iter().find(|r| r.id == id)
+    }
+
+    pub fn tape_run_mut(&mut self, id: u64) -> Option<&mut TapeCaptureRun> {
+        self.tape_runs.iter_mut().find(|r| r.id == id)
+    }
+
+    pub fn waiting_tape_run(&self) -> Option<&TapeCaptureRun> {
+        self.tape_runs.iter().find(|r| r.status == "waiting_for_tape")
+    }
+
+    pub fn active_tape_run(&self) -> Option<&TapeCaptureRun> {
+        self.tape_runs.iter().rev().find(|r| r.status == "recording")
     }
 
     /// Record an operator/host-agent resource report (merges over the previous report).
@@ -1183,6 +1540,68 @@ pub fn parse_edl_csv(csv: &str) -> Result<Vec<EdlRow>, String> {
     Ok(rows)
 }
 
+/// Bounded TCP peer probe used by Group Portal connection chiclets. Connects to the group's
+/// configured address/port within `timeout_ms` (clamped to 50..=2000 ms) and reports latency;
+/// never blocks longer than the bounded timeout and never panics on resolution/connect errors.
+pub fn probe_group_peer(address: &str, port: u16, timeout_ms: u64) -> GroupProbe {
+    let now_epoch = crate::workflow::unix_now_secs() as u64;
+    let raw = address.trim();
+    let without_scheme = match raw.find("://") {
+        Some(pos) => &raw[pos + 3..],
+        None => raw,
+    };
+    let host = without_scheme.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').trim();
+    let target = format!("{host}:{port}");
+    let offline = |error: String| GroupProbe {
+        reachable: false,
+        status: "offline".into(),
+        latency_ms: None,
+        error: Some(error),
+        target: target.clone(),
+        port,
+        method: "tcp".into(),
+        probed_at_epoch: now_epoch,
+    };
+    if host.is_empty() {
+        return offline("group address is empty".into());
+    }
+    let bounded = timeout_ms.clamp(50, 2_000);
+    let timeout = Duration::from_millis(bounded);
+    let start = Instant::now();
+    let addrs: Vec<_> = match (host, port).to_socket_addrs() {
+        Ok(iter) => iter.collect(),
+        Err(e) => return offline(format!("resolve failed: {e}")),
+    };
+    if addrs.is_empty() {
+        return offline("no addresses resolved".into());
+    }
+    let mut last_error = "connection timed out".to_string();
+    for addr in addrs {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining.max(Duration::from_millis(1))) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return GroupProbe {
+                    reachable: true,
+                    status: "online".into(),
+                    latency_ms: Some(start.elapsed().as_millis() as u64),
+                    error: None,
+                    target: target.clone(),
+                    port,
+                    method: "tcp".into(),
+                    probed_at_epoch: now_epoch,
+                };
+            }
+            Err(e) => last_error = e.to_string(),
+        }
+    }
+    offline(last_error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1278,7 +1697,7 @@ mod tests {
         let _ = e.set_channel_capture(cid, Some(Some("lavfi:testsrc2=size=640x360:rate=30".into())), None, None);
         let _ = e.start_channel_now(cid);
         let c = e.channel(cid).unwrap();
-        let p = preview_json(&e, c, 3600.0, None);
+        let p = preview_json(&e, c, 3600.0, None, None);
         assert_eq!(p["state"], "Recording");
         assert_eq!(p["timecode"], "01:00:00:00");
         assert_eq!(p["gang"], true);
@@ -1301,15 +1720,15 @@ mod tests {
 
         // second channel state words + failed job counts
         let cid2 = e.add_channel("WS", "SRT 1", TriggerKind::WebService, 0).unwrap();
-        let p2 = preview_json(&e, e.channel(cid2).unwrap(), 100.0, None);
+        let p2 = preview_json(&e, e.channel(cid2).unwrap(), 100.0, None, None);
         assert_eq!(p2["state_word"], "Listening...");
         let cid3 = e.add_channel("Cal", "SRT 1", TriggerKind::CalDav, 0).unwrap();
-        assert_eq!(preview_json(&e, e.channel(cid3).unwrap(), 100.0, None)["state_word"], "Awaiting...");
+        assert_eq!(preview_json(&e, e.channel(cid3).unwrap(), 100.0, None, None)["state_word"], "Awaiting...");
         e.queue_job(cid2, "q1").unwrap();
         e.queue_job(cid2, "q2").unwrap();
-        assert_eq!(preview_json(&e, e.channel(cid2).unwrap(), 100.0, None)["queued_jobs"], 2);
+        assert_eq!(preview_json(&e, e.channel(cid2).unwrap(), 100.0, None, None)["queued_jobs"], 2);
         e.fail_channel(cid2).unwrap();
-        assert_eq!(preview_json(&e, e.channel(cid2).unwrap(), 100.0, None)["failed_jobs"], 2);
+        assert_eq!(preview_json(&e, e.channel(cid2).unwrap(), 100.0, None, None)["failed_jobs"], 2);
     }
 
     #[test]

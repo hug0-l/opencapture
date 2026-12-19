@@ -63,6 +63,12 @@ Dependencies: `serde_json` only (std HTTP server in `src/http.rs`). The OpenAPI 
 | `POST /api/tape/order`, `GET /api/tape/edl`, `GET /api/tape/edl.csv`, `POST /api/tape/edl/import` | Clip stitch order + Timecode Override (default `01:00:00;00`); EDL CSV export `[workflowname].csv` with columns `Tape Name, Clip Name, Mark In, Mark Out`; import from `{csv}` or raw CSV creates missing tapes and quotes/commas safely |
 | `POST /api/tape/capture/whole`, `POST /api/tape/capture/clips` | Whole Tape Capture and Capture Clips run a real Tape workflow through the workflow/channel/job model, mark clips captured, and log capture metadata/output locations/configuration names |
 | `GET /api/groups/{id}`, `POST /api/groups/{id}/users`, `PUT/DELETE /api/groups/{id}/users/{name}`, `GET /api/groups/export`, `POST /api/groups/import` | Group Portal detail (connection/authentication/redundancy chiclets, systems derived from channels, extra servers, inactive specifications, peer address, open-source licensing note), user role CRUD, and groups.json export/import (`merge`/`replace`, validated atomically) |
+| `GET /api/filename/tokens`, `POST /api/filename/preview` | Filename Pattern Editor token catalog (`{base}`, `{workflow}`, `{source}`, `{var:name}`, `{date}`, `{time}`, `{mmm}`, `{index}`, `{variable}`; prohibited characters rejected) and deterministic UTC rendering with `epoch_ms`, names and variables validation |
+| `POST /api/tape/capture/clips` (`multi_tape`), `GET /api/tape/capture/runs`, `POST /api/tape/capture/run/{id}/advance`, `POST /api/tape/capture/run/{id}/resume` | Multi-tape capture runs: clips spanning tapes enter a run whose trailing tapes wait in channel/job state `WaitingForTape`; `advance` ends the current tape and returns a Resume prompt for the next tape (or completes the final tape), `resume` (or channel action `resume`) returns channel/job to `Recording`; runs list exposes `waiting` and `active` runs |
+| `POST /api/groups/{id}/probe` | Bounded active TCP peer probe (`timeout_ms` 50–2000, default 600) with cached result; `GET /api/groups/{id}` connection chiclet becomes `Online`/`Offline` with latency/error, and changing address/port or deleting the group invalidates the cache |
+| `GET /api/channels/{id}/preview` (audio) | Audio levels come from a bounded ffmpeg decode of real channel media (capture output or local capture input file, cached per path/size/mtime) with `audio.source: "media"` and `audio.media_path`; deterministic state-derived levels (`audio.source: "generated"`) are used only when no readable media/audio exists |
+| `GET /api/notifications/status` (host readers) | Host metrics now include GPU utilization (Windows PDH `GPU Engine(*)\Utilization Percentage`; Linux `/sys/class/drm` when exposed) and NIC utilization (Windows PDH `Network Interface(*)\Bytes Total/sec` vs `Current Bandwidth`; Linux `/proc/net/dev` vs `/sys/class/net/*/speed`); readings are bounded/cached and fall back to unavailable (`null`) when the OS counters are absent; `POST /api/resources/report` still overrides any metric |
+| Workflow documents (extended) | Outputs carry `location`, `config_name`, `container`, `video_codec`, `audio_codec`, optional full `mimir` configuration (segment duration 1–10 s, GOPs 1–30, highres 2–10 Mbit/s, webproxy 1–2 Mbit/s + frame size, audio bitrate/channels/mapping, JPEG quality 1–100), and optional `srt` configuration (server, mode Caller/Listener/Rendezvous, password 10–79 chars when set, timeout 1–60 s; file location required). Kind `SRT` and tertiary outputs are supported. Workflows also store `channel_group`, `labels`, `program` (Capture Program panel), `generate_variables`, `tape_action` (23 Tape Action Settings), `burn_in` (Time Code Burn-in Filter) and `output_configurations` |
 
 ### Console UI depth
 
@@ -86,6 +92,21 @@ The embedded console (`GET /`) now exposes the Capture operator surfaces with re
   Whole Tape Capture, Import/Export EDL), Clip Stitch Order + Timecode Override dialog, EDL import
   dialog, and a Preview Player with Cue timecode, Source Lock/Tape/Remote/RS422/Alarm indicators, 8-pair
   audio meters, VTR transport controls and keyboard shortcuts (`i o p j [ k ] Space l`, `?`).
+- **Action Editor**: tabbed editor wired to workflow documents — Capture tabs `Program`, `Trigger`,
+  `Primary Output`, `Secondary Output`, `Tertiary Output`; Tape tabs `Sources`, `Labels`, `Outputs`,
+  `Settings` with all 23 Tape Action Settings, Generate Variables, and the Time Code Burn-in Filter
+  (enable, X/Y, font size, text/background colors, transparency). Output editors support Output
+  Location, Configuration Name, Container/Video/Audio codecs, Mimir configuration fields (segment
+  duration, GOPs, highres/webproxy bitrate, frame size, audio bitrate/channels/mapping, JPEG quality),
+  SRT Server/Mode/Password/Timeout, and a Filename Pattern token editor (Base Name, Workflow Name,
+  Source Name, Variable, Date, Time, mmm, Index) with live preview through `/api/filename/preview`.
+- **Multi-tape capture**: Capture Clips can run across clips on multiple tapes (`multi_tape` /
+  Capture dialog checkbox). The clip log shows a waiting-for-tape prompt with `Resume` and
+  `End Tape / Next Tape` actions; channel/job state is `WaitingForTape` between tapes.
+- **Group Portal probing**: `Probe Connection` runs the bounded peer probe and updates the
+  Connection chiclet (Online/Offline with latency, or Configured when not probed yet).
+- **Audio meter source**: the Channel Display audio panel shows whether levels came from real media
+  analysis (`Audio source: media`) or the deterministic fallback (`generated`).
 - **Source Manager / System Settings**: typed configuration sections, Advanced Mode toggle hiding
   developer fields, network settings (RTMP port, preview port range), Preferences and Notification
   Settings forms, inline validation.

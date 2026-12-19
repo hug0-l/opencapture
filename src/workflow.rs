@@ -35,13 +35,14 @@ impl TriggerKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChannelState { Waiting, Queued, Recording, Pending, Complete, Failed }
+pub enum ChannelState { Waiting, Queued, Recording, Pending, Complete, Failed, WaitingForTape }
 impl ChannelState {
     pub fn as_str(&self) -> &'static str {
         match self {
             ChannelState::Waiting => "Waiting", ChannelState::Queued => "Queued",
             ChannelState::Recording => "Recording", ChannelState::Pending => "Pending",
             ChannelState::Complete => "Complete", ChannelState::Failed => "Failed",
+            ChannelState::WaitingForTape => "WaitingForTape",
         }
     }
 }
@@ -52,10 +53,11 @@ pub fn next_state(from: ChannelState, event: &str) -> Option<ChannelState> {
     Some(match (from, event) {
         (Waiting, "queue") | (Waiting, "start") => Queued,
         (Queued, "record") | (Waiting, "record_now") | (Queued, "record_now") => Recording,
-        (Recording, "stop") | (Recording, "timecode_out") => Pending,
+        (WaitingForTape, "resume") => Recording,
+        (Recording, "stop") | (Recording, "timecode_out") | (WaitingForTape, "stop") => Pending,
         (Pending, "finalize") => Complete,
         (_, "error") | (_, "fail") => Failed,
-        (Failed, "reset") | (Complete, "reset") => Waiting,
+        (Failed, "reset") | (Complete, "reset") | (WaitingForTape, "reset") => Waiting,
         _ => return None,
     })
 }
@@ -808,12 +810,36 @@ impl CaptureEngine {
 
     pub fn reset_channel(&mut self, channel_id: u32) -> Result<(), String> { self.apply(channel_id, "reset").map(|_| ()) }
 
+    /// Move a channel (and the given job) into WaitingForTape at a tape boundary.
+    pub fn wait_for_tape_channel(&mut self, channel_id: u32, job_id: u64) -> Result<(), String> {
+        let job_pos = self.jobs.iter().position(|j| j.id == job_id).ok_or_else(|| "job not found".to_string())?;
+        if self.jobs[job_pos].channel_id != channel_id {
+            return Err("job does not belong to channel".into());
+        }
+        let ch = self.channel_mut(channel_id).ok_or_else(|| "channel not found".to_string())?;
+        if !matches!(ch.state, ChannelState::Recording | ChannelState::Pending | ChannelState::Complete | ChannelState::Waiting) {
+            return Err(format!("channel is {}", ch.state.as_str()));
+        }
+        ch.state = ChannelState::WaitingForTape;
+        self.jobs[job_pos].state = ChannelState::WaitingForTape;
+        Ok(())
+    }
+
+    /// Resume a WaitingForTape channel: channel and its WaitingForTape jobs return to Recording.
+    pub fn resume_channel(&mut self, channel_id: u32) -> Result<(), String> {
+        self.apply(channel_id, "resume")?;
+        for j in self.jobs.iter_mut().filter(|j| j.channel_id == channel_id && j.state == ChannelState::WaitingForTape) {
+            j.state = ChannelState::Recording;
+        }
+        Ok(())
+    }
+
     /// Mark a channel Failed (downstream failure) and fail its active Queued/Recording/Pending jobs.
     pub fn fail_channel(&mut self, channel_id: u32) -> Result<(), String> {
         self.apply(channel_id, "fail")?;
         for j in self.jobs.iter_mut().filter(|j| {
             j.channel_id == channel_id
-                && matches!(j.state, ChannelState::Queued | ChannelState::Recording | ChannelState::Pending)
+                && matches!(j.state, ChannelState::Queued | ChannelState::Recording | ChannelState::Pending | ChannelState::WaitingForTape)
         }) {
             j.state = ChannelState::Failed;
         }

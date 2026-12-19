@@ -40,6 +40,7 @@ fn state_color(state: ChannelState) -> &'static str {
         ChannelState::Pending => "#b388ff",
         ChannelState::Complete => "#5ddb8a",
         ChannelState::Failed => "#ff7b72",
+        ChannelState::WaitingForTape => "#63b3ff",
     }
 }
 

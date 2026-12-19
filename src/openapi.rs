@@ -187,7 +187,7 @@ pub fn document() -> Value {
             },
             "/api/channels/{id}/{action}": {
                 "post": {
-                    "summary": "Operate a channel (record, stop, complete, reset, queue, fail)",
+                    "summary": "Operate a channel (record, stop, complete, reset, queue, fail, resume)",
                     "parameters": [
                         id_param("id", "Channel id"),
                         {
@@ -197,7 +197,7 @@ pub fn document() -> Value {
                             "description": "Channel control verb",
                             "schema": {
                                 "type": "string",
-                                "enum": ["record", "stop", "complete", "reset", "queue", "fail"]
+                                "enum": ["record", "stop", "complete", "reset", "queue", "fail", "resume"]
                             }
                         }
                     ],
@@ -1326,6 +1326,21 @@ pub fn document() -> Value {
                     }
                 }
             },
+            "/api/groups/{id}/probe": {
+                "post": {
+                    "summary": "Actively probe group peer reachability with a bounded TCP connect (timeout_ms 50..=2000, default 600); cached result drives Group Portal connection chiclets",
+                    "parameters": [string_path_param("id", "Group id (or group name)")],
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "properties": { "timeout_ms": { "type": "integer", "minimum": 50, "maximum": 2000 } }
+                    })),
+                    "responses": {
+                        "200": json_response("Probe result ({ok, group_id, probe, details})"),
+                        "400": json_response("Invalid timeout"),
+                        "404": json_response("Group not found")
+                    }
+                }
+            },
             "/api/groups/{id}/users": {
                 "post": {
                     "summary": "Add a user to a group ({name, role}); roles Administrator, Operator, Scheduler, Monitor",
@@ -1373,6 +1388,63 @@ pub fn document() -> Value {
                     }
                 }
             },
+            "/api/filename/tokens": {
+                "get": {
+                    "summary": "Filename Pattern Editor token catalog (Base Name, Workflow Name, Source Name, Variable, Date, Time, mmm, index)",
+                    "responses": { "200": json_response("Token definitions and prohibited characters") }
+                }
+            },
+            "/api/filename/preview": {
+                "post": {
+                    "summary": "Validate a filename pattern and render it with deterministic UTC date/time/millisecond tokens",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["pattern"],
+                        "properties": {
+                            "pattern": { "type": "string" },
+                            "base_name": { "type": "string" },
+                            "workflow_name": { "type": "string" },
+                            "source_name": { "type": "string" },
+                            "variables": { "type": "object", "additionalProperties": { "type": "string" } },
+                            "epoch_ms": { "type": "integer", "minimum": 0 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Preview ({ok, pattern, filename, ...})"),
+                        "400": json_response("Invalid pattern or field")
+                    }
+                }
+            },
+            "/api/tape/capture/runs": {
+                "get": {
+                    "summary": "List multi-tape capture runs with the waiting run (waiting-for-tape prompt) and active recording run",
+                    "responses": { "200": json_response("Runs ({runs, count, waiting, active})") }
+                }
+            },
+            "/api/tape/capture/run/{id}/advance": {
+                "post": {
+                    "summary": "End the current tape stage: transition the channel/job to WaitingForTape when more tapes remain, or complete the final stage",
+                    "parameters": [id_param("id", "Capture run id")],
+                    "responses": {
+                        "200": json_response("Advanced ({status, run, prompt?, next_tape, channel_state, job_state})"),
+                        "400": json_response("Bad capture run id"),
+                        "404": json_response("Capture run not found"),
+                        "409": json_response("Capture run is not recording")
+                    }
+                }
+            },
+            "/api/tape/capture/run/{id}/resume": {
+                "post": {
+                    "summary": "Resume a WaitingForTape capture run on the next tape: channel/job return to Recording",
+                    "parameters": [id_param("id", "Capture run id")],
+                    "responses": {
+                        "200": json_response("Resumed ({status, resumed, stage_index, tape_name, clips, channel_state, job_state})"),
+                        "400": json_response("Bad capture run id"),
+                        "404": json_response("Capture run not found"),
+                        "409": json_response("Capture run is not waiting for a tape")
+                    }
+                }
+            },
             "/api/openapi.json": {
                 "get": {
                     "summary": "This OpenAPI 3.1 document",
@@ -1397,6 +1469,12 @@ mod tests {
         ("/api/channels/{id}/options", &["put"]),
         ("/api/channels/{id}/preview", &["get"]),
         ("/api/channels/gang", &["post"]),
+        ("/api/filename/tokens", &["get"]),
+        ("/api/filename/preview", &["post"]),
+        ("/api/tape/capture/runs", &["get"]),
+        ("/api/tape/capture/run/{id}/advance", &["post"]),
+        ("/api/tape/capture/run/{id}/resume", &["post"]),
+        ("/api/groups/{id}/probe", &["post"]),
         ("/api/channels/{id}/dai", &["post"]),
         ("/api/channels/{id}/caldav/event", &["post"]),
         ("/api/channels/{id}/slate.svg", &["get"]),
@@ -1467,7 +1545,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 70);
+        assert_eq!(EXPECTED.len(), 76);
     }
 
     #[test]
