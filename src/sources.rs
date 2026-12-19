@@ -1,9 +1,11 @@
 //! Source-type model for Source Manager (cleanroom-spec/30 §5, cleanroom-spec/31 §1).
 //!
-//! Six documented source kinds: SDI, MPEG-2 TS over UDP/RTP, RTMP, SRT, NDI and
-//! ST 2110 + NMOS. Per-kind defaults are OpenCapture config defaults; where the
-//! clean-room register closes a value (LC-04: SRT latency 120 ms, buffer 120000000 B,
-//! flow control 81920 packets) that value is normative here.
+//! Documented source kinds: SDI, MPEG-2 TS over UDP/RTP, RTMP, SRT, NDI and
+//! ST 2110 + NMOS, plus the broader SourceType set observed across the evidence
+//! (RTP, FileLoop, Slate, ATSSD, ST2022, Memmapped). Per-kind defaults are
+//! OpenCapture config defaults; where the clean-room register closes a value
+//! (LC-04: SRT latency 120 ms, buffer 120000000 B, flow control 81920 packets)
+//! that value is normative here.
 use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
@@ -42,6 +44,10 @@ pub const SRT_PACKET_PAYLOAD_BYTES: u64 = 1472;
 /// Upper bound accepted for SRT receiver latency (ms) — own guard against absurd tuning.
 pub const SRT_MAX_LATENCY_MS: u64 = 60_000;
 
+/// RTP-over-UDP defaults (own defaults; configurable per source).
+pub const RTP_DEFAULT_MULTICAST_IP: &str = "239.0.0.2";
+pub const RTP_DEFAULT_PORT: u16 = 1234;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SourceKind {
     Sdi,
@@ -50,17 +56,29 @@ pub enum SourceKind {
     Srt,
     Ndi,
     St2110,
+    Rtp,
+    FileLoop,
+    Slate,
+    Atssd,
+    St2022,
+    Memmapped,
 }
 
 impl SourceKind {
-    /// All six kinds in documentation order.
-    pub const ALL: [SourceKind; 6] = [
+    /// All twelve kinds in documentation order.
+    pub const ALL: [SourceKind; 12] = [
         SourceKind::Sdi,
         SourceKind::Ts,
         SourceKind::Rtmp,
         SourceKind::Srt,
         SourceKind::Ndi,
         SourceKind::St2110,
+        SourceKind::Rtp,
+        SourceKind::FileLoop,
+        SourceKind::Slate,
+        SourceKind::Atssd,
+        SourceKind::St2022,
+        SourceKind::Memmapped,
     ];
 
     /// Canonical uppercase wire/display name.
@@ -72,6 +90,12 @@ impl SourceKind {
             SourceKind::Srt => "SRT",
             SourceKind::Ndi => "NDI",
             SourceKind::St2110 => "ST2110",
+            SourceKind::Rtp => "RTP",
+            SourceKind::FileLoop => "FILELOOP",
+            SourceKind::Slate => "SLATE",
+            SourceKind::Atssd => "ATSSD",
+            SourceKind::St2022 => "ST2022",
+            SourceKind::Memmapped => "MEMMAPPED",
         }
     }
 
@@ -85,6 +109,16 @@ impl SourceKind {
             "SRT" => Ok(SourceKind::Srt),
             "NDI" => Ok(SourceKind::Ndi),
             "ST2110" | "ST-2110" | "ST 2110" => Ok(SourceKind::St2110),
+            "RTP" | "RTP/UDP" | "UDP/RTP" => Ok(SourceKind::Rtp),
+            "FILELOOP" | "FILE_LOOP" | "FILE LOOP" | "FILE-LOOP" | "FILE" => {
+                Ok(SourceKind::FileLoop)
+            }
+            "SLATE" => Ok(SourceKind::Slate),
+            "ATSSD" | "AT-SSD" | "AT SSD" => Ok(SourceKind::Atssd),
+            "ST2022" | "ST-2022" | "ST 2022" | "SMPTE2022" | "SMPTE-2022" => {
+                Ok(SourceKind::St2022)
+            }
+            "MEMMAPPED" | "MEM-MAPPED" | "MEM MAPPED" | "MEMMAP" => Ok(SourceKind::Memmapped),
             _ => Err(format!("unknown source kind '{s}'")),
         }
     }
@@ -137,6 +171,39 @@ pub fn default_config_map(kind: SourceKind) -> BTreeMap<String, Value> {
                 "max_audio_streams".into(),
                 json!(ST2110_DEFAULT_MAX_AUDIO_STREAMS),
             );
+        }
+        SourceKind::Rtp => {
+            m.insert("multicast_ip".into(), json!(RTP_DEFAULT_MULTICAST_IP));
+            m.insert("port".into(), json!(RTP_DEFAULT_PORT));
+            m.insert("enable_ssm".into(), json!(false));
+            m.insert("max_time_shift_secs".into(), json!(0));
+        }
+        SourceKind::FileLoop => {
+            m.insert("path".into(), json!(""));
+            m.insert("loop".into(), json!(true));
+            m.insert("realtime".into(), json!(true));
+        }
+        SourceKind::Slate => {
+            m.insert("text".into(), json!(""));
+            m.insert("background".into(), json!("#000000"));
+            m.insert("duration_secs".into(), json!(0));
+        }
+        SourceKind::Atssd => {
+            m.insert("input_port".into(), json!(1));
+            m.insert("card_index".into(), json!(0));
+            m.insert("standard".into(), json!("auto"));
+        }
+        SourceKind::St2022 => {
+            m.insert("multicast_ip".into(), json!("239.0.0.3"));
+            m.insert("port".into(), json!(20000));
+            m.insert("redundant_port".into(), json!(20001));
+            m.insert("hitless_merge".into(), json!(false));
+        }
+        SourceKind::Memmapped => {
+            m.insert("channel".into(), json!(""));
+            m.insert("size_bytes".into(), json!(1048576));
+            m.insert("width".into(), json!(1920));
+            m.insert("height".into(), json!(1080));
         }
     }
     m
@@ -237,6 +304,39 @@ pub fn validate_config(kind: SourceKind, config: &BTreeMap<String, Value>) -> Re
             check_int(kind, config, "connection_port", 1, 65535)?;
             check_int(kind, config, "max_audio_streams", 1, ST2110_DEFAULT_MAX_AUDIO_STREAMS as u64)?;
         }
+        SourceKind::Rtp => {
+            check_text(kind, config, "multicast_ip", false)?;
+            check_int(kind, config, "port", 1, 65535)?;
+            check_bool(kind, config, "enable_ssm")?;
+            check_int(kind, config, "max_time_shift_secs", 0, MAX_TIME_SHIFT_SECS as u64)?;
+        }
+        SourceKind::FileLoop => {
+            check_text(kind, config, "path", true)?;
+            check_bool(kind, config, "loop")?;
+            check_bool(kind, config, "realtime")?;
+        }
+        SourceKind::Slate => {
+            check_text(kind, config, "text", true)?;
+            check_text(kind, config, "background", true)?;
+            check_int(kind, config, "duration_secs", 0, 86_400)?;
+        }
+        SourceKind::Atssd => {
+            check_int(kind, config, "input_port", 1, 64)?;
+            check_int(kind, config, "card_index", 0, 64)?;
+            check_text(kind, config, "standard", false)?;
+        }
+        SourceKind::St2022 => {
+            check_text(kind, config, "multicast_ip", false)?;
+            check_int(kind, config, "port", 1, 65535)?;
+            check_int(kind, config, "redundant_port", 1, 65535)?;
+            check_bool(kind, config, "hitless_merge")?;
+        }
+        SourceKind::Memmapped => {
+            check_text(kind, config, "channel", true)?;
+            check_int(kind, config, "size_bytes", 1, u64::MAX)?;
+            check_int(kind, config, "width", 1, 16384)?;
+            check_int(kind, config, "height", 1, 16384)?;
+        }
     }
     Ok(())
 }
@@ -320,8 +420,11 @@ mod tests {
 
     #[test]
     fn kind_roundtrip_as_str_and_parse() {
-        assert_eq!(SourceKind::ALL.len(), 6);
-        let names = ["SDI", "TS", "RTMP", "SRT", "NDI", "ST2110"];
+        assert_eq!(SourceKind::ALL.len(), 12);
+        let names = [
+            "SDI", "TS", "RTMP", "SRT", "NDI", "ST2110", "RTP", "FILELOOP", "SLATE", "ATSSD",
+            "ST2022", "MEMMAPPED",
+        ];
         for (kind, name) in SourceKind::ALL.iter().zip(names) {
             assert_eq!(kind.as_str(), name);
             assert_eq!(SourceKind::parse(name).unwrap(), *kind);
@@ -330,13 +433,16 @@ mod tests {
         assert_eq!(SourceKind::parse(" ST 2110 ").unwrap(), SourceKind::St2110);
         assert_eq!(SourceKind::parse("st-2110").unwrap(), SourceKind::St2110);
         assert_eq!(SourceKind::parse("mpegts").unwrap(), SourceKind::Ts);
+        assert_eq!(SourceKind::parse("rtp").unwrap(), SourceKind::Rtp);
+        assert_eq!(SourceKind::parse("file_loop").unwrap(), SourceKind::FileLoop);
+        assert_eq!(SourceKind::parse("st 2022").unwrap(), SourceKind::St2022);
         assert!(SourceKind::parse("").is_err());
         assert!(SourceKind::parse("ndi5").is_err());
         // unique wire names
         let mut seen: Vec<&str> = SourceKind::ALL.iter().map(|k| k.as_str()).collect();
         seen.sort();
         seen.dedup();
-        assert_eq!(seen.len(), 6);
+        assert_eq!(seen.len(), 12);
     }
 
     #[test]

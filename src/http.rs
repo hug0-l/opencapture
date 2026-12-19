@@ -1803,7 +1803,17 @@ mod tests {
         assert_eq!(status, 200);
         let kinds: Vec<&str> = body["source_types"].as_array().unwrap().iter()
             .map(|v| v["kind"].as_str().unwrap()).collect();
-        assert_eq!(kinds, ["SDI", "TS", "RTMP", "SRT", "NDI", "ST2110"]);
+        assert_eq!(
+            kinds,
+            [
+                "SDI", "TS", "RTMP", "SRT", "NDI", "ST2110", "RTP", "FILELOOP", "SLATE", "ATSSD",
+                "ST2022", "MEMMAPPED"
+            ]
+        );
+        let rtp = body["source_types"].as_array().unwrap().iter()
+            .find(|v| v["kind"] == "RTP").unwrap();
+        assert!(rtp["defaults"]["multicast_ip"].is_string());
+        assert!(rtp["defaults"]["port"].is_number());
         let srt = body["source_types"].as_array().unwrap().iter()
             .find(|v| v["kind"] == "SRT").unwrap();
         assert_eq!(srt["defaults"]["latency_ms"], 120);
