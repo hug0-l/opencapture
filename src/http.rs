@@ -469,6 +469,25 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             let graph = crate::graph::PipelineGraph::build(source, &outputs);
             (200, graph.to_json())
         }
+        ("POST", ["api", "mimir", "record"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
+            let Some(source) = o.get("source_file").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
+                return (400, json!({"error": "source_file is required"}));
+            };
+            let base = o.get("base_name").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or("highres");
+            if base.contains('/') || base.contains('\\') || base.contains("..") {
+                return (400, json!({"error": "base_name must be a plain name"}));
+            }
+            let out_dir = match o.get("out_dir").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                Some(d) => std::path::PathBuf::from(d.trim()),
+                None => std::path::PathBuf::from("data").join("mimir").join(base),
+            };
+            match crate::mimir_exec::record_mimir(std::path::Path::new(source), &out_dir, base) {
+                Ok(report) => (200, report),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
         ("POST", ["api", "mimir", "gop-plan"]) => {
             let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
             let Some(o) = v.as_object() else { return (400, json!({"error": "body must be a JSON object"})); };
@@ -1988,7 +2007,7 @@ mod tests {
             "/api/stores/{name}/usage", "/api/schedule/plan", "/api/schedule/tick",
             "/api/workflows", "/api/workflows/{id}", "/api/workflows/{id}/run",
             "/api/source-types", "/api/hardware", "/api/hardware/devices", "/api/hardware/record",
-            "/api/tape/stitch", "/api/pipeline/plan", "/api/mimir/gop-plan", "/api/push/plan", "/api/push/run",
+            "/api/tape/stitch", "/api/pipeline/plan", "/api/mimir/record", "/api/mimir/gop-plan", "/api/push/plan", "/api/push/run",
             "/api/openapi.json",
         ] {
             assert!(body["paths"].get(path).is_some(), "openapi missing {path}");

@@ -846,6 +846,21 @@ pub fn document() -> Value {
                     "responses": { "200": json_response("Stage graph") }
                 }
             },
+            "/api/mimir/record": {
+                "post": {
+                    "summary": "Run ffmpeg segment muxing to write real Mimir highres.%06d.ts segments and 1 fps live.%05d.jpg thumbnails",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["source_file"],
+                        "properties": {
+                            "source_file": { "type": "string" },
+                            "base_name": { "type": "string" },
+                            "out_dir": { "type": "string" }
+                        }
+                    })),
+                    "responses": { "200": json_response("Segments and thumbnails written"), "400": json_response("Invalid request or ffmpeg error") }
+                }
+            },
             "/api/mimir/gop-plan": {
                 "post": {
                     "summary": "Mimir GOP sizing (round + single +/-1 nudge)",
@@ -945,6 +960,7 @@ mod tests {
         ("/api/hardware/record", &["post"]),
         ("/api/tape/stitch", &["post"]),
         ("/api/pipeline/plan", &["post"]),
+        ("/api/mimir/record", &["post"]),
         ("/api/mimir/gop-plan", &["post"]),
         ("/api/push/plan", &["post"]),
         ("/api/push/run", &["post"]),
@@ -958,7 +974,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 47);
+        assert_eq!(EXPECTED.len(), 48);
     }
 
     #[test]
