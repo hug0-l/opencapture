@@ -22,6 +22,47 @@ services, install dirs, binaries).
 - Shared persistence role: `OpenCapture Persistence Service` (etcd-compatible KV, own schema)
 - Storage rules (Live Store), support bundle + NLog-style per-process logging layout
 
+## HTTP API (all persisted in engine state)
+
+Dependencies: `serde_json` only (std HTTP server in `src/http.rs`). The OpenAPI 3.1 contract at
+`GET /api/openapi.json` documents every route below (`src/openapi.rs`).
+
+| Route | Purpose |
+|---|---|
+| `GET /health`, `GET /api/version` | health + product version |
+| `GET /api/sources`, `GET/POST /api/channels`, `GET /api/channels/{id}` | channel-bound sources and capture channels |
+| `POST /api/channels/{id}/{record,stop,complete,reset,queue}` | channel control; `record`/`queue` accept an optional JSON body |
+| `GET /api/channels/{id}/slate.svg` | generated SVG preview slate for the channel (name, source, trigger, state) |
+| `GET /api/jobs[?action=…]`, `POST /api/jobs/{id}/start` | jobs with base name, timing options, state; optional workflow-action filter |
+| `GET /api/channel-groups` | derived groups: All Channels, per trigger kind, per source name (counts + channel ids) |
+| `GET/POST /api/workflows[?action=…]`, `GET/PUT/DELETE /api/workflows/{id}`, `POST /api/workflows/{id}/run` | workflow documents (LC-08 schema; actions `Capture`, `Tape`, `Push`, `Deploy`); create, replace (PUT), delete, run with optional `base_name` |
+| `GET /api/source-types` | six source kinds (SDI/TS/RTMP/SRT/NDI/ST2110) with per-kind defaults and SRT defaults |
+| `GET/POST /api/source-defs`, `GET/PUT/DELETE /api/source-defs/{id}` | source definitions (`sources::Source`): name rules, unique names, config overlaid on per-kind defaults and validated |
+| `GET/POST/DELETE /api/stores` (`DELETE` takes body `{name}`), `DELETE /api/stores/{name}` | Live Stores (`storage::LiveStore`): `validate_live_store` (name/location required, alias requires both UNC paths), duplicate names 409, reported `used_pct` → `disk_state` from active thresholds |
+| `GET/POST/PUT/DELETE /api/groups`, `PUT/DELETE /api/groups/{id-or-name}` (`DELETE` also accepts body `{id}` or `{name}`) | Group Portal groups `{name, address, port, users[]}`; users as `{name, role}` or plain name (role Operator); roles `Administrator`, `Operator`, `Scheduler`, `Monitor`; default port 8084 |
+| `GET/POST /api/settings` | `live_stream_url` (default `http://localhost:8089/`, HTTP/HTTPS only) + storage thresholds (`warn_pct` 90, `critical_pct` 98, `job_expiry_hours` 24); partial, atomic updates |
+| `GET /api/snmp`, `GET /api/schedule-info` | SNMP OID view and trigger/schedule limits |
+
+### Validation rules implemented
+
+- **Source definitions** (`sources::resolve_config` / `validate_config`): unknown config keys and
+  wrong value types are rejected; per-kind integer ranges (`input_port` 1–64, `max_time_shift_secs`
+  0–10, ports 1–65535, `max_audio_streams` 1–4, `latency_ms` 1–60000). SRT receiver tuning must
+  satisfy `flow_control_packets * 1472 > buffer_bytes`; defaults are 120 ms latency, 120000000 B
+  buffer, 81920 packets (81920 × 1472 = 120,586,240 > 120,000,000). Source names reuse
+  `rules::validate_source_name` and are unique.
+- **Live Stores**: `storage::validate_live_store`; when an alias is configured both `location` and
+  `alias` must be UNC paths (`\\server\share…`). `used_pct` must be 0–100 and is classified with
+  `storage::disk_state(used_pct, warn_pct, critical_pct)` → `Ok` / `Warning` / `Critical`.
+- **Record options** (`RecordOptions` in `src/workflow.rs`): optional body
+  `{"base_name": "...", "timed": bool, "start_timecode": "HH:MM:SS:FF", "stop_timecode": "HH:MM:SS:FF", "duration_secs": n, "ignore_discontinuity": bool}`.
+  `base_name` is persisted on the created job (prohibited path characters rejected). `timed: true`
+  requires `start_timecode`. `stop_timecode` is the exclusive Mark-OUT; `duration_secs`
+  (Record Duration) overrides Stop. Timed jobs record `start_offset_secs` / `next_day` using the
+  documented rule (start ≤60 s in the past or in the future = immediate; >60 s in the past = next
+  day / +24 h window). Record All posts the same options to every selected channel.
+- **Workflow PUT**: full replacement validated by `spec::parse_workflow`; duplicate names → 409.
+
 ## Web GUI
 `opencapture serve <port>` serves a self-contained dark operations console compiled into the binary
 (`ui/index.html`, `ui/app.js`, `ui/style.css` via `include_str!` in `src/ui.rs`). Assets use own
@@ -32,51 +73,93 @@ OpenCapture branding, handwritten CSS/JS, and make no external network requests:
 | `GET /` | Console page (`text/html; charset=utf-8`) |
 | `GET /ui/app.js` | Console logic (`text/javascript; charset=utf-8`) |
 | `GET /ui/style.css` | Console theme (`text/css; charset=utf-8`) |
+| `GET /api/channels/{id}/slate.svg` | Generated preview slate artwork (`image/svg+xml; charset=utf-8`) |
 
 Top app bar: **Live Capture** (default), **Tape Capture**, **Source Manager**, **Group Portal**,
 **Live Stream**, **System Settings**, **Live Stores**, **Triggers**, **SNMP**; plus API health dot,
-version and an **OpenAPI** link to `/api/openapi.json`.
+version and an **OpenAPI** link to `/api/openapi.json`. Every panel is functional — there are no
+"not available in this build" banners or disabled placeholder buttons.
 
-- **Live Capture** — three-pane workbench aligned with the documented Capture web-app layout
-  (character names only): left **Selection Panel** (`Channel Groups`, `Status`, `Channels`), centre
-  **Channel Previews** toolbar (`Record All`, `Stop All`, `Sort` by Name/Source/Trigger, `Name Filter`
-  with `*` wildcard) and channel cards (state badge, Program/Encode/Preview pipeline chips, and
-  Record/Stop/Complete/Reset actions), right **Channel Display and Information** plus the **Status**
-  (`Channel Status`) panel. **Record** opens a Record dialog with the documented fields (`Channel
-  Name(s)`, `Primary Output Location`, `Secondary Output Location`, `Base Name`, `Timed Recording`,
-  `Start (Timecode)`, `Stop (Timecode)`, `Duration`, `Record Duration`, `Ignore Discontinuity`) and the
-  timecode rule (start <=60 s in the past = immediate; >60 s = next day / +24 h), mapped to
-  `POST /api/channels/{id}/record`. Fields not accepted by the API stay disabled. **Workflows & Jobs**
-  keeps the new-channel form, workflow create form (form or raw JSON), workflow run/delete and jobs
-  table.
+- **Live Capture** — three-pane workbench: left **Selection Panel** (`Channel Groups`, `Status`,
+  `Channels`), centre **Channel Previews** toolbar (`Record All`, `Stop All`, `Sort` by
+  Name/Source/Trigger, `Name Filter` with `*` wildcard, active group chip) and channel cards (state
+  badge, Program/Encode/Preview pipeline chips, Record/Stop/Complete/Reset), right **Channel Display
+  and Information** plus **Status** (`Channel Status`). **Channel Groups** lists derived groups from
+  `GET /api/channel-groups` (All Channels, per trigger kind, per source) with counts; clicking a
+  group filters the channel cards and the chip clears the filter. **Preview** is the generated SVG
+  slate from `/api/channels/{id}/slate.svg` (channel name, source, trigger, state). **Record**
+  opens a dialog with `Channel Name(s)`, `Base Name`, `Timed Recording`, `Start (Timecode)`,
+  `Stop (Timecode)`, `Duration (seconds)`, `Record Duration`, `Ignore Discontinuity` and the
+  timecode rule; the dialog posts real options to `POST /api/channels/{id}/record`. Record All is
+  the gang dialog and sends the same base name/timing to every selected channel. The **Jobs** table
+  shows Base name and a Recording column (Timed, start/stop, duration, next-day/immediate, ignore
+  discontinuity). **Workflows & Jobs** keeps the new-channel form, workflow create form (form or
+  raw JSON), workflow run/delete and jobs table.
+- **Tape Capture** — lists workflows with the `Tape` action from `GET /api/workflows?action=Tape`
+  and their jobs from `GET /api/jobs?action=Tape`. Create and edit forms save `actions: ["Tape"]`
+  through `POST /api/workflows` / `PUT /api/workflows/{id}`; Run and Delete call the workflow
+  routes and the jobs table refreshes with the tape channel/job rows.
 - **Source Manager** — one workspace with sub-views (`Sources`, `System Settings`, `Live Stores`,
-  `Triggers`), each also reachable directly from the top app bar. Sources shows `/api/source-types`
-  kind cards, the normative SRT defaults and generated read-only `Configure Source` fieldsets per
-  type (SDI, TS, RTMP, SRT, NDI, ST 2110). System Settings lists the documented reference ports
-  (REST 15000, Source Manager 8090, Group Portal 8084, preview 1024–65534, RTMP 1935, NMOS 1.3 /
-  4212 / 3215). Live Stores reflects `src/storage.rs` (default `D:\`, 90% warning / 98% critical disk
-  thresholds, UNC alias rule, 24 h job expiry). Triggers lists the five trigger kinds (Manual, DAI,
-  Recurring Segment 5–480 min, CalDAV 15 min–9 h, Web Service port 17000 / 16-job queue).
-- **Tape Capture**, **Group Portal**, **Live Stream** — planned workspaces; documented panel names are
-  rendered disabled with a "not available in this build" banner.
+  `Triggers`), each also reachable directly from the top app bar. **Sources** shows the normative
+  SRT defaults, the saved source definitions table (`GET /api/source-defs` with Edit/Delete), the
+  six source-kind cards (`GET /api/source-types`), and an editable **Configure Source** form per
+  kind generated from the kind's defaults: Name plus typed fields, Save creates
+  (`POST /api/source-defs`) or updates the definition loaded with Edit (`PUT /api/source-defs/{id}`),
+  and validation errors from the server are shown inline. **System Settings** saves
+  `live_stream_url`, warning/critical thresholds and job expiry via `POST /api/settings`, and lists
+  documented reference ports (REST 15000, Source Manager 8090, Group Portal 8084, preview
+  1024–65534, RTMP 1935, NMOS 1.3 / 4212 / 3215, Live Stream 8089, Web Service trigger 17000,
+  Recurring Segment 19000). **Live Stores** shows the storage rules (default `D:\`, 90%/98%
+  thresholds, 24 h job expiry, UNC alias rule), an Add Live Store form (Name, Location, Alias,
+  reported Disk used %) with inline validation errors, and the stores table with Used % and the
+  classified `disk_state` badge (Ok/Warning/Critical) plus Delete. **Triggers** lists the five
+  trigger kinds with documented settings (Manual, DAI/SCTE-104, Recurring Segment 5–480 min,
+  CalDAV 15 min–9 h, Web Service port 17000 / 16-job queue).
+- **Group Portal** — functional CRUD over `/api/groups`: create/edit/delete groups with name,
+  address, port (default 8084) and users (`name: role` per line; roles Administrator, Operator,
+  Scheduler, Monitor) and a groups table with per-user tags.
+- **Live Stream** — shows the stored `live_stream_url` (default `http://localhost:8089/`), a
+  managed-by **OpenCapture Stream** note, an **Open Live Stream** link that opens the configured URL
+  in a new tab, and a form that saves the URL through `POST /api/settings`.
 - **SNMP** — scalars, live source OID table, notifications and status group.
 
-The active workspace auto-refreshes every 2 s and API errors are shown inline. All existing `/api/*`
-routes are unchanged.
+The active workspace auto-refreshes every 2 s and API errors are shown inline. Status/selection
+tables and the active tab keep their state across refreshes; settings inputs are not overwritten
+while focused or dirty.
 
 ```powershell
 cargo run -- serve 8080   # then open http://127.0.0.1:8080/
 ```
 
+## Tests
+
+```powershell
+cargo test -q          # unit + HTTP integration + UI asset tests
+node --check ui/app.js # console script syntax check
+```
+
+Covered: source-definition CRUD and SRT/flow-control validation; Live Store CRUD, UNC alias rule and
+disk states; Group Portal CRUD and roles; settings/Live Stream URL validation; derived channel
+groups; Tape workflows, workflow PUT, `?action=` filters; record options (base name, timed,
+timecodes, duration, ignore discontinuity) persisted on jobs; SVG slate route and content type;
+OpenAPI paths and methods; embedded-GUI labels and absence of placeholder banners.
+
 ## Status
 - [x] bundle manifest (`suite.rs`) for Capture + Source + Stream
-- [x] workflow JSON document schema (LC-08) + `/api/workflows` REST (GET/POST/GET id/DELETE/run)
+- [x] workflow JSON document schema (LC-08) + `/api/workflows` REST (GET/POST/GET id/PUT/DELETE/run)
 - [x] OpenAPI 3.1 document (`/api/openapi.json`, `openapi.rs`) and source-type model
   (`/api/source-types`, `sources.rs`: SDI/TS/RTMP/SRT/NDI/ST2110 + SRT defaults per LC-04)
 - [x] capture engine, triggers, Mimir naming, DAI rules, SNMP OID view, HTTP API, rules
-- [x] embedded Web GUI aligned with the documented Capture app structure (`ui/` assets + `src/ui.rs`,
-  served by `opencapture serve <port>`): Live Capture 3-pane workbench + Record dialog + Workflows &
-  Jobs, Source Manager workspace (Configure Source fieldsets, System Settings, Live Stores,
-  Triggers), planned Tape Capture / Group Portal / Live Stream panels, SNMP; health/version top bar;
-  OpenAPI link; 2 s auto-refresh; inline API errors; unit + HTTP integration tests
-- [ ] source/stream service models, channel workers, source adapters, bundle installer
+- [x] persisted console stores in engine state: source definitions, Live Stores (+ reported disk
+  state), Group Portal groups, console settings (`live_stream_url`, thresholds)
+- [x] embedded Web GUI with all panels functional (Live Capture workbench + Record dialog options +
+  Jobs timing, Tape Capture, Source Manager with editable Configure Source forms, System Settings,
+  Live Stores, Triggers, Group Portal, Live Stream link, SNMP), derived Channel Groups, generated
+  SVG preview slate, OpenAPI link; 2 s auto-refresh; inline API errors; unit + HTTP + UI tests
+- [ ] live services (`oc-source`, `oc-live`, `oc-snmp`, persistence service), channel workers,
+  real source adapters/encoders, bundle installer
+- [ ] Group Portal sign-in/authentication (groups and roles are stored, not enforced)
+- [ ] clock-driven timed-recording scheduler (timed options are validated and persisted on jobs;
+  channels still start recording immediately)
+- [ ] OS disk-usage probing (Live Store `used_pct` is operator-reported input) and live video
+  preview (the preview pane shows generated slate artwork, not decoded media)

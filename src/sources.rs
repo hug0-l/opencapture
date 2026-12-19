@@ -36,6 +36,12 @@ pub const ST2110_DEFAULT_MAX_AUDIO_STREAMS: u8 = 4;
 /// Maximum time-shift in seconds documented for SDI/IP sources (cleanroom-spec/31 §1).
 pub const MAX_TIME_SHIFT_SECS: u8 = 10;
 
+/// SRT packet payload size used by the documented flow-control rule
+/// (`flow_control_packets * 1472 > buffer_bytes`, conformance L-33).
+pub const SRT_PACKET_PAYLOAD_BYTES: u64 = 1472;
+/// Upper bound accepted for SRT receiver latency (ms) — own guard against absurd tuning.
+pub const SRT_MAX_LATENCY_MS: u64 = 60_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SourceKind {
     Sdi,
@@ -139,6 +145,119 @@ pub fn default_config_map(kind: SourceKind) -> BTreeMap<String, Value> {
 /// Default configuration for a source kind as a JSON object.
 pub fn default_config(kind: SourceKind) -> Value {
     Value::Object(default_config_map(kind).into_iter().collect())
+}
+
+fn check_bool(kind: SourceKind, cfg: &BTreeMap<String, Value>, key: &str) -> Result<(), String> {
+    match cfg.get(key) {
+        None => Ok(()),
+        Some(Value::Bool(_)) => Ok(()),
+        Some(_) => Err(format!("config.{key} for {} must be a boolean", kind.as_str())),
+    }
+}
+
+fn check_int(kind: SourceKind, cfg: &BTreeMap<String, Value>, key: &str, min: u64, max: u64) -> Result<(), String> {
+    match cfg.get(key) {
+        None => Ok(()),
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= min && n <= max => Ok(()),
+            Some(n) => Err(format!("config.{key} for {} must be in {min}..={max} (got {n})", kind.as_str())),
+            None => Err(format!("config.{key} for {} must be an integer in {min}..={max}", kind.as_str())),
+        },
+    }
+}
+
+fn check_text(kind: SourceKind, cfg: &BTreeMap<String, Value>, key: &str, allow_empty: bool) -> Result<(), String> {
+    match cfg.get(key) {
+        None => Ok(()),
+        Some(Value::String(s)) => {
+            if s.chars().any(|c| c.is_control()) {
+                Err(format!("config.{key} for {} must not contain control characters", kind.as_str()))
+            } else if !allow_empty && s.trim().is_empty() {
+                Err(format!("config.{key} for {} must not be empty", kind.as_str()))
+            } else {
+                Ok(())
+            }
+        }
+        Some(_) => Err(format!("config.{key} for {} must be a string", kind.as_str())),
+    }
+}
+
+/// Validate a complete per-kind configuration map: value types, unknown keys and
+/// documented ranges.  For SRT the receiver tuning must satisfy
+/// `flow_control_packets * 1472 > buffer_bytes` (conformance L-33).
+pub fn validate_config(kind: SourceKind, config: &BTreeMap<String, Value>) -> Result<(), String> {
+    let defaults = default_config_map(kind);
+    for (key, value) in config {
+        if !defaults.contains_key(key) {
+            return Err(format!("unknown config key '{key}' for {}", kind.as_str()));
+        }
+        if !(value.is_boolean() || value.is_number() || value.is_string()) {
+            return Err(format!("config.{key} for {} must be a boolean, number or string", kind.as_str()));
+        }
+    }
+    match kind {
+        SourceKind::Sdi => {
+            check_int(kind, config, "input_port", 1, 64)?;
+            check_bool(kind, config, "force_8bit_video")?;
+            check_int(kind, config, "max_time_shift_secs", 0, MAX_TIME_SHIFT_SECS as u64)?;
+        }
+        SourceKind::Ts => {
+            check_text(kind, config, "multicast_ip", false)?;
+            check_int(kind, config, "port", 1, 65535)?;
+            check_bool(kind, config, "enable_ssm")?;
+            check_bool(kind, config, "ts_over_rtp")?;
+            check_int(kind, config, "max_time_shift_secs", 0, MAX_TIME_SHIFT_SECS as u64)?;
+        }
+        SourceKind::Rtmp => {
+            check_text(kind, config, "stream_name", false)?;
+            check_int(kind, config, "listener_port", 1, 65535)?;
+        }
+        SourceKind::Srt => {
+            check_int(kind, config, "latency_ms", 1, SRT_MAX_LATENCY_MS)?;
+            check_int(kind, config, "buffer_bytes", 1, u64::MAX)?;
+            check_int(kind, config, "flow_control_packets", 1, u64::MAX)?;
+            let buffer = config.get("buffer_bytes").and_then(Value::as_u64).unwrap_or(SRT_DEFAULT_BUFFER_BYTES);
+            let flow = config.get("flow_control_packets").and_then(Value::as_u64).unwrap_or(SRT_DEFAULT_FLOW_CONTROL_PACKETS);
+            if flow.saturating_mul(SRT_PACKET_PAYLOAD_BYTES) <= buffer {
+                return Err(format!(
+                    "SRT flow control must satisfy flow_control_packets * {SRT_PACKET_PAYLOAD_BYTES} > buffer_bytes ({} * {SRT_PACKET_PAYLOAD_BYTES} = {} <= {buffer})",
+                    flow,
+                    flow.saturating_mul(SRT_PACKET_PAYLOAD_BYTES)
+                ));
+            }
+        }
+        SourceKind::Ndi => {
+            check_text(kind, config, "stream", true)?;
+            check_int(kind, config, "discovery_port", 1, 65535)?;
+        }
+        SourceKind::St2110 => {
+            check_bool(kind, config, "nmos")?;
+            check_text(kind, config, "registry_api_version", false)?;
+            check_int(kind, config, "node_port", 1, 65535)?;
+            check_int(kind, config, "connection_port", 1, 65535)?;
+            check_int(kind, config, "max_audio_streams", 1, ST2110_DEFAULT_MAX_AUDIO_STREAMS as u64)?;
+        }
+    }
+    Ok(())
+}
+
+/// Build a complete configuration for `kind` from its defaults overlaid with `overlay`.
+/// Unknown keys, wrong types and out-of-range values are rejected.
+pub fn resolve_config(
+    kind: SourceKind,
+    overlay: Option<&serde_json::Map<String, Value>>,
+) -> Result<BTreeMap<String, Value>, String> {
+    let mut cfg = default_config_map(kind);
+    if let Some(o) = overlay {
+        for (key, value) in o {
+            if !cfg.contains_key(key) {
+                return Err(format!("unknown config key '{key}' for {}", kind.as_str()));
+            }
+            cfg.insert(key.clone(), value.clone());
+        }
+    }
+    validate_config(kind, &cfg)?;
+    Ok(cfg)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -285,5 +404,67 @@ mod tests {
         assert_eq!(custom.config.len(), 1);
         assert_eq!(custom.config["latency_ms"], 200);
         assert!(Source::with_config(4, "bad:name", SourceKind::Srt, BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn config_validation_enforces_srt_tuning_and_ranges() {
+        // defaults are valid for every kind
+        for k in SourceKind::ALL {
+            let cfg = default_config_map(k);
+            assert!(validate_config(k, &cfg).is_ok(), "{k:?} defaults must validate");
+            assert_eq!(resolve_config(k, None).unwrap(), cfg);
+        }
+        // SRT defaults satisfy flow_control * 1472 > buffer (81920*1472 = 120,586,240 > 120,000,000)
+        assert_eq!(SRT_DEFAULT_FLOW_CONTROL_PACKETS * SRT_PACKET_PAYLOAD_BYTES, 120_586_240);
+        let mut m = serde_json::Map::new();
+        m.insert("buffer_bytes".into(), json!(120_000_000));
+        m.insert("flow_control_packets".into(), json!(81521)); // 81521*1472 = 119,998,912 <= buffer
+        assert!(resolve_config(SourceKind::Srt, Some(&m)).is_err());
+        m.insert("flow_control_packets".into(), json!(81522)); // 81522*1472 = 120,000,384 > 120,000,000
+        assert_eq!(81522u64 * 1472, 120_000_384);
+        assert!(resolve_config(SourceKind::Srt, Some(&m)).is_ok());
+        for (key, bad) in [
+            ("latency_ms", json!(0)),
+            ("latency_ms", json!(-5)),
+            ("latency_ms", json!(60_001)),
+            ("latency_ms", json!(1.5)),
+            ("latency_ms", json!("120")),
+            ("buffer_bytes", json!(0)),
+            ("buffer_bytes", json!(120_000_000.0)),
+            ("flow_control_packets", json!(0)),
+            ("flow_control_packets", json!(-1)),
+            ("unknown_key", json!(1)),
+        ] {
+            let mut m = serde_json::Map::new();
+            m.insert(key.into(), bad.clone());
+            assert!(resolve_config(SourceKind::Srt, Some(&m)).is_err(), "{key}={bad} must be rejected");
+        }
+        // other kinds
+        for (kind, key, bad) in [
+            (SourceKind::Ts, "port", json!(0)),
+            (SourceKind::Ts, "port", json!(70000)),
+            (SourceKind::Ts, "enable_ssm", json!("yes")),
+            (SourceKind::Ts, "multicast_ip", json!("")),
+            (SourceKind::Sdi, "max_time_shift_secs", json!(11)),
+            (SourceKind::Sdi, "force_8bit_video", json!(1)),
+            (SourceKind::Rtmp, "stream_name", json!("")),
+            (SourceKind::Rtmp, "listener_port", json!(0)),
+            (SourceKind::Ndi, "discovery_port", json!(0)),
+            (SourceKind::St2110, "max_audio_streams", json!(5)),
+            (SourceKind::St2110, "max_audio_streams", json!(0)),
+            (SourceKind::St2110, "nmos", json!("true")),
+            (SourceKind::St2110, "connection_port", json!(0)),
+        ] {
+            let mut m = serde_json::Map::new();
+            m.insert(key.into(), bad.clone());
+            assert!(resolve_config(kind, Some(&m)).is_err(), "{kind:?} {key}={bad} must be rejected");
+        }
+        // valid overlays merge over defaults
+        let mut m = serde_json::Map::new();
+        m.insert("latency_ms".into(), json!(200));
+        let cfg = resolve_config(SourceKind::Srt, Some(&m)).unwrap();
+        assert_eq!(cfg["latency_ms"], 200);
+        assert_eq!(cfg["buffer_bytes"], 120_000_000);
+        assert_eq!(cfg["flow_control_packets"], 81920);
     }
 }

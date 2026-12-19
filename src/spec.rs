@@ -169,6 +169,22 @@ impl CaptureEngine {
         self.workflows.iter().find(|w| w.id == id)
     }
 
+    /// Replace an existing workflow document in place (keeps its id).  The new document
+    /// is validated with the same rules as creation; names stay unique across workflows.
+    pub fn update_workflow_json(&mut self, id: u32, v: &Value) -> Result<Workflow, String> {
+        let wf = parse_workflow(v, id)?;
+        if self.workflows.iter().any(|w| w.id != id && w.name == wf.name) {
+            return Err(format!("workflow name '{}' already exists", wf.name));
+        }
+        match self.workflows.iter_mut().find(|w| w.id == id) {
+            Some(slot) => {
+                *slot = wf.clone();
+                Ok(wf)
+            }
+            None => Err("workflow not found".into()),
+        }
+    }
+
     pub fn remove_workflow(&mut self, id: u32) -> bool {
         let before = self.workflows.len();
         self.workflows.retain(|w| w.id != id);
@@ -185,7 +201,7 @@ impl CaptureEngine {
         };
         let jid = match wf.trigger {
             TriggerKind::WebService => self.queue_job(cid, base_name)?,
-            _ => self.start_channel_now(cid)?,
+            _ => self.start_channel_now_named(cid, base_name)?,
         };
         Ok((cid, jid))
     }
@@ -245,5 +261,30 @@ mod tests {
         assert!(e.remove_workflow(1));
         assert!(e.workflow(1).is_none());
         assert!(e.run_workflow(1, "").is_err());
+    }
+
+    #[test]
+    fn engine_updates_workflow_in_place_and_allows_tape() {
+        let mut e = CaptureEngine::new();
+        e.add_workflow_json(&sample()).unwrap();
+        let tape = json!({"name": "VTR 1 - Tape", "source": "VTR 1", "trigger": "Manual", "actions": ["Tape"]});
+        e.add_workflow_json(&tape).unwrap();
+        assert_eq!(e.workflows[1].actions, vec!["Tape".to_string()]);
+        assert_eq!(e.workflows[1].outputs.len(), 0);
+
+        let edited = json!({"name": "VTR 1 - Tape", "source": "VTR 2", "trigger": "Manual", "actions": ["Tape", "Capture"], "outputs": [{"name": "P", "kind": "File", "template": "{base}"}]});
+        let wf = e.update_workflow_json(2, &edited).unwrap();
+        assert_eq!(wf.id, 2);
+        assert_eq!(wf.source, "VTR 2");
+        assert_eq!(e.workflow(2).unwrap().actions, vec!["Tape".to_string(), "Capture".to_string()]);
+        // renaming onto another workflow's name is rejected and leaves the document intact
+        let mut clash = sample();
+        clash["name"] = json!("SDI 1 - Capture");
+        assert!(e.update_workflow_json(2, &clash).unwrap_err().contains("already exists"));
+        assert_eq!(e.workflow(2).unwrap().source, "VTR 2");
+        // invalid document rejected, missing id rejected
+        assert!(e.update_workflow_json(2, &json!({"name": "x"})).is_err());
+        assert!(e.update_workflow_json(9, &edited).is_err());
+        assert_eq!(e.workflows.len(), 2);
     }
 }

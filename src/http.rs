@@ -1,14 +1,19 @@
 //! Tiny std-only HTTP JSON API for OpenCapture (cleanroom REST contract; own OpenAPI).
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+use crate::groups::{self, Group};
 use crate::openapi;
 use crate::rules;
+use crate::settings;
+use crate::slate;
 use crate::snmp;
-use crate::sources::{self, SourceKind};
+use crate::sources::{self, Source, SourceKind};
 use crate::spec;
+use crate::storage::{self, LiveStore};
 use crate::ui;
-use crate::workflow::{CaptureEngine, Channel, TriggerKind};
+use crate::workflow::{CaptureEngine, Channel, RecordOptions, TriggerKind};
 use serde_json::{json, Value};
 
 /// JSON representation of a channel (shared by list, get and create responses).
@@ -20,15 +25,137 @@ fn channel_json(c: &Channel) -> Value {
     })
 }
 
+/// Percent-decode one path/query component (`+` becomes space only in query strings).
+fn percent_decode(s: &str, plus_as_space: bool) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b'+' if plus_as_space => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// First value of a query-string parameter (empty string when the key has no `=`).
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(k, true) == key {
+            return Some(percent_decode(v, true));
+        }
+    }
+    None
+}
+
+/// Parse a required JSON request body.
+fn json_body(body: &str) -> Result<Value, (u16, Value)> {
+    if body.trim().is_empty() {
+        return Err((400, json!({"error": "request body is empty"})));
+    }
+    serde_json::from_str::<Value>(body).map_err(|e| (400, json!({"error": format!("invalid JSON: {e}")})))
+}
+
+/// Parse the optional record body (`""` and `{}` mean defaults).
+fn record_options(body: &str) -> Result<RecordOptions, (u16, Value)> {
+    if body.trim().is_empty() {
+        return Ok(RecordOptions::default());
+    }
+    let v: Value = serde_json::from_str(body).map_err(|e| (400, json!({"error": format!("invalid JSON: {e}")})))?;
+    RecordOptions::from_json(&v).map_err(|e| (400, json!({"error": e})))
+}
+
+/// Validate the optional `?action=` query filter against the documented workflow actions.
+fn action_filter(query: &str) -> Result<Option<String>, (u16, Value)> {
+    match query_param(query, "action") {
+        None => Ok(None),
+        Some(a) if spec::WORKFLOW_ACTIONS.contains(&a.as_str()) => Ok(Some(a)),
+        Some(a) => Err((400, json!({"error": format!("unknown action '{a}' (expected one of {:?})", spec::WORKFLOW_ACTIONS)}))),
+    }
+}
+
+/// Merge `name`, `kind` and `config` from a source-definition body over `existing`
+/// (for PUT) or defaults (for POST), validating the resulting config for the kind.
+fn source_def_payload(
+    existing: Option<&Source>,
+    v: &Value,
+) -> Result<(String, SourceKind, BTreeMap<String, Value>), String> {
+    let o = v.as_object().ok_or_else(|| "source definition must be a JSON object".to_string())?;
+    let name = match (o.get("name"), existing) {
+        (Some(Value::String(s)), _) => s.trim().to_string(),
+        (Some(_), _) => return Err("name must be a string".into()),
+        (None, Some(e)) => e.name.clone(),
+        (None, None) => return Err("name is required".into()),
+    };
+    rules::validate_source_name(&name)?;
+    let kind = match (o.get("kind"), existing) {
+        (Some(Value::String(s)), _) => SourceKind::parse(s)?,
+        (Some(_), _) => return Err("kind must be a string".into()),
+        (None, Some(e)) => e.kind,
+        (None, None) => return Err("kind is required".into()),
+    };
+    let config_obj = match o.get("config") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(_) => return Err("config must be a JSON object".into()),
+    };
+    let config = if config_obj.is_some() || existing.is_none() || existing.map(|e| e.kind) != Some(kind) {
+        sources::resolve_config(kind, config_obj)?
+    } else {
+        existing.map(|e| e.config.clone()).unwrap_or_default()
+    };
+    Ok((name, kind, config))
+}
+
+fn group_key_matches(g: &Group, key: &str) -> bool {
+    match key.parse::<u32>() {
+        Ok(id) => g.id == id,
+        Err(_) => g.name == key,
+    }
+}
+
 /// Route a request without a body (GET/DELETE convenience).
 pub fn route(engine: &mut CaptureEngine, method: &str, path: &str) -> (u16, Value) {
     route_with_body(engine, method, path, "")
 }
 
-/// Route a request with an optional JSON body (used by POST /api/workflows).
+/// Route a request with an optional JSON body and query string.
 pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, body: &str) -> (u16, Value) {
-    let path = path.split('?').next().unwrap_or(path);
-    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let (path_part, query) = match path.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (path, ""),
+    };
+    let decoded: Vec<String> = path_part
+        .trim_matches('/')
+        .split('/')
+        .map(|p| percent_decode(p, false))
+        .collect();
+    let parts: Vec<&str> = decoded.iter().map(String::as_str).collect();
     match (method, parts.as_slice()) {
         ("GET", ["health"]) => (200, json!({"status": "ok", "service": "opencapture"})),
         ("GET", ["api", "version"]) => (200, json!({"name": "opencapture", "version": env!("CARGO_PKG_VERSION")})),
@@ -43,6 +170,264 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 "srt_defaults": sources::default_config(SourceKind::Srt),
             }))
         }
+
+        // ---------------- Source definitions store ----------------
+        ("GET", ["api", "source-defs"]) => {
+            let list: Vec<Value> = engine.source_defs.iter().map(Source::to_json).collect();
+            (200, json!({"source_defs": list, "count": engine.source_defs.len()}))
+        }
+        ("POST", ["api", "source-defs"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let (name, kind, config) = match source_def_payload(None, &v) {
+                Ok(x) => x,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            if engine.source_defs.iter().any(|s| s.name == name) {
+                return (409, json!({"error": format!("source definition name '{name}' already exists")}));
+            }
+            let id = engine.alloc_source_def_id();
+            let def = match Source::with_config(id, name, kind, config) {
+                Ok(d) => d,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let out = def.to_json();
+            engine.source_defs.push(def);
+            (201, json!({"ok": true, "id": id, "source_def": out}))
+        }
+        ("GET", ["api", "source-defs", id]) => {
+            let Ok(sid) = id.parse::<u32>() else { return (400, json!({"error": "bad source definition id"})); };
+            match engine.source_def(sid) {
+                Some(d) => (200, d.to_json()),
+                None => (404, json!({"error": "source definition not found"})),
+            }
+        }
+        ("PUT", ["api", "source-defs", id]) => {
+            let Ok(sid) = id.parse::<u32>() else { return (400, json!({"error": "bad source definition id"})); };
+            let Some(existing) = engine.source_def(sid).cloned() else {
+                return (404, json!({"error": "source definition not found"}));
+            };
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let (name, kind, config) = match source_def_payload(Some(&existing), &v) {
+                Ok(x) => x,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            if engine.source_defs.iter().any(|s| s.id != sid && s.name == name) {
+                return (409, json!({"error": format!("source definition name '{name}' already exists")}));
+            }
+            let updated = match Source::with_config(sid, name, kind, config) {
+                Ok(d) => d,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let out = updated.to_json();
+            if let Some(slot) = engine.source_defs.iter_mut().find(|s| s.id == sid) {
+                *slot = updated;
+            }
+            (200, json!({"ok": true, "id": sid, "source_def": out}))
+        }
+        ("DELETE", ["api", "source-defs", id]) => {
+            let Ok(sid) = id.parse::<u32>() else { return (400, json!({"error": "bad source definition id"})); };
+            if engine.remove_source_def(sid) {
+                (200, json!({"ok": true, "deleted": sid}))
+            } else {
+                (404, json!({"error": "source definition not found"}))
+            }
+        }
+
+        // ---------------- Live Stores store ----------------
+        ("GET", ["api", "stores"]) => {
+            let warn = engine.settings.warn_pct;
+            let critical = engine.settings.critical_pct;
+            let list: Vec<Value> = engine.stores.iter().map(|s| {
+                let used = engine.store_usage.get(&s.name).copied().unwrap_or(0.0);
+                storage::store_view(s, used, warn, critical)
+            }).collect();
+            (200, json!({
+                "stores": list,
+                "count": engine.stores.len(),
+                "thresholds": engine.settings.thresholds_json(),
+                "defaults": {
+                    "live_store_drive": storage::DEFAULT_LIVE_STORE_DRIVE,
+                    "warn_pct": storage::DEFAULT_WARN_PCT,
+                    "critical_pct": storage::DEFAULT_CRITICAL_PCT,
+                    "job_expiry_hours": storage::DEFAULT_JOB_EXPIRY_HOURS,
+                }
+            }))
+        }
+        ("POST", ["api", "stores"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "store must be a JSON object"}));
+            };
+            let name = match o.get("name") {
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(_) => return (400, json!({"error": "store name must be a string"})),
+                None => String::new(),
+            };
+            let location = match o.get("location") {
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(_) => return (400, json!({"error": "store location must be a string"})),
+                None => String::new(),
+            };
+            let alias = match o.get("alias") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(_) => return (400, json!({"error": "store alias must be a string"})),
+            };
+            let enabled = match o.get("enabled") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return (400, json!({"error": "store enabled must be a boolean"})),
+            };
+            let used_pct = match o.get("used_pct") {
+                None | Some(Value::Null) => 0.0f32,
+                Some(x) => match x.as_f64().map(storage::validate_used_pct) {
+                    Some(Ok(u)) => u,
+                    Some(Err(e)) => return (400, json!({"error": e})),
+                    None => return (400, json!({"error": "used_pct must be a number between 0 and 100"})),
+                },
+            };
+            let store = LiveStore { name: name.clone(), location, alias, enabled };
+            if let Err(e) = storage::validate_live_store(&store) {
+                return (400, json!({"error": e}));
+            }
+            if engine.store(&name).is_some() {
+                return (409, json!({"error": format!("live store '{name}' already exists")}));
+            }
+            let view = storage::store_view(&store, used_pct, engine.settings.warn_pct, engine.settings.critical_pct);
+            engine.stores.push(store);
+            engine.store_usage.insert(name, used_pct);
+            (201, json!({"ok": true, "store": view}))
+        }
+        ("DELETE", ["api", "stores", name]) => {
+            if let Some(pos) = engine.stores.iter().position(|s| s.name == *name) {
+                let removed = engine.stores.remove(pos);
+                engine.store_usage.remove(&removed.name);
+                (200, json!({"ok": true, "deleted": removed.name}))
+            } else {
+                (404, json!({"error": "live store not found"}))
+            }
+        }
+        ("DELETE", ["api", "stores"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(name) = v.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                return (400, json!({"error": "store name is required"}));
+            };
+            if let Some(pos) = engine.stores.iter().position(|s| s.name == name) {
+                let removed = engine.stores.remove(pos);
+                engine.store_usage.remove(&removed.name);
+                (200, json!({"ok": true, "deleted": removed.name}))
+            } else {
+                (404, json!({"error": "live store not found"}))
+            }
+        }
+
+        // ---------------- Group Portal groups store ----------------
+        ("GET", ["api", "groups"]) => {
+            let list: Vec<Value> = engine.groups.iter().map(Group::to_json).collect();
+            (200, json!({"groups": list, "count": engine.groups.len(), "roles": groups::GROUP_ROLES}))
+        }
+        ("POST", ["api", "groups"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let mut group = match groups::parse_group(&v, 0) {
+                Ok(g) => g,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            if engine.groups.iter().any(|g| g.name == group.name) {
+                return (409, json!({"error": format!("group name '{}' already exists", group.name)}));
+            }
+            let id = engine.alloc_group_id();
+            group.id = id;
+            let out = group.to_json();
+            engine.groups.push(group);
+            (201, json!({"ok": true, "id": id, "group": out}))
+        }
+        ("PUT", ["api", "groups", key]) => {
+            let Some(pos) = engine.groups.iter().position(|g| group_key_matches(g, key)) else {
+                return (404, json!({"error": "group not found"}));
+            };
+            let existing = engine.groups[pos].clone();
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "group must be a JSON object"}));
+            };
+            let mut merged = existing.to_json();
+            if let Some(m) = merged.as_object_mut() {
+                for field in ["name", "address", "port", "users"] {
+                    if let Some(value) = o.get(field) {
+                        m.insert(field.to_string(), value.clone());
+                    }
+                }
+            }
+            let updated = match groups::parse_group(&merged, existing.id) {
+                Ok(g) => g,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            if engine.groups.iter().any(|g| g.id != existing.id && g.name == updated.name) {
+                return (409, json!({"error": format!("group name '{}' already exists", updated.name)}));
+            }
+            let out = updated.to_json();
+            engine.groups[pos] = updated;
+            (200, json!({"ok": true, "id": existing.id, "group": out}))
+        }
+        ("DELETE", ["api", "groups", key]) => {
+            let Some(pos) = engine.groups.iter().position(|g| group_key_matches(g, key)) else {
+                return (404, json!({"error": "group not found"}));
+            };
+            let removed = engine.groups.remove(pos);
+            (200, json!({"ok": true, "deleted": removed.id, "name": removed.name}))
+        }
+        ("DELETE", ["api", "groups"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let key = match (v.get("id"), v.get("name")) {
+                (Some(id), _) if id.is_u64() => id.as_u64().map(|n| n.to_string()),
+                (_, Some(Value::String(s))) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => None,
+            };
+            let Some(key) = key else {
+                return (400, json!({"error": "group id or name is required"}));
+            };
+            let Some(pos) = engine.groups.iter().position(|g| group_key_matches(g, &key)) else {
+                return (404, json!({"error": "group not found"}));
+            };
+            let removed = engine.groups.remove(pos);
+            (200, json!({"ok": true, "deleted": removed.id, "name": removed.name}))
+        }
+
+        // ---------------- Console settings ----------------
+        ("GET", ["api", "settings"]) => {
+            let mut out = engine.settings.to_json();
+            if let Some(o) = out.as_object_mut() {
+                o.insert("defaults".into(), json!({
+                    "live_stream_url": settings::DEFAULT_LIVE_STREAM_URL,
+                    "thresholds": {
+                        "warn_pct": storage::DEFAULT_WARN_PCT,
+                        "critical_pct": storage::DEFAULT_CRITICAL_PCT,
+                        "job_expiry_hours": storage::DEFAULT_JOB_EXPIRY_HOURS,
+                    }
+                }));
+            }
+            (200, out)
+        }
+        ("POST", ["api", "settings"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            match engine.settings.apply_patch(&v) {
+                Ok(()) => {
+                    let mut out = engine.settings.to_json();
+                    if let Some(o) = out.as_object_mut() {
+                        o.insert("ok".into(), json!(true));
+                    }
+                    (200, out)
+                }
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+
+        // ---------------- Derived channel groups ----------------
+        ("GET", ["api", "channel-groups"]) => {
+            let list: Vec<Value> = engine.channel_groups().iter().map(|g| g.to_json()).collect();
+            (200, json!({"groups": list}))
+        }
+
         ("GET", ["api", "schedule-info"]) => (200, json!({
             "recurring_default_port": crate::schedule::RECURRING_DEFAULT_PORT,
             "web_service_default_port": crate::schedule::WEB_SERVICE_DEFAULT_PORT,
@@ -146,14 +531,24 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             }))
         }
         ("GET", ["api", "jobs"]) => {
-            let list: Vec<Value> = engine.jobs.iter().map(|j| json!({
-                "id": j.id, "channel_id": j.channel_id, "base_name": j.base_name, "state": j.state.as_str()
-            })).collect();
+            let filter = match action_filter(query) { Ok(f) => f, Err(e) => return e };
+            let list: Vec<Value> = engine.jobs.iter().filter(|j| match &filter {
+                None => true,
+                Some(action) => engine.channel(j.channel_id).map(|ch| {
+                    engine.workflows.iter().any(|w| w.name == ch.name && w.actions.iter().any(|a| a == action))
+                }).unwrap_or(false),
+            }).map(|j| j.to_json()).collect();
             (200, json!({"jobs": list}))
         }
         ("GET", ["api", "workflows"]) => {
-            let list: Vec<Value> = engine.workflows.iter().map(|w| w.to_json()).collect();
-            (200, json!({"workflows": list}))
+            let filter = match action_filter(query) { Ok(f) => f, Err(e) => return e };
+            let list: Vec<Value> = engine.workflows.iter()
+                .filter(|w| match &filter {
+                    None => true,
+                    Some(action) => w.actions.iter().any(|a| a == action),
+                })
+                .map(|w| w.to_json()).collect();
+            (200, json!({"workflows": list, "count": list.len()}))
         }
         ("POST", ["api", "jobs", id, "start"]) => {
             let Ok(jid) = id.parse::<u64>() else { return (400, json!({"error": "bad job id"})); };
@@ -185,6 +580,16 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 None => (404, json!({"error": "workflow not found"})),
             }
         }
+        ("PUT", ["api", "workflows", id]) => {
+            let Ok(wid) = id.parse::<u32>() else { return (400, json!({"error": "bad workflow id"})); };
+            if engine.workflow(wid).is_none() { return (404, json!({"error": "workflow not found"})); }
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            match engine.update_workflow_json(wid, &v) {
+                Ok(wf) => (200, json!({"ok": true, "id": wf.id, "workflow": wf.to_json()})),
+                Err(e) if e.contains("already exists") => (409, json!({"error": e})),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
         ("DELETE", ["api", "workflows", id]) => {
             let Ok(wid) = id.parse::<u32>() else { return (400, json!({"error": "bad workflow id"})); };
             if engine.remove_workflow(wid) {
@@ -208,10 +613,33 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             }
         }
         ("POST", ["api", "channels", id, action]) => {
-            let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad channel id"})) };
+            let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad channel id"})); };
             if engine.channel(cid).is_none() { return (404, json!({"error": "channel not found"})); }
             let res = match *action {
-                "record" => engine.start_channel_now(cid).map(|jid| json!({"ok": true, "job": jid, "state": engine.channel(cid).unwrap().state.as_str()})),
+                "record" => {
+                    let opts = match record_options(body) { Ok(o) => o, Err(e) => return e };
+                    if let Err(e) = crate::workflow::plan_record(&opts, crate::workflow::now_seconds_of_day()) {
+                        return (400, json!({"error": e}));
+                    }
+                    engine.start_channel_recording(cid, &opts).map(|jid| {
+                        let job = engine.job(jid).cloned();
+                        let mut out = json!({
+                            "ok": true, "job": jid,
+                            "state": engine.channel(cid).unwrap().state.as_str(),
+                        });
+                        if let Some(j) = job {
+                            out["base_name"] = json!(j.base_name);
+                            out["timed"] = json!(j.timed);
+                            out["start_timecode"] = json!(j.start_timecode);
+                            out["stop_timecode"] = json!(j.stop_timecode);
+                            out["duration_secs"] = json!(j.duration_secs);
+                            out["ignore_discontinuity"] = json!(j.ignore_discontinuity);
+                            out["start_offset_secs"] = json!(j.start_offset_secs);
+                            out["next_day"] = json!(j.next_day);
+                        }
+                        out
+                    })
+                }
                 "queue" => {
                     let base = serde_json::from_str::<Value>(body).ok()
                         .and_then(|v| v.get("base_name").and_then(Value::as_str).map(str::to_string))
@@ -226,6 +654,26 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             match res { Ok(v) => (200, v), Err(e) => (409, json!({"error": e})) }
         }
         _ => (404, json!({"error": "not found"})),
+    }
+}
+
+/// Serve the generated channel preview slate at `GET /api/channels/{id}/slate.svg`.
+/// Returns `None` for any other path so the caller falls through to the JSON router.
+pub fn slate_response(engine: &CaptureEngine, method: &str, path: &str) -> Option<(u16, &'static str, String)> {
+    let path_only = path.split('?').next().unwrap_or(path);
+    let segs: Vec<&str> = path_only.trim_matches('/').split('/').collect();
+    if segs.len() != 4 || segs[0] != "api" || segs[1] != "channels" || segs[3] != "slate.svg" {
+        return None;
+    }
+    if method != "GET" {
+        return Some((405, ui::JSON, r#"{"error":"method not allowed"}"#.to_string()));
+    }
+    let Ok(cid) = segs[2].parse::<u32>() else {
+        return Some((400, ui::JSON, json!({"error": "bad channel id"}).to_string()));
+    };
+    match engine.channel(cid) {
+        Some(c) => Some((200, slate::CONTENT_TYPE, slate::channel_slate(c))),
+        None => Some((404, ui::JSON, json!({"error": "channel not found"}).to_string())),
     }
 }
 
@@ -274,14 +722,17 @@ fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine) {
     let mut first = head.lines().next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("");
     let path = first.next().unwrap_or("/");
-    // Embedded Web GUI routes first (`/`, `/ui/app.js`, `/ui/style.css`); everything else is JSON API.
-    let (status, content_type, text) = match ui::asset(method, path) {
-        Some((status, content_type, asset_body)) => (status, content_type, asset_body.to_string()),
-        None => {
-            let (status, out) = route_with_body(engine, method, path, &body);
-            let text = serde_json::to_string(&out).unwrap_or_else(|_| "{}".into());
-            (status, ui::JSON, text)
-        }
+    // Generated SVG slates and the embedded Web GUI routes first; everything else is JSON API.
+    let (status, content_type, text) = match slate_response(engine, method, path) {
+        Some((status, content_type, svg)) => (status, content_type, svg),
+        None => match ui::asset(method, path) {
+            Some((status, content_type, asset_body)) => (status, content_type, asset_body.to_string()),
+            None => {
+                let (status, out) = route_with_body(engine, method, path, &body);
+                let text = serde_json::to_string(&out).unwrap_or_else(|_| "{}".into());
+                (status, ui::JSON, text)
+            }
+        },
     };
     let reason = match status {
         200 => "OK", 201 => "Created", 400 => "Bad Request", 404 => "Not Found",
@@ -514,5 +965,444 @@ mod tests {
         assert!(ts["defaults"]["multicast_ip"].is_string());
         assert!(ts["defaults"]["port"].is_number());
         assert_eq!(route(&mut e, "POST", "/api/source-types").0, 404);
+    }
+
+    // ------------------------- new stores & actions -------------------------
+
+    #[test]
+    fn source_defs_crud_validates_name_kind_and_srt_tuning() {
+        let mut e = CaptureEngine::new();
+        let (st, list) = route(&mut e, "GET", "/api/source-defs");
+        assert_eq!(st, 200);
+        assert_eq!(list["source_defs"].as_array().unwrap().len(), 0);
+
+        // create with defaults
+        let (st, out) = route_with_body(&mut e, "POST", "/api/source-defs", r#"{"name":"SRT 1","kind":"SRT"}"#);
+        assert_eq!(st, 201, "{out}");
+        assert_eq!(out["id"], 1);
+        assert_eq!(out["source_def"]["kind"], "SRT");
+        assert_eq!(out["source_def"]["config"]["latency_ms"], 120);
+        assert_eq!(out["source_def"]["config"]["buffer_bytes"], 120000000);
+        assert_eq!(out["source_def"]["config"]["flow_control_packets"], 81920);
+
+        // create with config overlay (case-insensitive kind alias)
+        let (st, out) = route_with_body(&mut e, "POST", "/api/source-defs",
+            r#"{"name":"TS Main","kind":"mpegts","config":{"port":5000,"ts_over_rtp":true}}"#);
+        assert_eq!(st, 201, "{out}");
+        assert_eq!(out["id"], 2);
+        assert_eq!(out["source_def"]["kind"], "TS");
+        assert_eq!(out["source_def"]["config"]["port"], 5000);
+        assert_eq!(out["source_def"]["config"]["ts_over_rtp"], true);
+        assert_eq!(out["source_def"]["config"]["multicast_ip"], "239.0.0.1");
+
+        // duplicates and validation errors
+        assert_eq!(route_with_body(&mut e, "POST", "/api/source-defs", r#"{"name":"SRT 1","kind":"SRT"}"#).0, 409);
+        for bad in [
+            r#"{"name":"","kind":"SRT"}"#,
+            r#"{"name":"bad/name","kind":"SRT"}"#,
+            r#"{"name":"cam:1","kind":"SDI"}"#,
+            r#"{"name":"x","kind":"UnknownKind"}"#,
+            r#"{"name":"x"}"#,
+            r#"{"kind":"SDI"}"#,
+            r#"{"name":"x","kind":"SRT","config":{"latency_ms":0}}"#,
+            r#"{"name":"x","kind":"SRT","config":{"buffer_bytes":0}}"#,
+            r#"{"name":"x","kind":"SRT","config":{"buffer_bytes":120000000,"flow_control_packets":80000}}"#,
+            r#"{"name":"x","kind":"SRT","config":{"latency_ms":"fast"}}"#,
+            r#"{"name":"x","kind":"SRT","config":{"bogus":1}}"#,
+            r#"{"name":"x","kind":"SDI","config":[]}"#,
+            r#"{"name":"x","kind":"TS","config":{"port":70000}}"#,
+            r#"{"name":"x","kind":"ST2110","config":{"max_audio_streams":5}}"#,
+            "{",
+            "",
+        ] {
+            let (st, out) = route_with_body(&mut e, "POST", "/api/source-defs", bad);
+            assert_eq!(st, 400, "{bad} -> {out}");
+            assert!(out["error"].is_string());
+        }
+        assert_eq!(route(&mut e, "GET", "/api/source-defs").1["source_defs"].as_array().unwrap().len(), 2);
+
+        // GET one
+        assert_eq!(route(&mut e, "GET", "/api/source-defs/1").1["name"], "SRT 1");
+        assert_eq!(route(&mut e, "GET", "/api/source-defs/99").0, 404);
+        assert_eq!(route(&mut e, "GET", "/api/source-defs/abc").0, 400);
+
+        // PUT partial update keeps other fields
+        let (st, out) = route_with_body(&mut e, "PUT", "/api/source-defs/1",
+            r#"{"config":{"latency_ms":200,"buffer_bytes":120000000,"flow_control_packets":90000}}"#);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["source_def"]["name"], "SRT 1");
+        assert_eq!(out["source_def"]["config"]["latency_ms"], 200);
+        assert_eq!(out["source_def"]["config"]["flow_control_packets"], 90000);
+        // invalid PUT rejected and leaves the stored def untouched
+        assert_eq!(route_with_body(&mut e, "PUT", "/api/source-defs/1", r#"{"config":{"latency_ms":0}}"#).0, 400);
+        assert_eq!(route_with_body(&mut e, "PUT", "/api/source-defs/1", r#"{"name":"TS Main"}"#).0, 409);
+        assert_eq!(route_with_body(&mut e, "PUT", "/api/source-defs/1", r#"{"name":"bad:name"}"#).0, 400);
+        assert_eq!(route_with_body(&mut e, "PUT", "/api/source-defs/99", r#"{"name":"n"}"#).0, 404);
+        assert_eq!(route(&mut e, "GET", "/api/source-defs/1").1["config"]["latency_ms"], 200);
+        // changing kind with no config resets to that kind's defaults
+        let (st, out) = route_with_body(&mut e, "PUT", "/api/source-defs/1", r#"{"kind":"NDI"}"#);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["source_def"]["kind"], "NDI");
+        assert_eq!(out["source_def"]["config"]["discovery_port"], 5960);
+
+        // DELETE
+        assert_eq!(route(&mut e, "DELETE", "/api/source-defs/1").0, 200);
+        assert_eq!(route(&mut e, "DELETE", "/api/source-defs/1").0, 404);
+        assert_eq!(route(&mut e, "GET", "/api/source-defs").1["source_defs"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stores_crud_unc_alias_and_disk_state() {
+        let mut e = CaptureEngine::new();
+        let (st, list) = route(&mut e, "GET", "/api/stores");
+        assert_eq!(st, 200);
+        assert_eq!(list["stores"].as_array().unwrap().len(), 0);
+        assert_eq!(list["thresholds"]["warn_pct"], 90);
+        assert_eq!(list["thresholds"]["critical_pct"], 98);
+        assert_eq!(list["thresholds"]["job_expiry_hours"], 24);
+        assert_eq!(list["defaults"]["live_store_drive"], "D:\\");
+
+        let (st, out) = route_with_body(&mut e, "POST", "/api/stores", r#"{"name":"Local","location":"D:\\media"}"#);
+        assert_eq!(st, 201, "{out}");
+        assert_eq!(out["store"]["name"], "Local");
+        assert_eq!(out["store"]["location"], "D:\\media");
+        assert_eq!(out["store"]["alias"], "");
+        assert_eq!(out["store"]["enabled"], true);
+        assert_eq!(out["store"]["used_pct"], 0.0);
+        assert_eq!(out["store"]["disk_state"], "Ok");
+
+        // duplicate -> 409
+        assert_eq!(route_with_body(&mut e, "POST", "/api/stores", r#"{"name":"Local","location":"E:\\x"}"#).0, 409);
+
+        // validation errors: required fields, alias needs both UNC
+        for bad in [
+            r#"{"location":"D:\\m"}"#,
+            r#"{"name":"s"}"#,
+            r#"{"name":"","location":"D:\\m"}"#,
+            r#"{"name":"s","location":"  "}"#,
+            r#"{"name":"s","location":"D:\\m","alias":"\\\\srv\\alias"}"#,
+            r#"{"name":"s","location":"\\\\srv\\share","alias":"D:\\alias"}"#,
+            r#"{"name":"s","location":"\\\\srv\\share","alias":"\\\\"}"#,
+            r#"{"name":"s","location":"\\\\srv\\share","alias":"//srv/alias"}"#,
+            r#"{"name":"s","location":"D:\\m","used_pct":150}"#,
+            r#"{"name":"s","location":"D:\\m","used_pct":-1}"#,
+            r#"{"name":"s","location":"D:\\m","used_pct":"x"}"#,
+            r#"{"name":"s","location":"D:\\m","enabled":"yes"}"#,
+            r#"{"name":5,"location":"D:\\m"}"#,
+            r#"[]"#,
+            "",
+        ] {
+            let (st, out) = route_with_body(&mut e, "POST", "/api/stores", bad);
+            assert_eq!(st, 400, "{bad} -> {out}");
+            assert!(out["error"].is_string());
+        }
+
+        // UNC location + UNC alias accepted; disk_state from thresholds
+        let (st, out) = route_with_body(&mut e, "POST", "/api/stores",
+            r#"{"name":"Array A","location":"\\\\srv\\share\\media","alias":"\\\\srv\\alias\\media","used_pct":91.5}"#);
+        assert_eq!(st, 201, "{out}");
+        assert_eq!(out["store"]["alias"], "\\\\srv\\alias\\media");
+        assert_eq!(out["store"]["disk_state"], "Warning");
+
+        let (st, out) = route_with_body(&mut e, "POST", "/api/stores",
+            r#"{"name":"Array B","location":"\\\\srv\\share2","used_pct":98}"#);
+        assert_eq!(st, 201, "{out}");
+        assert_eq!(out["store"]["disk_state"], "Critical");
+
+        let (_, list) = route(&mut e, "GET", "/api/stores");
+        assert_eq!(list["stores"].as_array().unwrap().len(), 3);
+        assert_eq!(list["stores"][1]["name"], "Array A");
+        assert_eq!(list["stores"][2]["disk_state"], "Critical");
+
+        // thresholds follow settings
+        let (st, _) = route_with_body(&mut e, "POST", "/api/settings", r#"{"warn_pct":95,"critical_pct":99}"#);
+        assert_eq!(st, 200);
+        let (_, list) = route(&mut e, "GET", "/api/stores");
+        assert_eq!(list["stores"][1]["disk_state"], "Ok");
+        assert_eq!(list["stores"][2]["disk_state"], "Warning");
+
+        // DELETE by name (percent-decoded) and 404 when unknown
+        assert_eq!(route(&mut e, "DELETE", "/api/stores/Array%20A").0, 200);
+        assert_eq!(route(&mut e, "DELETE", "/api/stores/Array%20A").0, 404);
+        assert_eq!(route(&mut e, "GET", "/api/stores").1["stores"].as_array().unwrap().len(), 2);
+        // DELETE with a JSON body {name} targets the same store
+        assert_eq!(route_with_body(&mut e, "DELETE", "/api/stores", r#"{"name":"Array B"}"#).0, 200);
+        assert_eq!(route_with_body(&mut e, "DELETE", "/api/stores", r#"{"name":"Array B"}"#).0, 404);
+        assert_eq!(route_with_body(&mut e, "DELETE", "/api/stores", r#"{}"#).0, 400);
+        assert_eq!(route(&mut e, "GET", "/api/stores").1["stores"].as_array().unwrap().len(), 1);
+        assert_eq!(route_with_body(&mut e, "POST", "/api/stores", r#"{"name":"Array A","location":"D:\\x"}"#).0, 201);
+    }
+
+    #[test]
+    fn groups_crud_and_validation() {
+        let mut e = CaptureEngine::new();
+        let (st, list) = route(&mut e, "GET", "/api/groups");
+        assert_eq!(st, 200);
+        assert_eq!(list["groups"].as_array().unwrap().len(), 0);
+        assert_eq!(list["roles"].as_array().unwrap().len(), 4);
+
+        let (st, out) = route_with_body(&mut e, "POST", "/api/groups",
+            r#"{"name":"Studio A","address":"10.0.0.20","port":8084,"users":[{"name":"alice","role":"Administrator"},"bob"]}"#);
+        assert_eq!(st, 201, "{out}");
+        assert_eq!(out["id"], 1);
+        assert_eq!(out["group"]["name"], "Studio A");
+        assert_eq!(out["group"]["address"], "10.0.0.20");
+        assert_eq!(out["group"]["port"], 8084);
+        assert_eq!(out["group"]["users"].as_array().unwrap().len(), 2);
+        assert_eq!(out["group"]["users"][0]["role"], "Administrator");
+        assert_eq!(out["group"]["users"][1]["role"], "Operator");
+
+        // port defaults to 8084
+        let (st, out) = route_with_body(&mut e, "POST", "/api/groups", r#"{"name":"Gallery","address":"gallery.local"}"#);
+        assert_eq!(st, 201, "{out}");
+        assert_eq!(out["group"]["port"], 8084);
+        assert_eq!(out["group"]["users"], json!([]));
+
+        // duplicate name -> 409
+        assert_eq!(route_with_body(&mut e, "POST", "/api/groups", r#"{"name":"Studio A","address":"x"}"#).0, 409);
+
+        for bad in [
+            r#"{"address":"a"}"#,
+            r#"{"name":"g"}"#,
+            r#"{"name":"","address":"a"}"#,
+            r#"{"name":"g","address":""}"#,
+            r#"{"name":"g","address":"a b"}"#,
+            r#"{"name":"g","address":"a","port":0}"#,
+            r#"{"name":"g","address":"a","port":65536}"#,
+            r#"{"name":"g","address":"a","port":"8084"}"#,
+            r#"{"name":"g","address":"a","users":"alice"}"#,
+            r#"{"name":"g","address":"a","users":[{"name":"alice","role":"Root"}]}"#,
+            r#"{"name":"g","address":"a","users":[{"name":"a"},{"name":"a"}]}"#,
+            r#"[]"#,
+            "",
+        ] {
+            let (st, out) = route_with_body(&mut e, "POST", "/api/groups", bad);
+            assert_eq!(st, 400, "{bad} -> {out}");
+        }
+
+        // PUT updates fields; duplicate rename -> 409; missing -> 404
+        let (st, out) = route_with_body(&mut e, "PUT", "/api/groups/1", r#"{"port":9000,"users":["carol"]}"#);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["group"]["name"], "Studio A");
+        assert_eq!(out["group"]["port"], 9000);
+        assert_eq!(out["group"]["users"][0]["name"], "carol");
+        assert_eq!(route_with_body(&mut e, "PUT", "/api/groups/1", r#"{"name":"Gallery"}"#).0, 409);
+        assert_eq!(route_with_body(&mut e, "PUT", "/api/groups/1", r#"{"port":0}"#).0, 400);
+        assert_eq!(route_with_body(&mut e, "PUT", "/api/groups/77", r#"{"name":"x"}"#).0, 404);
+
+        // DELETE by id and by (decoded) name
+        assert_eq!(route(&mut e, "DELETE", "/api/groups/1").0, 200);
+        assert_eq!(route(&mut e, "DELETE", "/api/groups/1").0, 404);
+        assert_eq!(route(&mut e, "DELETE", "/api/groups/Gallery").0, 200);
+        assert_eq!(route(&mut e, "GET", "/api/groups").1["groups"].as_array().unwrap().len(), 0);
+        // DELETE with a JSON body {name} (or {id}) targets the same group
+        let (st, out) = route_with_body(&mut e, "POST", "/api/groups", r#"{"name":"Body Group","address":"h"}"#);
+        assert_eq!(st, 201, "{out}");
+        assert_eq!(route_with_body(&mut e, "DELETE", "/api/groups", r#"{"name":"Body Group"}"#).0, 200);
+        assert_eq!(route_with_body(&mut e, "DELETE", "/api/groups", r#"{"name":"Body Group"}"#).0, 404);
+        assert_eq!(route_with_body(&mut e, "DELETE", "/api/groups", r#"{}"#).0, 400);
+        assert_eq!(route_with_body(&mut e, "POST", "/api/groups", "").0, 400);
+    }
+
+    #[test]
+    fn settings_route_live_stream_url_and_thresholds() {
+        let mut e = CaptureEngine::new();
+        let (st, s) = route(&mut e, "GET", "/api/settings");
+        assert_eq!(st, 200);
+        assert_eq!(s["live_stream_url"], "http://localhost:8089/");
+        assert_eq!(s["thresholds"]["warn_pct"], 90);
+        assert_eq!(s["defaults"]["live_stream_url"], "http://localhost:8089/");
+
+        let (st, s) = route_with_body(&mut e, "POST", "/api/settings",
+            r#"{"live_stream_url":"https://stream.example:8443/live","warn_pct":85,"critical_pct":96,"job_expiry_hours":48}"#);
+        assert_eq!(st, 200, "{s}");
+        assert_eq!(s["live_stream_url"], "https://stream.example:8443/live");
+        assert_eq!(s["thresholds"]["warn_pct"], 85);
+        assert_eq!(s["thresholds"]["critical_pct"], 96);
+        assert_eq!(s["thresholds"]["job_expiry_hours"], 48);
+
+        // partial update keeps other values
+        let (st, s) = route_with_body(&mut e, "POST", "/api/settings", r#"{"live_stream_url":"http://10.0.0.5:8089/"}"#);
+        assert_eq!(st, 200);
+        assert_eq!(s["live_stream_url"], "http://10.0.0.5:8089/");
+        assert_eq!(s["thresholds"]["job_expiry_hours"], 48);
+
+        for bad in [
+            r#"{"live_stream_url":""}"#,
+            r#"{"live_stream_url":"ftp://host/"}"#,
+            r#"{"live_stream_url":"javascript:alert(1)"}"#,
+            r#"{"live_stream_url":"localhost:8089"}"#,
+            r#"{"live_stream_url":"http://bad host/"}"#,
+            r#"{"live_stream_url":5}"#,
+            r#"{"warn_pct":96}"#,
+            r#"{"critical_pct":85}"#,
+            r#"{"warn_pct":0}"#,
+            r#"{"job_expiry_hours":-1}"#,
+            r#"{"thresholds":[]}"#,
+            "[]",
+            "",
+            "{",
+        ] {
+            let (st, out) = route_with_body(&mut e, "POST", "/api/settings", bad);
+            assert_eq!(st, 400, "{bad} -> {out}");
+        }
+        let (_, s) = route(&mut e, "GET", "/api/settings");
+        assert_eq!(s["live_stream_url"], "http://10.0.0.5:8089/");
+        assert_eq!(s["thresholds"]["warn_pct"], 85);
+    }
+
+    #[test]
+    fn channel_groups_route_and_tape_filtering() {
+        let mut e = CaptureEngine::new();
+        let (st, g) = route(&mut e, "GET", "/api/channel-groups");
+        assert_eq!(st, 200);
+        assert_eq!(g["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(g["groups"][0]["key"], "all");
+        assert_eq!(g["groups"][0]["count"], 0);
+
+        route_with_body(&mut e, "POST", "/api/channels", r#"{"name":"SDI 1 - Capture","source":"SDI 1","trigger":"Manual"}"#);
+        route_with_body(&mut e, "POST", "/api/channels", r#"{"name":"SDI 2 - Capture","source":"SDI 2","trigger":"Manual"}"#);
+        route_with_body(&mut e, "POST", "/api/channels", r#"{"name":"SRT 1 - WebService","source":"SRT 1","trigger":"WebService"}"#);
+        let (_, g) = route(&mut e, "GET", "/api/channel-groups");
+        let groups = g["groups"].as_array().unwrap();
+        let keys: Vec<&str> = groups.iter().map(|x| x["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, ["all", "trigger:Manual", "trigger:WebService", "source:SDI 1", "source:SDI 2", "source:SRT 1"]);
+        assert_eq!(groups[0]["name"], "All Channels");
+        assert_eq!(groups[0]["count"], 3);
+        assert_eq!(groups[0]["channel_ids"], json!([1, 2, 3]));
+        assert_eq!(groups[1]["kind"], "trigger");
+        assert_eq!(groups[1]["channel_ids"], json!([1, 2]));
+        assert_eq!(groups[3]["kind"], "source");
+        assert_eq!(groups[3]["name"], "SDI 1");
+        assert_eq!(groups[3]["count"], 1);
+
+        // workflows: Tape action allowed; filter by ?action=
+        let tape = r#"{"name":"VTR 1 - Tape","source":"VTR 1","trigger":"Manual","actions":["Tape"]}"#;
+        let (st, _) = route_with_body(&mut e, "POST", "/api/workflows", tape);
+        assert_eq!(st, 201);
+        let cap = r#"{"name":"SDI 1 - Capture","source":"SDI 1","trigger":"Manual","actions":["Capture"],"outputs":[{"name":"Primary","kind":"Mimir","template":"{base}.{index}"}]}"#;
+        assert_eq!(route_with_body(&mut e, "POST", "/api/workflows", cap).0, 201);
+        let (st, all) = route(&mut e, "GET", "/api/workflows");
+        assert_eq!(st, 200);
+        assert_eq!(all["workflows"].as_array().unwrap().len(), 2);
+        let (st, tape_only) = route(&mut e, "GET", "/api/workflows?action=Tape");
+        assert_eq!(st, 200);
+        assert_eq!(tape_only["workflows"].as_array().unwrap().len(), 1);
+        assert_eq!(tape_only["workflows"][0]["name"], "VTR 1 - Tape");
+        let (st, cap_only) = route(&mut e, "GET", "/api/workflows?action=Capture");
+        assert_eq!(st, 200);
+        assert_eq!(cap_only["workflows"].as_array().unwrap().len(), 1);
+        assert_eq!(route(&mut e, "GET", "/api/workflows?action=Nope").0, 400);
+
+        // run the tape workflow -> creates channel + job; jobs can be filtered by Tape
+        let (st, run) = route_with_body(&mut e, "POST", "/api/workflows/1/run", r#"{"base_name":"tapejob"}"#);
+        assert_eq!(st, 200, "{run}");
+        assert_eq!(run["state"], "Recording");
+        let (_, tape_jobs) = route(&mut e, "GET", "/api/jobs?action=Tape");
+        assert_eq!(tape_jobs["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(tape_jobs["jobs"][0]["base_name"], "tapejob");
+        assert_eq!(tape_jobs["jobs"][0]["timed"], false);
+        let (_, cap_jobs) = route(&mut e, "GET", "/api/jobs?action=Capture");
+        assert_eq!(cap_jobs["jobs"].as_array().unwrap().len(), 0);
+        assert_eq!(route(&mut e, "GET", "/api/jobs?action=Nope").0, 400);
+
+        // PUT workflow edits in place and keeps the id / uniqueness
+        let edited = r#"{"name":"VTR 1 - Tape","source":"VTR 1","trigger":"Manual","actions":["Tape","Push"]}"#;
+        let (st, out) = route_with_body(&mut e, "PUT", "/api/workflows/1", edited);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["id"], 1);
+        assert_eq!(out["workflow"]["actions"], json!(["Tape", "Push"]));
+        assert_eq!(route_with_body(&mut e, "PUT", "/api/workflows/1", cap).0, 409);
+        assert_eq!(route_with_body(&mut e, "PUT", "/api/workflows/1", r#"{"name":"x"}"#).0, 400);
+        assert_eq!(route_with_body(&mut e, "PUT", "/api/workflows/99", edited).0, 404);
+        assert_eq!(route(&mut e, "GET", "/api/workflows").1["workflows"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn record_action_accepts_base_name_and_timing_options() {
+        let mut e = CaptureEngine::new();
+        e.add_channel("ch1", "SDI 1", TriggerKind::Manual, 0).unwrap();
+        e.add_channel("ch2", "SDI 2", TriggerKind::Manual, 0).unwrap();
+
+        // base name only
+        let (st, out) = route_with_body(&mut e, "POST", "/api/channels/1/record", r#"{"base_name":"Take 1"}"#);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["base_name"], "Take 1");
+        assert_eq!(out["timed"], false);
+        assert_eq!(out["start_offset_secs"], 0);
+        let jid = out["job"].as_u64().unwrap();
+        let (_, jobs) = route(&mut e, "GET", "/api/jobs");
+        let job = jobs["jobs"].as_array().unwrap().iter().find(|j| j["id"] == jid).unwrap();
+        assert_eq!(job["base_name"], "Take 1");
+        assert_eq!(job["state"], "Recording");
+        assert_eq!(job["timed"], false);
+        assert_eq!(job["start_timecode"], Value::Null);
+
+        // timing fields with stop timecode (duration derived from start/stop)
+        let (st, out) = route_with_body(&mut e, "POST", "/api/channels/2/record",
+            r#"{"base_name":"Timed Take","timed":true,"start_timecode":"02:00:00:00","stop_timecode":"02:00:30:00","ignore_discontinuity":true}"#);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["base_name"], "Timed Take");
+        assert_eq!(out["timed"], true);
+        assert_eq!(out["duration_secs"], 30);
+        assert_eq!(out["start_timecode"], "02:00:00:00");
+        assert_eq!(out["stop_timecode"], "02:00:30:00");
+        assert_eq!(out["ignore_discontinuity"], true);
+        assert_eq!(out["next_day"], out["start_offset_secs"].as_u64().unwrap() > 0);
+
+        // invalid bodies are rejected with 400 and leave the channel recording
+        for bad in [
+            r#"{"timed":true}"#,
+            r#"{"timed":true,"start_timecode":"99:00:00:00"}"#,
+            r#"{"timed":true,"start_timecode":"01:00:00:00","duration_secs":0}"#,
+            r#"{"timed":true,"start_timecode":"01:00:00:00","duration_secs":-5}"#,
+            r#"{"timed":"yes"}"#,
+            r#"{"base_name":5}"#,
+            r#"{"base_name":"bad/name"}"#,
+            r#"{"timed":true,"start_timecode":"01:00:00:00","stop_timecode":"01:00:00:00"}"#,
+            r#"[]"#,
+            "{",
+        ] {
+            let (st, out) = route_with_body(&mut e, "POST", "/api/channels/1/record", bad);
+            assert_eq!(st, 400, "{bad} -> {out}");
+            assert!(out["error"].is_string());
+        }
+        assert_eq!(route(&mut e, "GET", "/api/channels/1").1["state"], "Recording");
+        assert_eq!(route(&mut e, "GET", "/api/jobs").1["jobs"].as_array().unwrap().len(), 2);
+
+        // return channel 1 to Waiting, then start a timed recording with explicit duration
+        assert_eq!(route(&mut e, "POST", "/api/channels/1/stop").0, 200);
+        assert_eq!(route(&mut e, "POST", "/api/channels/1/complete").0, 200);
+        assert_eq!(route(&mut e, "POST", "/api/channels/1/reset").0, 200);
+        let (st, out) = route_with_body(&mut e, "POST", "/api/channels/1/record",
+            r#"{"base_name":"dur","timed":true,"start_timecode":"02:00:00:00","stop_timecode":"02:00:10:00","duration_secs":120}"#);
+        assert_eq!(st, 200, "{out}");
+        assert_eq!(out["duration_secs"], 120);
+    }
+
+    #[test]
+    fn slate_response_serves_svg_and_errors() {
+        let mut e = CaptureEngine::new();
+        e.add_channel("SDI 1 - Capture", "SDI 1", TriggerKind::Manual, 0).unwrap();
+        let (st, ct, svg) = slate_response(&e, "GET", "/api/channels/1/slate.svg").expect("slate route");
+        assert_eq!(st, 200);
+        assert!(ct.starts_with("image/svg+xml"), "content-type was {ct}");
+        assert!(svg.starts_with("<svg"));
+        assert!(svg.contains("SDI 1 - Capture"));
+        assert!(svg.contains("Manual"));
+        assert!(svg.contains("WAITING"));
+        // query strings are ignored
+        assert_eq!(slate_response(&e, "GET", "/api/channels/1/slate.svg?v=2").unwrap().0, 200);
+        // missing channel/bad id -> JSON errors
+        let (st, ct, body) = slate_response(&e, "GET", "/api/channels/99/slate.svg").unwrap();
+        assert_eq!(st, 404);
+        assert_eq!(ct, ui::JSON);
+        assert!(body.contains("channel not found"));
+        assert_eq!(slate_response(&e, "GET", "/api/channels/abc/slate.svg").unwrap().0, 400);
+        assert_eq!(slate_response(&e, "POST", "/api/channels/1/slate.svg").unwrap().0, 405);
+        // other paths fall through
+        assert!(slate_response(&e, "GET", "/api/channels/1").is_none());
+        assert!(slate_response(&e, "GET", "/api/channels/1/other.svg").is_none());
+        assert!(slate_response(&e, "GET", "/api/channels/1/slate.svg/extra").is_none());
     }
 }

@@ -1,11 +1,15 @@
 //! OpenCapture core: clean-room reimplementation of the Lightspeed Live Capture-class suite.
+#![recursion_limit = "512"]
 pub mod dai;
+pub mod groups;
 pub mod http;
 pub mod mimir;
 pub mod mimir_writer;
 pub mod openapi;
 pub mod rules;
 pub mod schedule;
+pub mod settings;
+pub mod slate;
 pub mod snmp;
 pub mod sources;
 pub mod spec;
@@ -14,8 +18,8 @@ pub mod suite;
 pub mod ui;
 pub mod workflow;
 pub use workflow::{
-    next_state, valid_recurring_duration_minutes, CaptureEngine, Channel, ChannelState, Job,
-    TriggerKind,
+    next_state, parse_timecode, plan_record, valid_recurring_duration_minutes, CaptureEngine,
+    Channel, ChannelGroup, ChannelState, Job, RecordOptions, RecordPlan, TriggerKind,
 };
 
 #[cfg(test)]

@@ -832,12 +832,6 @@ h4 {
   border-color: rgba(255, 107, 107, 0.5);
 }
 
-.planned-badge {
-  color: #f7cd7f;
-  background: rgba(245, 185, 66, 0.1);
-  border-color: rgba(245, 185, 66, 0.36);
-}
-
 .tag {
   display: inline-block;
   padding: 2px 8px;
@@ -2115,99 +2109,27 @@ input[type="radio"]:disabled {
 }
 
 /* Narrow cards use stacked key/value rows so long documented labels never squeeze values. */
-.trigger-card .kv,
-.planned-pane .kv {
+.trigger-card .kv {
   grid-template-columns: 1fr;
   gap: 2px 0;
 }
 
-.trigger-card .kv dt,
-.planned-pane .kv dt {
+.trigger-card .kv dt {
   margin-top: 6px;
   font-size: 0.72rem;
 }
 
-.trigger-card .kv dt:first-child,
-.planned-pane .kv dt:first-child {
+.trigger-card .kv dt:first-child {
   margin-top: 0;
 }
 
-.trigger-card .kv dd,
-.planned-pane .kv dd {
+.trigger-card .kv dd {
   margin-bottom: 6px;
   text-align: left;
 }
 
-.trigger-card .kv dd:last-child,
-.planned-pane .kv dd:last-child {
+.trigger-card .kv dd:last-child {
   margin-bottom: 0;
-}
-
-/* ------------------------------ Planned panels ------------------------------- */
-
-.planned-banner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px 20px;
-  margin-bottom: 18px;
-  border-color: rgba(245, 185, 66, 0.36);
-  background:
-    linear-gradient(135deg, rgba(245, 185, 66, 0.08), transparent 60%),
-    var(--surface);
-}
-
-.planned-banner > div {
-  flex: 1 1 360px;
-  min-width: 0;
-}
-
-.planned-banner h3 {
-  margin-bottom: 4px;
-  font-size: 1rem;
-}
-
-.planned-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 16px;
-  align-items: start;
-}
-
-.planned-pane {
-  margin-bottom: 0;
-  padding: 14px 16px;
-  border-style: dashed;
-  background: rgba(15, 22, 30, 0.62);
-  box-shadow: none;
-}
-
-.planned-pane.span-2 {
-  grid-column: span 2;
-}
-
-.planned-pane.full {
-  grid-column: 1 / -1;
-}
-
-.planned-pane .chip {
-  color: #f7cd7f;
-  border-color: rgba(245, 185, 66, 0.28);
-  background: rgba(245, 185, 66, 0.07);
-}
-
-.planned-pane > .muted {
-  font-size: 0.82rem;
-}
-
-.planned-label {
-  margin: 12px 0 0;
-  font-size: 0.68rem;
-  font-weight: 700;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-  color: var(--faint);
 }
 
 /* ----------------------------------- SNMP ----------------------------------- */
@@ -2348,10 +2270,6 @@ input[type="radio"]:disabled {
     grid-template-columns: 1fr;
   }
 
-  .planned-pane.span-2 {
-    grid-column: auto;
-  }
-
   .brand-sub {
     display: none;
   }
@@ -2405,6 +2323,73 @@ input[type="radio"]:disabled {
     flex-direction: column;
   }
 }
+
+/* ---- Generated slate preview (GET /api/channels/{id}/slate.svg) ---- */
+.preview-display.has-slate {
+  display: block;
+  padding: 0;
+  background: #0c131b;
+  text-align: left;
+}
+
+.preview-display .slate-img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  background: #0c131b;
+}
+
+.preview-display.has-slate .pd-state {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(10, 16, 23, 0.8);
+  border: 1px solid var(--border-strong);
+  color: #d7e6f5;
+}
+
+.preview-display.has-slate .pd-note { text-align: right; }
+
+/* ---- Channel group filter chip + group kind suffix ---- */
+.filter-chip {
+  cursor: pointer;
+  color: #ffd9a8;
+  background: rgba(255, 138, 76, 0.14);
+  border: 1px solid rgba(255, 138, 76, 0.4);
+  font: inherit;
+  font-size: 0.72rem;
+}
+
+.filter-chip:hover,
+.filter-chip:focus-visible { background: rgba(255, 138, 76, 0.24); }
+
+.group-kind {
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 0.72rem;
+}
+
+/* ---- Editable Configure Source forms ---- */
+form.cfg-card .cfg-summary { cursor: default; }
+form.cfg-card .cfg-summary::after { content: none; }
+.cfg-summary-text {
+  font-size: 0.72rem;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* ---- Live Stores disk state badges ---- */
+.badge.disk-ok { color: #6ee7a0; background: rgba(93, 219, 138, 0.1); border-color: rgba(93, 219, 138, 0.35); }
+.badge.disk-warning { color: #f7cd7f; background: rgba(245, 185, 66, 0.12); border-color: rgba(245, 185, 66, 0.4); }
+.badge.disk-critical { color: #ff9a94; background: rgba(255, 93, 93, 0.14); border-color: rgba(255, 93, 93, 0.45); }
+
+/* ---- Live Stream open link disabled state + job timing ---- */
+a.btn[aria-disabled="true"] { opacity: 0.5; pointer-events: none; }
+.job-timing { font-size: 0.78rem; color: var(--muted); }
 
 @media (prefers-reduced-motion: reduce) {
   *,

@@ -19,6 +19,26 @@ fn json_response(description: &str) -> Value {
     })
 }
 
+fn svg_response(description: &str) -> Value {
+    json!({
+        "description": description,
+        "content": {
+            "image/svg+xml": {
+                "schema": { "type": "string" }
+            }
+        }
+    })
+}
+
+fn json_body_schema(required: bool, schema: Value) -> Value {
+    json!({
+        "required": required,
+        "content": {
+            "application/json": { "schema": schema }
+        }
+    })
+}
+
 fn id_param(name: &str, description: &str) -> Value {
     json!({
         "name": name,
@@ -29,14 +49,34 @@ fn id_param(name: &str, description: &str) -> Value {
     })
 }
 
-/// Build the OpenAPI 3.1 JSON document for the existing OpenCapture HTTP routes.
+fn string_path_param(name: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "in": "path",
+        "required": true,
+        "description": description,
+        "schema": { "type": "string" }
+    })
+}
+
+fn action_query_param() -> Value {
+    json!({
+        "name": "action",
+        "in": "query",
+        "required": false,
+        "description": "Optional workflow action filter (Capture, Tape, Push, Deploy)",
+        "schema": { "type": "string", "enum": ["Capture", "Tape", "Push", "Deploy"] }
+    })
+}
+
+/// Build the OpenAPI 3.1 JSON document for the OpenCapture HTTP routes.
 pub fn document() -> Value {
     json!({
         "openapi": OPENAPI_VERSION,
         "info": {
             "title": INFO_TITLE,
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "OpenCapture clean-room REST contract: channels, jobs, sources, SNMP view, workflows and source types.",
+            "description": "OpenCapture clean-room REST contract: channels, jobs, sources, source definitions, Live Stores, Group Portal groups, settings, channel groups, slates, SNMP view, workflows and source types.",
             "license": { "name": "Apache-2.0" }
         },
         "servers": [
@@ -115,7 +155,7 @@ pub fn document() -> Value {
             },
             "/api/channels/{id}/{action}": {
                 "post": {
-                    "summary": "Operate a channel (record, stop, complete, reset)",
+                    "summary": "Operate a channel (record, stop, complete, reset, queue)",
                     "parameters": [
                         id_param("id", "Channel id"),
                         {
@@ -125,22 +165,53 @@ pub fn document() -> Value {
                             "description": "Channel control verb",
                             "schema": {
                                 "type": "string",
-                                "enum": ["record", "stop", "complete", "reset"]
+                                "enum": ["record", "stop", "complete", "reset", "queue"]
                             }
                         }
                     ],
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "description": "Optional body for record/queue",
+                        "properties": {
+                            "base_name": { "type": "string", "description": "Job base name persisted on the created job (prohibited path characters rejected)" },
+                            "timed": { "type": "boolean", "description": "Timed recording toggle; requires start_timecode" },
+                            "start_timecode": { "type": "string", "description": "HH:MM:SS:FF start timecode (timed recording)" },
+                            "stop_timecode": { "type": "string", "description": "HH:MM:SS:FF exclusive Mark-OUT timecode (timed recording)" },
+                            "duration_secs": { "type": "integer", "minimum": 1, "description": "Record Duration in seconds; overrides stop_timecode" },
+                            "ignore_discontinuity": { "type": "boolean" }
+                        }
+                    })),
                     "responses": {
-                        "200": json_response("Updated channel state"),
-                        "400": json_response("Bad channel id"),
+                        "200": json_response("Updated channel state and created job ({ok, job, state, base_name, timed, ...})"),
+                        "400": json_response("Bad channel id or invalid record body"),
                         "404": json_response("Channel or action not found"),
                         "409": json_response("Illegal state transition")
                     }
                 }
             },
+            "/api/channels/{id}/slate.svg": {
+                "get": {
+                    "summary": "Generated preview slate for a channel (own SVG artwork: name, source, trigger, state)",
+                    "parameters": [id_param("id", "Channel id")],
+                    "responses": {
+                        "200": svg_response("SVG channel slate"),
+                        "400": json_response("Bad channel id"),
+                        "404": json_response("Channel not found"),
+                        "405": json_response("Method not allowed")
+                    }
+                }
+            },
+            "/api/channel-groups": {
+                "get": {
+                    "summary": "Derived channel groups: All Channels, per trigger kind, per source name",
+                    "responses": { "200": json_response("Groups with channel_ids and count") }
+                }
+            },
             "/api/jobs": {
                 "get": {
-                    "summary": "List capture jobs",
-                    "responses": { "200": json_response("Jobs") }
+                    "summary": "List capture jobs (base name, state, timing options); optionally filter by workflow action",
+                    "parameters": [action_query_param()],
+                    "responses": { "200": json_response("Jobs"), "400": json_response("Unknown action filter") }
                 }
             },
             "/api/snmp": {
@@ -151,8 +222,9 @@ pub fn document() -> Value {
             },
             "/api/workflows": {
                 "get": {
-                    "summary": "List workflow JSON documents",
-                    "responses": { "200": json_response("Workflows") }
+                    "summary": "List workflow JSON documents; optionally filter by action (e.g. ?action=Tape)",
+                    "parameters": [action_query_param()],
+                    "responses": { "200": json_response("Workflows"), "400": json_response("Unknown action filter") }
                 },
                 "post": {
                     "summary": "Create a workflow from a JSON document (LC-08 schema)",
@@ -178,6 +250,17 @@ pub fn document() -> Value {
                         "200": json_response("Workflow document"),
                         "400": json_response("Bad workflow id"),
                         "404": json_response("Workflow not found")
+                    }
+                },
+                "put": {
+                    "summary": "Replace a workflow document in place (same id; validated like creation)",
+                    "parameters": [id_param("id", "Workflow id")],
+                    "requestBody": json_body_schema(true, json!({ "type": "object" })),
+                    "responses": {
+                        "200": json_response("Workflow updated ({ok, id, workflow})"),
+                        "400": json_response("Invalid JSON or schema error"),
+                        "404": json_response("Workflow not found"),
+                        "409": json_response("Workflow name already used by another workflow")
                     }
                 },
                 "delete": {
@@ -219,9 +302,217 @@ pub fn document() -> Value {
                     "responses": { "200": json_response("Source kinds with per-kind defaults and SRT defaults") }
                 }
             },
+            "/api/source-defs": {
+                "get": {
+                    "summary": "List saved source definitions",
+                    "responses": { "200": json_response("Source definitions") }
+                },
+                "post": {
+                    "summary": "Create a source definition (config overlaid on per-kind defaults and validated)",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["name", "kind"],
+                        "properties": {
+                            "name": { "type": "string", "description": "Unique source name (prohibited characters rejected)" },
+                            "kind": { "type": "string", "enum": ["SDI", "TS", "RTMP", "SRT", "NDI", "ST2110"] },
+                            "config": { "type": "object", "description": "Overlay on the kind's defaults; SRT tuning must satisfy flow_control_packets * 1472 > buffer_bytes" }
+                        }
+                    })),
+                    "responses": {
+                        "201": json_response("Source definition created ({ok, id, source_def})"),
+                        "400": json_response("Invalid name, kind, config key/type or SRT tuning"),
+                        "409": json_response("Duplicate source definition name")
+                    }
+                }
+            },
+            "/api/source-defs/{id}": {
+                "get": {
+                    "summary": "Fetch one source definition",
+                    "parameters": [id_param("id", "Source definition id")],
+                    "responses": {
+                        "200": json_response("Source definition"),
+                        "400": json_response("Bad id"),
+                        "404": json_response("Source definition not found")
+                    }
+                },
+                "put": {
+                    "summary": "Update a source definition (partial fields; config is overlaid on defaults for the kind)",
+                    "parameters": [id_param("id", "Source definition id")],
+                    "requestBody": json_body_schema(true, json!({ "type": "object" })),
+                    "responses": {
+                        "200": json_response("Source definition updated"),
+                        "400": json_response("Invalid name, kind or config"),
+                        "404": json_response("Source definition not found"),
+                        "409": json_response("Duplicate source definition name")
+                    }
+                },
+                "delete": {
+                    "summary": "Delete a source definition",
+                    "parameters": [id_param("id", "Source definition id")],
+                    "responses": {
+                        "200": json_response("Source definition deleted"),
+                        "400": json_response("Bad id"),
+                        "404": json_response("Source definition not found")
+                    }
+                }
+            },
+            "/api/stores": {
+                "get": {
+                    "summary": "List Live Stores with reported usage, disk_state and active thresholds",
+                    "responses": { "200": json_response("Live Stores") }
+                },
+                "post": {
+                    "summary": "Create a Live Store (validate_live_store: name/location required; alias requires UNC location and alias)",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["name", "location"],
+                        "properties": {
+                            "name": { "type": "string" },
+                            "location": { "type": "string" },
+                            "alias": { "type": "string", "description": "Optional UNC alias; both location and alias must be UNC when set" },
+                            "enabled": { "type": "boolean", "default": true },
+                            "used_pct": { "type": "number", "minimum": 0, "maximum": 100, "description": "Operator-reported used percent used to classify disk_state" }
+                        }
+                    })),
+                    "responses": {
+                        "201": json_response("Live Store created ({ok, store})"),
+                        "400": json_response("Invalid field or store validation error"),
+                        "409": json_response("Duplicate store name")
+                    }
+                },
+                "delete": {
+                    "summary": "Delete a Live Store by body {name} (same as DELETE /api/stores/{name})",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["name"],
+                        "properties": { "name": { "type": "string" } }
+                    })),
+                    "responses": {
+                        "200": json_response("Live Store deleted"),
+                        "400": json_response("Invalid JSON or missing name"),
+                        "404": json_response("Live Store not found")
+                    }
+                }
+            },
+            "/api/stores/{name}": {
+                "delete": {
+                    "summary": "Delete a Live Store by name",
+                    "parameters": [string_path_param("name", "Live Store name (percent-encoded)")],
+                    "responses": {
+                        "200": json_response("Live Store deleted"),
+                        "404": json_response("Live Store not found")
+                    }
+                }
+            },
+            "/api/groups": {
+                "get": {
+                    "summary": "List Group Portal groups and documented roles",
+                    "responses": { "200": json_response("Groups") }
+                },
+                "post": {
+                    "summary": "Create a Group Portal group",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["name", "address"],
+                        "properties": {
+                            "name": { "type": "string" },
+                            "address": { "type": "string" },
+                            "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 8084 },
+                            "users": {
+                                "type": "array",
+                                "items": {
+                                    "oneOf": [
+                                        { "type": "string" },
+                                        {
+                                            "type": "object",
+                                            "required": ["name"],
+                                            "properties": {
+                                                "name": { "type": "string" },
+                                                "role": { "type": "string", "enum": ["Administrator", "Operator", "Scheduler", "Monitor"], "default": "Operator" }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    })),
+                    "responses": {
+                        "201": json_response("Group created ({ok, id, group})"),
+                        "400": json_response("Invalid group field or role"),
+                        "409": json_response("Duplicate group name")
+                    }
+                },
+                "delete": {
+                    "summary": "Delete a Group Portal group by body {id} or {name} (same as DELETE /api/groups/{id})",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "integer", "minimum": 1 },
+                            "name": { "type": "string" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Group deleted"),
+                        "400": json_response("Invalid JSON or missing id/name"),
+                        "404": json_response("Group not found")
+                    }
+                }
+            },
+            "/api/groups/{id}": {
+                "put": {
+                    "summary": "Update a group by id (or by name); provided fields are replaced",
+                    "parameters": [string_path_param("id", "Group id (or group name)")],
+                    "requestBody": json_body_schema(true, json!({ "type": "object" })),
+                    "responses": {
+                        "200": json_response("Group updated ({ok, id, group})"),
+                        "400": json_response("Invalid group field or role"),
+                        "404": json_response("Group not found"),
+                        "409": json_response("Duplicate group name")
+                    }
+                },
+                "delete": {
+                    "summary": "Delete a group by id (or by name)",
+                    "parameters": [string_path_param("id", "Group id (or group name)")],
+                    "responses": {
+                        "200": json_response("Group deleted"),
+                        "404": json_response("Group not found")
+                    }
+                }
+            },
+            "/api/settings": {
+                "get": {
+                    "summary": "Current console settings (live_stream_url, storage thresholds, defaults)",
+                    "responses": { "200": json_response("Settings") }
+                },
+                "post": {
+                    "summary": "Update console settings (partial; flat or nested thresholds; validated atomically)",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "properties": {
+                            "live_stream_url": { "type": "string", "description": "HTTP(S) URL of the managed OpenCapture Stream web app (default http://localhost:8089/)" },
+                            "warn_pct": { "type": "integer", "minimum": 1, "maximum": 100 },
+                            "critical_pct": { "type": "integer", "minimum": 1, "maximum": 100 },
+                            "job_expiry_hours": { "type": "integer", "minimum": 0 },
+                            "thresholds": {
+                                "type": "object",
+                                "properties": {
+                                    "warn_pct": { "type": "integer" },
+                                    "critical_pct": { "type": "integer" },
+                                    "job_expiry_hours": { "type": "integer" }
+                                }
+                            }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Settings updated ({ok, live_stream_url, thresholds})"),
+                        "400": json_response("Invalid URL or thresholds (warn must be lower than critical)")
+                    }
+                }
+            },
             "/api/jobs/{id}/start": {
                 "post": {
                     "summary": "Start a queued job (moves its channel Queued -> Recording)",
+                    "parameters": [id_param("id", "Job id")],
                     "responses": {
                         "200": json_response("Job started"),
                         "400": json_response("Bad job id"),
@@ -249,40 +540,55 @@ pub fn document() -> Value {
 mod tests {
     use super::*;
 
+    const EXPECTED: &[(&str, &[&str])] = &[
+        ("/health", &["get"]),
+        ("/api/version", &["get"]),
+        ("/api/sources", &["get"]),
+        ("/api/channels", &["get", "post"]),
+        ("/api/channels/{id}", &["get"]),
+        ("/api/channels/{id}/{action}", &["post"]),
+        ("/api/channels/{id}/slate.svg", &["get"]),
+        ("/api/channel-groups", &["get"]),
+        ("/api/jobs", &["get"]),
+        ("/api/jobs/{id}/start", &["post"]),
+        ("/api/snmp", &["get"]),
+        ("/api/workflows", &["get", "post"]),
+        ("/api/workflows/{id}", &["get", "put", "delete"]),
+        ("/api/workflows/{id}/run", &["post"]),
+        ("/api/source-types", &["get"]),
+        ("/api/source-defs", &["get", "post"]),
+        ("/api/source-defs/{id}", &["get", "put", "delete"]),
+        ("/api/stores", &["get", "post", "delete"]),
+        ("/api/stores/{name}", &["delete"]),
+        ("/api/groups", &["get", "post", "delete"]),
+        ("/api/groups/{id}", &["put", "delete"]),
+        ("/api/settings", &["get", "post"]),
+        ("/api/schedule-info", &["get"]),
+        ("/api/openapi.json", &["get"]),
+    ];
+
     #[test]
     fn document_has_openapi31_info_and_version() {
         let doc = document();
         assert_eq!(doc["openapi"], "3.1.0");
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(doc["paths"].as_object().unwrap().len(), 15);
+        assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
+        assert_eq!(EXPECTED.len(), 24);
     }
 
     #[test]
     fn document_describes_all_routes_and_methods() {
         let doc = document();
         let paths = doc["paths"].as_object().unwrap();
-        let expected: &[(&str, &[&str])] = &[
-            ("/health", &["get"]),
-            ("/api/version", &["get"]),
-            ("/api/sources", &["get"]),
-            ("/api/channels", &["get", "post"]),
-            ("/api/channels/{id}", &["get"]),
-            ("/api/channels/{id}/{action}", &["post"]),
-            ("/api/jobs", &["get"]),
-            ("/api/snmp", &["get"]),
-            ("/api/workflows", &["get", "post"]),
-            ("/api/workflows/{id}", &["get", "delete"]),
-            ("/api/workflows/{id}/run", &["post"]),
-            ("/api/source-types", &["get"]),
-            ("/api/schedule-info", &["get"]),
-            ("/api/jobs/{id}/start", &["post"]),
-            ("/api/openapi.json", &["get"]),
-        ];
-        for (path, methods) in expected {
+        for (path, methods) in EXPECTED {
             let item = paths.get(*path).unwrap_or_else(|| panic!("missing path {path}"));
             for m in *methods {
                 assert!(item.get(*m).is_some(), "missing {m} on {path}");
+            }
+            // no undocumented methods on the declared paths
+            for key in item.as_object().unwrap().keys() {
+                assert!(methods.contains(&key.as_str()), "unexpected method {key} on {path}");
             }
         }
         let create = &doc["paths"]["/api/channels"]["post"];
@@ -304,8 +610,39 @@ mod tests {
             .unwrap();
         assert_eq!(action_params.len(), 2);
         let enum_vals = action_params[1]["schema"]["enum"].as_array().unwrap();
-        for verb in ["record", "stop", "complete", "reset"] {
-            assert!(enum_vals.iter().any(|v| v == verb));
+        for verb in ["record", "stop", "complete", "reset", "queue"] {
+            assert!(enum_vals.iter().any(|v| v == verb), "missing action {verb}");
+        }
+        // record body documents base_name and timed recording fields
+        let record_props = &doc["paths"]["/api/channels/{id}/{action}"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"];
+        for key in ["base_name", "timed", "start_timecode", "stop_timecode", "duration_secs", "ignore_discontinuity"] {
+            assert!(record_props.get(key).is_some(), "record request missing {key}");
+        }
+        // slate returns an SVG image
+        assert!(doc["paths"]["/api/channels/{id}/slate.svg"]["get"]["responses"]["200"]["content"].get("image/svg+xml").is_some());
+        // store creation documents alias + used_pct; group creation documents users + port
+        let store_props = &doc["paths"]["/api/stores"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"];
+        for key in ["name", "location", "alias", "enabled", "used_pct"] {
+            assert!(store_props.get(key).is_some(), "store request missing {key}");
+        }
+        let group_props = &doc["paths"]["/api/groups"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"];
+        for key in ["name", "address", "port", "users"] {
+            assert!(group_props.get(key).is_some(), "group request missing {key}");
+        }
+        // settings document live_stream_url + thresholds
+        let settings_props = &doc["paths"]["/api/settings"]["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"];
+        for key in ["live_stream_url", "warn_pct", "critical_pct", "job_expiry_hours", "thresholds"] {
+            assert!(settings_props.get(key).is_some(), "settings request missing {key}");
+        }
+        // workflows GET and jobs GET expose the optional action filter
+        for path in ["/api/workflows", "/api/jobs"] {
+            let params = doc["paths"][path]["get"]["parameters"].as_array().unwrap();
+            assert_eq!(params[0]["name"], "action", "{path} missing action query parameter");
+        }
+        // workflows PUT is documented with 200/400/404/409
+        let put_wf = &doc["paths"]["/api/workflows/{id}"]["put"];
+        for code in ["200", "400", "404", "409"] {
+            assert!(put_wf["responses"].get(code).is_some(), "PUT workflow missing {code}");
         }
     }
 }

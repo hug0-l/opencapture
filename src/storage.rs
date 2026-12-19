@@ -49,6 +49,25 @@ pub fn is_unc(path: &str) -> bool {
     path.starts_with("\\\\") && path.len() > 2
 }
 
+/// API representation of a stored Live Store: model fields plus the reported disk usage
+/// and the classified disk state under the configured thresholds.
+pub fn store_view(store: &LiveStore, used_pct: f32, warn_pct: u8, critical_pct: u8) -> Value {
+    let mut v = store.to_json();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("used_pct".into(), json!(used_pct));
+        o.insert("disk_state".into(), json!(disk_state(used_pct, warn_pct, critical_pct).as_str()));
+    }
+    v
+}
+
+/// Validate a reported disk usage percentage (finite, 0..=100).
+pub fn validate_used_pct(used_pct: f64) -> Result<f32, String> {
+    if !used_pct.is_finite() || used_pct < 0.0 || used_pct > 100.0 {
+        return Err("used_pct must be a number between 0 and 100".into());
+    }
+    Ok(used_pct as f32)
+}
+
 /// Validate a Live Store.  Documented rules: non-empty name/location; when an alias is
 /// configured both location and alias must be UNC paths (otherwise media recycling breaks).
 pub fn validate_live_store(store: &LiveStore) -> Result<(), String> {

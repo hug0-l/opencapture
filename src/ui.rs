@@ -58,12 +58,16 @@ mod tests {
         assert_eq!(content_type, JAVASCRIPT);
         for endpoint in [
             "/health", "/api/version", "/api/channels", "/api/workflows",
-            "/api/source-types", "/api/jobs", "/api/snmp",
+            "/api/source-types", "/api/jobs", "/api/snmp", "/api/channel-groups",
+            "/api/source-defs", "/api/stores", "/api/groups", "/api/settings",
+            "slate.svg", "/api/channels/",
         ] {
             assert!(js.contains(endpoint), "app.js must reference {endpoint}");
         }
         assert!(js.contains("/run"), "app.js must call the workflow run route");
-        assert!(js.contains("DELETE"), "app.js must delete workflows");
+        assert!(js.contains("'DELETE'"), "app.js must delete resources with DELETE");
+        assert!(js.contains("'PUT'"), "app.js must update workflows, source defs and groups with PUT");
+        assert!(js.contains("/record"), "app.js must post record options");
 
         let (status, content_type, css) = asset("GET", "/ui/style.css").expect("style.css route");
         assert_eq!(status, 200);
@@ -170,14 +174,19 @@ mod tests {
             assert!(INDEX_HTML.contains(toolbar), "Channel Previews toolbar missing {toolbar}");
         }
 
-        // Record dialog: documented fields + timecode rule, mapped to POST /api/channels/{id}/record.
+        // Record dialog: real Base Name + Timed Recording options mapped to POST /api/channels/{id}/record.
         assert!(INDEX_HTML.contains("id=\"record-dialog\""));
         for field in [
-            "Channel Name(s)", "Primary Output Location", "Secondary Output Location",
-            "Base Name", "Timed Recording", "Start (Timecode)", "Stop (Timecode)",
-            "Duration", "Record Duration", "Ignore Discontinuity",
+            "Channel Name(s)", "Base Name", "Timed Recording", "Start (Timecode)",
+            "Stop (Timecode)", "Duration", "Record Duration", "Ignore Discontinuity",
         ] {
             assert!(INDEX_HTML.contains(field), "Record dialog missing field {field}");
+        }
+        for id in [
+            "record-base-name", "record-timed", "record-start", "record-stop",
+            "record-duration", "record-record-duration", "record-ignore-disc",
+        ] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "Record dialog missing control {id}");
         }
         assert!(INDEX_HTML.contains("≤60 s"));
         assert!(INDEX_HTML.contains("next day / +24 h"));
@@ -185,6 +194,22 @@ mod tests {
         assert!(INDEX_HTML.contains("Timed Recording is not active for Recurring Segment channels."));
         assert!(APP_JS.contains("openRecordDialog([id], 'single')"));
         assert!(APP_JS.contains("showModal()"));
+        for token in ["base_name", "timed", "start_timecode", "stop_timecode", "duration_secs", "ignore_discontinuity"] {
+            assert!(APP_JS.contains(token), "Record dialog JS must send {token}");
+        }
+        // No disabled placeholder fields remain in the Record dialog markup.
+        let dialog_html = &INDEX_HTML[INDEX_HTML.find("id=\"record-dialog\"").unwrap()..];
+        assert!(!dialog_html.contains("Output Location"));
+        assert!(!dialog_html.contains("documented placeholders"));
+
+        // Channel Groups are derived from channels and filter Channel Previews; previews use the SVG slate.
+        assert!(INDEX_HTML.contains("id=\"selection-groups\""));
+        assert!(INDEX_HTML.contains("id=\"group-filter-clear\""));
+        assert!(!INDEX_HTML.contains("New Channel Group"));
+        assert!(APP_JS.contains("'/api/channel-groups'"));
+        assert!(APP_JS.contains("state.activeGroupKey"));
+        assert!(APP_JS.contains("'/slate.svg?v='"));
+        assert!(INDEX_HTML.contains("Channel Display and Information"));
 
         // 3) Source Manager workspace: Sources, System Settings, Live Stores, Triggers.
         for view in ["sources", "settings", "stores", "triggers"] {
@@ -194,11 +219,12 @@ mod tests {
         assert!(INDEX_HTML.contains("Configure Source"));
         assert!(INDEX_HTML.contains("id=\"srt-defaults\""));
         assert!(INDEX_HTML.contains("id=\"sources-grid\""));
+        assert!(INDEX_HTML.contains("id=\"source-defs-body\""));
         assert!(INDEX_HTML.contains("System Settings"));
         assert!(INDEX_HTML.contains("Live Stores"));
         assert!(INDEX_HTML.contains("Triggers"));
 
-        // Configure Source fieldsets per source type are generated from app.js.
+        // Configure Source forms per source type are generated from GET /api/source-types defaults.
         for spec in [
             "Configure Source - SDI",
             "Configure Source - Transport Stream",
@@ -210,37 +236,68 @@ mod tests {
             assert!(APP_JS.contains(spec), "app.js missing config source {spec}");
         }
         for field in [
-            "SRT Buffer Size", "SRT Latency", "SRT Flow Control",
-            "Multicast Group IP Address", "SRT Caller Mode", "Max Audio Streams",
-            "Initial Video Format", "Manual NMOS Registration", "Node Port", "Connection Port",
-            "Registry API Version", "Port Range Start", "Port Range End", "RTMP Listener Port",
+            "SRT Buffer Size", "SRT Latency", "SRT Flow Control", "Multicast Group IP Address",
+            "Max Audio Streams", "Node Port", "Connection Port", "Registry API Version",
+            "RTMP Listener Port", "Input Port", "NDI Discovery Port", "Stream Name",
+            "Enable SSM", "TS over RTP", "Force 8-Bit Video", "Max Time-Shift (seconds)",
         ] {
-            assert!(
-                APP_JS.contains(field) || INDEX_HTML.contains(field),
-                "missing Configure Source / System Settings field {field}"
-            );
+            assert!(APP_JS.contains(field), "missing Configure Source field label {field}");
         }
+        for token in ["POST /api/source-defs", "PUT /api/source-defs/", "data-cfg-key"] {
+            assert!(APP_JS.contains(token) || INDEX_HTML.contains(token), "Source definitions wiring missing {token}");
+        }
+        // System Settings persists live_stream_url + storage thresholds.
+        for id in ["settings-form", "settings-live-url", "settings-warn", "settings-critical", "settings-expiry", "msg-settings"] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "System Settings missing {id}");
+        }
+        assert!(INDEX_HTML.contains("POST /api/settings"));
+        assert!(!INDEX_HTML.contains("settings are not persisted"));
+        // Live Stores CRUD form + list.
+        for id in ["store-form", "store-name", "store-location", "store-alias", "store-used", "stores-body", "msg-store"] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "Live Stores missing {id}");
+        }
+        assert!(APP_JS.contains("'/api/stores'"));
+        assert!(APP_JS.contains("disk_state"));
+        assert!(APP_JS.contains("used_pct"));
 
         // Documented service ports / preview range in System Settings.
-        for value in ["15000", "8090", "8084", "1024", "65534", "1935", "4212", "3215"] {
+        for value in ["15000", "8090", "8084", "1024", "65534", "1935", "4212", "3215", "8089", "17000", "19000"] {
             assert!(INDEX_HTML.contains(value), "System Settings missing reference value {value}");
         }
-        assert!(INDEX_HTML.contains("value=\"1.3\""), "Registry API Version default 1.3 missing");
 
-        // 4) Planned apps: own-styled "not available" panels with documented panel names disabled.
-        assert_eq!(
-            INDEX_HTML.matches("<h3>Not available in this build</h3>").count(),
-            3,
-            "Tape Capture, Group Portal and Live Stream each need a planned banner"
-        );
-        for panel in [
-            "Title Bar", "Selection Panel", "Workflow/Status Panel", "Clip Log Panel",
-            "Preview Player Panel", "Group Portal landing", "Sign In panel", "Group details",
-            "Users panel", "Login", "SDI inputs",
+        // 4) Tape Capture, Group Portal and Live Stream are functional panels — no placeholder banners/buttons.
+        assert_eq!(INDEX_HTML.matches("Not available in this build").count(), 0);
+        assert!(!INDEX_HTML.contains("Planned ·"));
+        assert!(!INDEX_HTML.contains("not available in this build"));
+        assert!(!INDEX_HTML.contains("type=\"button\" disabled"));
+        assert!(!INDEX_HTML.contains("type=\"submit\" disabled"));
+
+        // Tape Capture: Tape workflows (create/edit/run/delete) + tape jobs.
+        for id in [
+            "tape-form", "tape-name", "tape-source", "tape-trigger", "tape-segment", "tape-outputs",
+            "tape-submit", "tape-workflows-body", "tape-jobs-body", "tape-cancel-edit",
         ] {
-            assert!(INDEX_HTML.contains(panel), "planned panels missing {panel}");
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "Tape Capture missing {id}");
         }
-        assert!(INDEX_HTML.contains("type=\"button\" disabled>VTR Controls</button>"));
+        for token in ["'/api/workflows?action=Tape'", "'/api/jobs?action=Tape'", "actions: ['Tape']", "workflowRow(w, true)"] {
+            assert!(APP_JS.contains(token), "Tape Capture JS missing {token}");
+        }
+        // Group Portal: real CRUD with users/roles.
+        for id in ["group-form", "group-name", "group-address", "group-port", "group-users", "group-submit", "groups-body"] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "Group Portal missing {id}");
+        }
+        for token in ["'/api/groups'", "/api/groups/", "PUT"] {
+            assert!(APP_JS.contains(token), "Group Portal JS missing {token}");
+        }
+        // Live Stream: settings entry + open link + managed-by note.
+        for id in ["panel-live-stream", "live-stream-open", "live-stream-url", "stream-form", "live-stream-info"] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "Live Stream missing {id}");
+        }
+        assert!(INDEX_HTML.contains("OpenCapture Stream"));
+        assert!(INDEX_HTML.contains("live_stream_url"));
+        assert!(INDEX_HTML.contains("localhost:8089"));
+        assert!(APP_JS.contains("live_stream_url"));
+        assert!(APP_JS.contains("renderLiveStream"));
     }
 
     #[test]
@@ -268,13 +325,30 @@ mod tests {
             assert!(INDEX_HTML.contains(trigger), "Triggers view missing {trigger}");
         }
 
-        // Configure Source prefills are bound from GET /api/source-types defaults.
+        // Configure Source forms bind the defaults from GET /api/source-types.
         for key in [
             "latency_ms", "buffer_bytes", "flow_control_packets", "multicast_ip", "port",
             "enable_ssm", "ts_over_rtp", "stream_name", "force_8bit_video", "max_time_shift_secs",
-            "nmos", "max_audio_streams", "stream",
+            "nmos", "max_audio_streams", "stream", "input_port", "listener_port",
+            "discovery_port", "registry_api_version", "node_port", "connection_port",
         ] {
             assert!(APP_JS.contains(key), "app.js must bind source default key {key}");
         }
+
+        // New APIs are called by the console: source defs, stores, groups, settings, channel groups, slate.
+        for token in [
+            "'/api/source-defs'", "'/api/stores'", "'/api/groups'", "'/api/settings'",
+            "'/api/channel-groups'", "/slate.svg", "'/api/workflows?action=Tape'",
+            "'/api/jobs?action=Tape'", "record-base-name", "jobTimingText",
+            "source-defs-body", "stores-body", "groups-body", "tape-workflows-body",
+            "tape-jobs-body", "live-stream-open", "settings-form",
+        ] {
+            assert!(APP_JS.contains(token) || INDEX_HTML.contains(&token.trim_matches('\'')), "console missing wiring {token}");
+        }
+
+        // Default Live Stream URL is served from settings, not hard-coded into the assets.
+        assert!(INDEX_HTML.contains("localhost:8089"));
+        assert!(!INDEX_HTML.contains(crate::settings::DEFAULT_LIVE_STREAM_URL));
+        assert!(!APP_JS.contains(crate::settings::DEFAULT_LIVE_STREAM_URL));
     }
 }

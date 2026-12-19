@@ -91,10 +91,7 @@
           </div>
           <div class="sel-view" id="sel-groups" data-sel-view="groups" role="tabpanel" aria-labelledby="sel-tab-groups" hidden>
             <div id="selection-groups"></div>
-            <p class="sel-note">Channel Groups are documented as selectable presets. This build derives one group from the host channel list; group definitions are not persisted yet.</p>
-            <div class="doc-toolbar">
-              <button class="btn sm" type="button" disabled title="Channel group definitions are not stored by this build">New Channel Group</button>
-            </div>
+            <p class="sel-note">Channel Groups are derived from the live channel list by <code>GET /api/channel-groups</code>: All Channels, one group per trigger kind and one per source name. Select a group to filter Channel Previews.</p>
           </div>
           <div class="sel-view" id="sel-status" data-sel-view="status" role="tabpanel" aria-labelledby="sel-tab-status" hidden>
             <div id="selection-status"></div>
@@ -122,6 +119,7 @@
             <label class="inline-field grow" for="channel-filter">Filter
               <input id="channel-filter" type="search" placeholder="Name Filter" title="Filter by workflow name; * is a wildcard" autocomplete="off">
             </label>
+            <button class="chip filter-chip" id="group-filter-clear" type="button" hidden title="Clear the Channel Group filter">All Channels ×</button>
             <span class="count" id="channel-card-count">0 shown</span>
           </div>
           <div class="channel-cards" id="channel-cards">
@@ -304,120 +302,107 @@
                 <th scope="col">Job ID</th>
                 <th scope="col">Channel</th>
                 <th scope="col">Base name</th>
+                <th scope="col">Recording</th>
                 <th scope="col">State</th>
               </tr>
             </thead>
             <tbody id="jobs-body">
-              <tr class="empty"><td colspan="4">Loading jobs…</td></tr>
+              <tr class="empty"><td colspan="5">Loading jobs…</td></tr>
             </tbody>
           </table>
         </div>
       </section>
     </section>
 
-    <!-- ===================================================================== -->
-    <!-- Tape Capture: planned, documented panels shown disabled                -->
-    <!-- ===================================================================== -->
     <section class="panel app-panel" id="panel-tape-capture" data-panel="tape-capture" role="tabpanel" aria-labelledby="app-tab-tape-capture" hidden>
       <div class="panel-head">
         <div>
           <h2>Tape Capture</h2>
-          <p class="muted">VTR / RS-422 tape-logging workspace from the documented Capture app outline.</p>
+          <p class="muted">Tape workflows are workflow documents with the <code>Tape</code> action. Create or edit one here, run it through <code>POST /api/workflows/{id}/run</code>, and follow the jobs it creates.</p>
         </div>
-        <span class="badge planned-badge">Planned · not available in this build</span>
+        <span class="count" id="tape-count">0 tape workflows</span>
       </div>
 
-      <div class="planned-banner card">
-        <div>
-          <h3>Not available in this build</h3>
-          <p class="muted">Tape Capture requires RS-422 VTR control, tape and clip logging and clip-stitch jobs. None of these has a backend yet, so the documented panels below are shown disabled to keep the navigation aligned. Use <strong>Live Capture</strong> for channel recording.</p>
-        </div>
-        <button class="btn primary" type="button" data-goto-app="live-capture">Go to Live Capture</button>
+      <div class="alert error" id="load-tape" role="status" hidden></div>
+      <div class="alert" id="msg-tape" role="alert" hidden></div>
+
+      <div class="wj-forms">
+        <form class="form-card inner" id="tape-form" autocomplete="off" novalidate>
+          <div class="form-title-row">
+            <h4 class="form-title" id="tape-form-title">New Tape workflow</h4>
+            <span class="chip" id="tape-form-mode">create</span>
+          </div>
+          <div class="form-grid cols-2">
+            <label>Name
+              <input id="tape-name" type="text" placeholder="VTR 1 - Tape" maxlength="120">
+            </label>
+            <label>Source
+              <input id="tape-source" type="text" placeholder="VTR 1" maxlength="120">
+            </label>
+            <label>Trigger
+              <select id="tape-trigger">
+                <option value="Manual">Manual</option>
+                <option value="DAI">DAI</option>
+                <option value="RecurringSegment">RecurringSegment</option>
+                <option value="CalDav">CalDav</option>
+                <option value="WebService">WebService</option>
+              </select>
+            </label>
+            <label>Segment minutes
+              <input id="tape-segment" type="number" min="5" max="480" step="1" value="60" disabled>
+              <span class="hint">RecurringSegment only (5–480).</span>
+            </label>
+          </div>
+          <label class="block-label">Outputs (JSON array, optional)
+            <textarea id="tape-outputs" rows="2" spellcheck="false">[]</textarea>
+            <span class="hint">Kinds: Mimir, HLS, DASH, S3Push, S3Deploy, File. Tape workflows are saved with actions ["Tape"].</span>
+          </label>
+          <div class="form-actions">
+            <button class="btn primary" type="submit" id="tape-submit">Create Tape workflow</button>
+            <button class="btn ghost" type="button" id="tape-cancel-edit" hidden>Cancel edit</button>
+            <span class="form-note" id="tape-form-note">POST /api/workflows with actions ["Tape"].</span>
+          </div>
+        </form>
       </div>
 
-      <div class="planned-grid" aria-label="Planned Tape Capture panels">
-        <article class="card planned-pane full">
-          <div class="pane-head"><h3>Title Bar</h3><span class="chip">Planned</span></div>
-          <p class="muted">Home, user / Log Out, domain selector (Change Domain), More menu.</p>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>Home</button>
-            <button class="btn sm" type="button" disabled>Log Out</button>
-            <button class="btn sm" type="button" disabled>Change Domain</button>
-            <button class="btn sm" type="button" disabled>More menu</button>
-          </div>
-        </article>
+      <h4 class="subhead">Tape workflows <span class="count inline-count" id="tape-workflows-count">0 workflows</span></h4>
+      <div class="table-wrap flush">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">ID</th>
+              <th scope="col">Name</th>
+              <th scope="col">Source</th>
+              <th scope="col">Trigger</th>
+              <th scope="col">Actions</th>
+              <th scope="col">Outputs</th>
+              <th scope="col">Manage</th>
+            </tr>
+          </thead>
+          <tbody id="tape-workflows-body">
+            <tr class="empty"><td colspan="7">Loading tape workflows…</td></tr>
+          </tbody>
+        </table>
+      </div>
 
-        <article class="card planned-pane">
-          <div class="pane-head"><h3>Selection Panel</h3><span class="chip">Planned</span></div>
-          <p class="muted">Left rail filter for the tape workbench.</p>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>Channel Groups</button>
-            <button class="btn sm" type="button" disabled>Status</button>
-            <button class="btn sm" type="button" disabled>Workflows</button>
-          </div>
-        </article>
-
-        <article class="card planned-pane">
-          <div class="pane-head"><h3>Workflow/Status Panel</h3><span class="chip">Planned</span></div>
-          <p class="muted">Shows the selected tape workflow or live channel/job status.</p>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>Workflows view</button>
-            <button class="btn sm" type="button" disabled>Workflows panel</button>
-            <button class="btn sm" type="button" disabled>Status view</button>
-            <button class="btn sm" type="button" disabled>Labels panel</button>
-            <button class="btn sm" type="button" disabled>Variables panel</button>
-            <button class="btn sm" type="button" disabled>Captured Files panel</button>
-            <button class="btn sm" type="button" disabled>Recordings panel</button>
-          </div>
-        </article>
-
-        <article class="card planned-pane">
-          <div class="pane-head"><h3>Clip Log Panel</h3><span class="chip">Planned</span></div>
-          <p class="muted">Tape and clip log with mark in/out, ordering and capture actions.</p>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>Clip panel</button>
-            <button class="btn sm" type="button" disabled>Tapes panel</button>
-            <button class="btn sm" type="button" disabled>Clips panel</button>
-            <button class="btn sm" type="button" disabled>Captured Files panel</button>
-          </div>
-          <div class="doc-toolbar" aria-label="Clip Log toolbar (planned)">
-            <button class="btn sm" type="button" disabled>Set Clip Order</button>
-            <button class="btn sm" type="button" disabled>Customize Parameters</button>
-            <button class="btn sm" type="button" disabled>Capture</button>
-            <button class="btn sm" type="button" disabled>Resume</button>
-            <button class="btn sm" type="button" disabled>Whole Tape Capture</button>
-            <button class="btn sm" type="button" disabled>Import</button>
-            <button class="btn sm" type="button" disabled>Export</button>
-            <button class="btn sm" type="button" disabled>Captured Files Folder</button>
-            <button class="btn sm" type="button" disabled>Metadata</button>
-            <button class="btn sm" type="button" disabled>Modify</button>
-            <button class="btn sm" type="button" disabled>Trash</button>
-          </div>
-          <p class="planned-label">Documented dialogs (disabled):</p>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>Configure Labels</button>
-            <button class="btn sm" type="button" disabled>Configure Tape</button>
-            <button class="btn sm" type="button" disabled>Capture Clips</button>
-            <button class="btn sm" type="button" disabled>Capture Whole Tape</button>
-            <button class="btn sm" type="button" disabled>Clip Stitch Order</button>
-            <button class="btn sm" type="button" disabled>Customize Parameters</button>
-            <button class="btn sm" type="button" disabled>Insert tape prompt</button>
-          </div>
-        </article>
-
-        <article class="card planned-pane span-2">
-          <div class="pane-head"><h3>Preview Player Panel</h3><span class="chip">Planned</span></div>
-          <p class="muted">Video preview with up to 8 stereo audio pairs and VTR transport controls.</p>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>Source Display</button>
-            <button class="btn sm" type="button" disabled>Source Lock</button>
-            <button class="btn sm" type="button" disabled>Timecode</button>
-            <button class="btn sm" type="button" disabled>Video/Audio Details</button>
-            <button class="btn sm" type="button" disabled>Audio Level Buttons and Displays</button>
-            <button class="btn sm" type="button" disabled>VTR Controls</button>
-            <button class="btn sm" type="button" disabled>VTR keyboard shortcuts</button>
-          </div>
-        </article>
+      <h4 class="subhead">Tape jobs <span class="count inline-count" id="tape-jobs-count">0 jobs</span></h4>
+      <p class="hint">Jobs on channels created by Tape workflows (<code>GET /api/jobs?action=Tape</code>).</p>
+      <div class="table-wrap flush">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Job ID</th>
+              <th scope="col">Channel</th>
+              <th scope="col">Workflow</th>
+              <th scope="col">Base name</th>
+              <th scope="col">Recording</th>
+              <th scope="col">State</th>
+            </tr>
+          </thead>
+          <tbody id="tape-jobs-body">
+            <tr class="empty"><td colspan="6">Loading tape jobs…</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
@@ -428,7 +413,7 @@
       <div class="panel-head">
         <div>
           <h2 id="source-workspace-title">Source Manager</h2>
-          <p class="muted" id="source-workspace-sub">Source types, OpenCapture defaults and documented configuration fields. Write operations are disabled until the source API exists.</p>
+          <p class="muted" id="source-workspace-sub">Source definitions, source kinds and OpenCapture defaults, Live Stores, persisted settings and trigger reference.</p>
         </div>
         <span class="count" id="sources-count">0 kinds</span>
       </div>
@@ -457,21 +442,19 @@
 
           <article class="card">
             <div class="card-head">
-              <h3>Source Manager toolbar</h3>
-              <span class="chip">documented actions</span>
+              <h3>Source definitions</h3>
+              <span class="chip" id="source-defs-count">0 saved</span>
             </div>
-            <p class="muted">Documented Source Manager controls. Adding or editing sources is not backed by an API in this build, so the controls stay disabled for layout alignment.</p>
-            <div class="doc-toolbar">
-              <button class="btn sm" type="button" disabled title="Source write API is not available in this build">Add Source (+)</button>
-              <button class="btn sm" type="button" disabled>Transport Stream</button>
-              <button class="btn sm" type="button" disabled>RTMP</button>
-              <button class="btn sm" type="button" disabled>SRT</button>
-              <button class="btn sm" type="button" disabled>NDI</button>
-              <button class="btn sm" type="button" disabled>ST 2110 Input</button>
-              <button class="btn sm" type="button" disabled>Hide/Display thumbnails</button>
-              <button class="btn sm" type="button" disabled>Download System Logs</button>
-              <button class="btn sm" type="button" disabled>Download Recent System Logs</button>
-              <button class="btn sm" type="button" disabled>About</button>
+            <p class="muted">Saved definitions from <code>GET /api/source-defs</code>. Edit loads a definition into its Configure Source form below; Delete removes it with <code>DELETE /api/source-defs/{id}</code>.</p>
+            <div class="table-wrap flush">
+              <table class="compact">
+                <thead>
+                  <tr><th scope="col">ID</th><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">Config</th><th scope="col">Manage</th></tr>
+                </thead>
+                <tbody id="source-defs-body">
+                  <tr class="empty"><td colspan="5">No saved source definitions yet. Create one under Configure Source.</td></tr>
+                </tbody>
+              </table>
             </div>
           </article>
         </div>
@@ -482,53 +465,48 @@
         <div class="section-head">
           <div>
             <h3 class="section-title">Configure Source</h3>
-            <p class="muted">Documented fields grouped by type. Values prefilled from <code>GET /api/source-types</code> are shown; editing and <strong>Save</strong> are disabled because source creation/editing is not backed by the API in this build.</p>
+            <p class="muted">Each form is generated from the kind's <code>defaults</code> in <code>GET /api/source-types</code>. Enter a name, adjust the config and save to create a definition (<code>POST /api/source-defs</code>) or update the one loaded with Edit (<code>PUT /api/source-defs/{id}</code>). SRT tuning must satisfy flow control × 1472 &gt; buffer size.</p>
           </div>
         </div>
+        <div class="alert" id="msg-source-defs" role="alert" hidden></div>
+        <div class="alert error" id="load-source-defs" role="status" hidden></div>
         <div class="config-grid" id="configure-sources">
           <p class="muted">Loading source fields…</p>
         </div>
       </div>
 
-      <!-- System Settings (group inside the Source Manager workspace) -->
+      <!-- System Settings -->
       <div class="source-view" id="source-view-settings" data-source-view-panel="settings" role="tabpanel" aria-labelledby="src-tab-settings" hidden>
-        <div class="card doc-card">
+        <form class="card doc-card" id="settings-form" autocomplete="off" novalidate>
           <div class="pane-head">
             <h3>System Settings</h3>
-            <span class="chip">documented defaults · read-only</span>
+            <span class="chip">GET/POST /api/settings</span>
           </div>
-          <p class="muted">Documented System Settings dialog fields and default values. This build has no settings write API or separate Live Source service, so every control is disabled for reference.</p>
-
+          <p class="muted">Persisted console settings. Thresholds follow <code>storage::validate_thresholds</code> (1–100, warning lower than critical) and drive the Live Stores <code>disk_state</code>.</p>
+          <div class="alert error" id="load-settings" role="status" hidden></div>
+          <div class="alert" id="msg-settings" role="alert" hidden></div>
           <fieldset class="cfg-group">
-            <legend>Reference &amp; Ports</legend>
+            <legend>Live Stream</legend>
             <div class="cfg-grid">
-              <label class="check cfg-check"><input type="checkbox" disabled><span>External Reference Input</span></label>
-              <label class="cfg-field"><span class="cfg-label">RTMP Listener Port</span><input type="number" value="1935" disabled></label>
-              <label class="check cfg-check"><input type="checkbox" disabled><span>Restrict Preview Ports Range</span></label>
-              <label class="cfg-field"><span class="cfg-label">Port Range Start</span><input type="number" value="1024" disabled></label>
-              <label class="cfg-field"><span class="cfg-label">Port Range End</span><input type="number" value="65534" disabled></label>
+              <label class="cfg-field"><span class="cfg-label">Live Stream URL</span>
+                <input id="settings-live-url" type="url" placeholder="localhost:8089" spellcheck="false" autocomplete="off">
+                <span class="hint">HTTP or HTTPS URL of the managed OpenCapture Stream app; default port 8089.</span>
+              </label>
             </div>
-            <p class="hint">Preview ports default range 1024–65534; RTMP listener defaults to 1935. Port changes normally require a service restart.</p>
           </fieldset>
-
           <fieldset class="cfg-group">
-            <legend>NMOS Registration</legend>
+            <legend>Storage thresholds</legend>
             <div class="cfg-grid">
-              <label class="check cfg-check"><input type="checkbox" disabled><span>Manual NMOS Registration</span></label>
-              <label class="cfg-field"><span class="cfg-label">Registry Address</span><input type="text" placeholder="NMOS registry IP" disabled></label>
-              <label class="cfg-field"><span class="cfg-label">Registry Port</span><input type="number" placeholder="Registry port" disabled></label>
-              <label class="cfg-field"><span class="cfg-label">Registry API Version</span><input type="text" value="1.3" disabled></label>
-              <label class="cfg-field"><span class="cfg-label">Node Port</span><input type="number" value="4212" disabled></label>
-              <label class="cfg-field"><span class="cfg-label">Connection Port</span><input type="number" value="3215" disabled></label>
+              <label class="cfg-field"><span class="cfg-label">Warning threshold (% used)</span><input id="settings-warn" type="number" min="1" max="100" step="1" value="90"></label>
+              <label class="cfg-field"><span class="cfg-label">Critical threshold (% used)</span><input id="settings-critical" type="number" min="1" max="100" step="1" value="98"></label>
+              <label class="cfg-field"><span class="cfg-label">Job expiry (hours)</span><input id="settings-expiry" type="number" min="0" step="1" value="24"><span class="hint">0 disables job expiry.</span></label>
             </div>
-            <p class="hint">Registry API Version 1.3 is the AMWA IS-04 Query API; Connection Port 3215 is IS-05. NMOS settings apply to ST 2110 systems.</p>
           </fieldset>
-
           <div class="form-actions">
-            <button class="btn primary" type="button" disabled>Save</button>
-            <span class="form-note">Disabled: settings are not persisted by this build.</span>
+            <button class="btn primary" type="submit">Save settings</button>
+            <span class="form-note">Changes apply to the Live Stream link, Live Stores state and job expiry.</span>
           </div>
-        </div>
+        </form>
 
         <div class="card doc-card">
           <div class="pane-head">
@@ -547,12 +525,13 @@
                 <tr><td>Preview ports</td><td class="mono">1024–65534</td><td>Default preview port range</td></tr>
                 <tr><td>RTMP listener</td><td class="mono">1935</td><td>Default RTMP listener port</td></tr>
                 <tr><td>NMOS</td><td class="mono">1.3 · 4212 · 3215</td><td>Registry API version · Node Port · Connection Port (IS-05)</td></tr>
+                <tr><td>Live Stream</td><td class="mono">8089</td><td>Default Live Stream web-app port (managed by OpenCapture Stream)</td></tr>
                 <tr><td>Web Service trigger</td><td class="mono">17000</td><td>Default per-workflow port; 16 queued jobs per host</td></tr>
                 <tr><td>Recurring Segment trigger</td><td class="mono">19000</td><td>Default per-workflow port</td></tr>
               </tbody>
             </table>
           </div>
-          <p class="hint">Documented reference values. The embedded OpenCapture console is served on the <code>opencapture serve &lt;port&gt;</code> port and does not open these service ports in this build.</p>
+          <p class="hint">Documented reference values. The embedded OpenCapture console is served on the <code>opencapture serve &lt;port&gt;</code> port.</p>
         </div>
       </div>
 
@@ -564,7 +543,7 @@
               <h3>Live Stores</h3>
               <span class="chip">OpenCapture storage rules</span>
             </div>
-            <p class="muted">Rules implemented by <code>src/storage.rs</code> in this build. No store CRUD API is exposed yet, so this view is a read-only reference.</p>
+            <p class="muted">Documented storage defaults implemented by <code>src/storage.rs</code>. Live threshold values come from System Settings.</p>
             <dl class="kv wide">
               <dt>Default Live Store drive</dt><dd><code>D:\</code></dd>
               <dt>High disk usage threshold (warning)</dt><dd>90% used</dd>
@@ -581,7 +560,7 @@
               <span class="chip">storage::validate_*</span>
             </div>
             <ul class="rule-list">
-              <li><strong>Name &amp; Location</strong> are required for every Live Store.</li>
+              <li><strong>Name &amp; Location</strong> are required for every Live Store and names are unique.</li>
               <li><strong>Alias:</strong> optional. When an alias is configured, both <code>Location</code> and <code>Alias</code> must be UNC paths (<code>\\server\share…</code>). A drive letter in either field is rejected because media recycling would stop working.</li>
               <li><strong>Thresholds:</strong> warning and critical percentages must be 1–100 with warning &lt; critical. Used space at or above a threshold crosses it (≥90% warning, ≥98% critical).</li>
               <li><strong>Job expiry:</strong> a job at or beyond the expiry age (default 24 hours) is expired; 0 disables expiry.</li>
@@ -591,25 +570,40 @@
 
         <article class="card doc-card">
           <div class="pane-head">
-            <h3>Stores list</h3>
-            <span class="chip">planned · no write API</span>
+            <h3>Add Live Store</h3>
+            <span class="chip">POST /api/stores</span>
           </div>
+          <p class="muted">Create a store with name, location, optional UNC alias and the reported disk usage used to classify <code>disk_state</code> against the active thresholds.</p>
+          <div class="alert" id="msg-store" role="alert" hidden></div>
+          <form id="store-form" autocomplete="off" novalidate>
+            <div class="cfg-grid">
+              <label class="cfg-field"><span class="cfg-label">Name</span><input id="store-name" type="text" placeholder="Store 1" maxlength="120"></label>
+              <label class="cfg-field"><span class="cfg-label">Location</span><input id="store-location" type="text" placeholder="D:\Media or \\server\share"></label>
+              <label class="cfg-field"><span class="cfg-label">Alias (optional, UNC when set)</span><input id="store-alias" type="text" placeholder="\\server\alias"></label>
+              <label class="cfg-field"><span class="cfg-label">Disk used % (reported)</span><input id="store-used" type="number" min="0" max="100" step="0.1" value="0"><span class="hint">0–100; classified as Ok / Warning / Critical.</span></label>
+            </div>
+            <div class="form-actions">
+              <button class="btn primary" type="submit">Add Store</button>
+              <span class="form-note">Validated by <code>storage::validate_live_store</code>: name/location required; alias requires both paths to be UNC.</span>
+            </div>
+          </form>
+        </article>
+
+        <article class="card doc-card">
+          <div class="pane-head">
+            <h3>Stores list</h3>
+            <span class="chip" id="stores-count">0 stores</span>
+          </div>
+          <div class="alert error" id="load-stores" role="status" hidden></div>
           <div class="table-wrap flush">
             <table class="compact ports-table">
               <thead>
-                <tr><th scope="col">Name</th><th scope="col">Location</th><th scope="col">Store Type</th><th scope="col">Alias</th><th scope="col">Manage</th></tr>
+                <tr><th scope="col">Name</th><th scope="col">Location</th><th scope="col">Alias</th><th scope="col">Enabled</th><th scope="col">Used %</th><th scope="col">Disk state</th><th scope="col">Manage</th></tr>
               </thead>
-              <tbody>
-                <tr class="empty"><td colspan="5">No stores are persisted by this build. Documented columns: Name · Location · Store Type (Live | File) · Alias.</td></tr>
+              <tbody id="stores-body">
+                <tr class="empty"><td colspan="7">No Live Stores yet. Add one above.</td></tr>
               </tbody>
             </table>
-          </div>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>New Store</button>
-            <button class="btn sm" type="button" disabled>Automated Cleanup</button>
-            <button class="btn sm" type="button" disabled>Storage Cleanup</button>
-            <button class="btn sm" type="button" disabled>Quick Cleanup</button>
-            <span class="form-note">Disabled: store management is not available in this build.</span>
           </div>
         </article>
       </div>
@@ -621,7 +615,7 @@
             <h3>Triggers</h3>
             <span class="chip">5 trigger kinds</span>
           </div>
-          <p class="muted">Trigger kinds recognized by the OpenCapture capture engine (<code>spec::parse_trigger_kind</code>), with documented settings and OpenCapture defaults. Per-workflow trigger settings are not persisted by the API yet; choose the trigger when creating a workflow or channel.</p>
+          <p class="muted">Trigger kinds recognized by the OpenCapture capture engine (<code>spec::parse_trigger_kind</code>), with documented settings and OpenCapture defaults. Per-workflow trigger settings are chosen when creating a workflow or channel.</p>
         </div>
 
         <div class="trigger-grid">
@@ -691,127 +685,116 @@
     </section>
 
     <!-- ===================================================================== -->
-    <!-- Group Portal: planned, documented panels shown disabled                -->
+    <!-- Group Portal: persisted groups (name, address, port, users/roles)      -->
     <!-- ===================================================================== -->
     <section class="panel app-panel" id="panel-group-portal" data-panel="group-portal" role="tabpanel" aria-labelledby="app-tab-group-portal" hidden>
       <div class="panel-head">
         <div>
           <h2>Group Portal</h2>
-          <p class="muted">Group administration and user roles for the source service.</p>
+          <p class="muted">Create, edit and remove Group Portal groups (<code>GET/POST /api/groups</code>, <code>PUT/DELETE /api/groups/{id}</code>) with portal address, port (default 8084) and users with roles.</p>
         </div>
-        <span class="badge planned-badge">Planned · not available in this build</span>
+        <span class="count" id="groups-count">0 groups</span>
       </div>
 
-      <div class="planned-banner card">
-        <div>
-          <h3>Not available in this build</h3>
-          <p class="muted">Group Portal needs group and user persistence plus sign-in. This build has no authentication or user store, so the documented panels below are shown disabled. Use <strong>Source Manager</strong> for source types and defaults.</p>
-        </div>
-        <button class="btn primary" type="button" data-goto-app="source-manager">Go to Source Manager</button>
+      <div class="alert error" id="load-groups" role="status" hidden></div>
+      <div class="alert" id="msg-groups" role="alert" hidden></div>
+
+      <div class="wj-forms">
+        <form class="form-card inner" id="group-form" autocomplete="off" novalidate>
+          <div class="form-title-row">
+            <h4 class="form-title" id="group-form-title">New Group</h4>
+            <span class="chip" id="group-form-mode">create</span>
+          </div>
+          <div class="form-grid cols-2">
+            <label>Group name
+              <input id="group-name" type="text" placeholder="Studio A" maxlength="120">
+            </label>
+            <label>Address
+              <input id="group-address" type="text" placeholder="10.0.0.20 or gallery.local" maxlength="120">
+            </label>
+            <label>Port
+              <input id="group-port" type="number" min="1" max="65535" step="1" value="8084">
+            </label>
+          </div>
+          <label class="block-label">Users (one per line: <code>name: role</code>)
+            <textarea id="group-users" rows="3" spellcheck="false" placeholder="alice: Administrator&#10;bob: Operator"></textarea>
+            <span class="hint">Roles: Administrator, Operator, Scheduler, Monitor. A bare user name defaults to Operator.</span>
+          </label>
+          <div class="form-actions">
+            <button class="btn primary" type="submit" id="group-submit">Create group</button>
+            <button class="btn ghost" type="button" id="group-cancel-edit" hidden>Cancel edit</button>
+            <span class="form-note">Saved via <code>POST /api/groups</code> or <code>PUT /api/groups/{id}</code>.</span>
+          </div>
+        </form>
       </div>
 
-      <div class="planned-grid" aria-label="Planned Group Portal panels">
-        <article class="card planned-pane">
-          <div class="pane-head"><h3>Group Portal landing</h3><span class="chip">Planned</span></div>
-          <p class="muted">First launch shows an empty group list; existing groups appear as tiles with a connected indicator.</p>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>Group list</button>
-            <button class="btn sm" type="button" disabled>+ New Group</button>
-          </div>
-        </article>
-
-        <article class="card planned-pane">
-          <div class="pane-head"><h3>Sign In panel</h3><span class="chip">Planned</span></div>
-          <p class="muted">Administrators sign in before managing a group.</p>
-          <div class="declared-form">
-            <label class="cfg-field"><span class="cfg-label">User name</span><input type="text" placeholder="admin" disabled></label>
-            <label class="cfg-field"><span class="cfg-label">Password</span><input type="password" placeholder="not available" disabled></label>
-            <div class="doc-toolbar">
-              <button class="btn sm" type="button" disabled>Sign In</button>
-              <button class="btn sm" type="button" disabled>Not Authenticated panel</button>
-            </div>
-          </div>
-        </article>
-
-        <article class="card planned-pane">
-          <div class="pane-head"><h3>Group details</h3><span class="chip">Planned</span></div>
-          <p class="muted">Group settings and administration entry points.</p>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>Group Details panel</button>
-            <button class="btn sm" type="button" disabled>Users menu</button>
-            <button class="btn sm" type="button" disabled>More menu</button>
-            <button class="btn sm" type="button" disabled>Manage Users</button>
-          </div>
-        </article>
-
-        <article class="card planned-pane">
-          <div class="pane-head"><h3>Users panel</h3><span class="chip">Planned</span></div>
-          <p class="muted">Create, edit and remove user accounts and roles.</p>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>Add/Edit User form</button>
-            <button class="btn sm" type="button" disabled>Add (+)</button>
-            <button class="btn sm" type="button" disabled>Edit</button>
-            <button class="btn sm" type="button" disabled>Delete</button>
-            <button class="btn sm" type="button" disabled>Save</button>
-          </div>
-          <dl class="kv">
-            <dt>Administrator</dt><dd>Manage users; view/create/modify sources</dd>
-            <dt>Operator</dt><dd>View/create/modify sources</dd>
-            <dt>Scheduler | Monitor</dt><dd>View sources only</dd>
-          </dl>
-        </article>
+      <h4 class="subhead">Groups <span class="count inline-count" id="group-list-count">0 groups</span></h4>
+      <div class="table-wrap flush">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">ID</th>
+              <th scope="col">Name</th>
+              <th scope="col">Address</th>
+              <th scope="col">Port</th>
+              <th scope="col">Users</th>
+              <th scope="col">Manage</th>
+            </tr>
+          </thead>
+          <tbody id="groups-body">
+            <tr class="empty"><td colspan="6">No groups yet. Create one above.</td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
     <!-- ===================================================================== -->
-    <!-- Live Stream: planned                                                      -->
+    <!-- Live Stream: live_stream_url setting + open link                       -->
     <!-- ===================================================================== -->
     <section class="panel app-panel" id="panel-live-stream" data-panel="live-stream" role="tabpanel" aria-labelledby="app-tab-live-stream" hidden>
       <div class="panel-head">
         <div>
           <h2>Live Stream</h2>
-          <p class="muted">Streaming workspace; only post-update SDI input checks are documented for this screen.</p>
+          <p class="muted">The Live Stream web app is managed by <strong>OpenCapture Stream</strong> as a separate service; this console stores its address as <code>live_stream_url</code> and opens it from here.</p>
         </div>
-        <span class="badge planned-badge">Planned · not available in this build</span>
+        <span class="chip" id="live-stream-state">Loading…</span>
       </div>
 
-      <div class="planned-banner card">
-        <div>
-          <h3>Not available in this build</h3>
-          <p class="muted">The documented Live Stream app is reached on its own host and port and only a login plus SDI input check is evidenced. OpenCapture Stream has no service backend in this build, so the documented panels below are shown disabled.</p>
-        </div>
-        <button class="btn primary" type="button" data-goto-app="source-manager">Go to Source Manager</button>
-      </div>
+      <div class="alert error" id="load-stream" role="status" hidden></div>
+      <div class="alert" id="msg-stream" role="alert" hidden></div>
 
-      <div class="planned-grid" aria-label="Planned Live Stream panels">
-        <article class="card planned-pane">
-          <div class="pane-head"><h3>Live Stream app (:8089)</h3><span class="chip">Planned</span></div>
-          <p class="muted">Reached by host name on port 8089 for post-update checks. Its relation to Source Manager is not fully documented.</p>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>Login</button>
-            <button class="btn sm" type="button" disabled>SDI inputs</button>
+      <div class="grid-2">
+        <article class="card accent-card">
+          <div class="card-head">
+            <h3>Live Stream link</h3>
+            <span class="chip">managed by OpenCapture Stream</span>
+          </div>
+          <p class="muted">OpenCapture Stream runs the Live Stream workspace; this console does not host it. Open the configured URL in a new tab.</p>
+          <dl class="kv wide" id="live-stream-info">
+            <dt>Live Stream URL</dt><dd>Loading…</dd>
+          </dl>
+          <div class="form-actions">
+            <a class="btn primary" id="live-stream-open" role="button" target="_blank" rel="noopener" aria-disabled="true">Open Live Stream</a>
+            <span class="form-note">Opens <code>live_stream_url</code> in a new tab.</span>
           </div>
         </article>
 
-        <article class="card planned-pane">
-          <div class="pane-head"><h3>Login</h3><span class="chip">Planned</span></div>
-          <div class="declared-form">
-            <label class="cfg-field"><span class="cfg-label">User name</span><input type="text" placeholder="admin" disabled></label>
-            <label class="cfg-field"><span class="cfg-label">Password</span><input type="password" placeholder="not available" disabled></label>
-            <div class="doc-toolbar">
-              <button class="btn sm" type="button" disabled>Sign In</button>
-            </div>
+        <form class="card doc-card" id="stream-form" autocomplete="off" novalidate>
+          <div class="card-head">
+            <h3>Live Stream URL</h3>
+            <span class="chip">POST /api/settings</span>
           </div>
-        </article>
-
-        <article class="card planned-pane">
-          <div class="pane-head"><h3>SDI inputs</h3><span class="chip">Planned</span></div>
-          <p class="muted">Confirm SDI ports are connected and every input shows valid video after an update. Input editing belongs to Source Manager.</p>
-          <div class="doc-toolbar">
-            <button class="btn sm" type="button" disabled>SDI inputs</button>
-            <button class="btn sm" type="button" disabled>Edit configuration</button>
+          <p class="muted">Default <code>localhost:8089</code> (documented Live Stream web-app port). Only HTTP or HTTPS URLs are accepted.</p>
+          <label class="cfg-field" for="live-stream-url">
+            <span class="cfg-label">live_stream_url</span>
+            <input id="live-stream-url" type="url" placeholder="localhost:8089" spellcheck="false" autocomplete="off">
+            <span class="hint">Full URL including scheme, host and optional port/path.</span>
+          </label>
+          <div class="form-actions">
+            <button class="btn primary" type="submit">Save URL</button>
+            <span class="form-note">Stored in engine settings and returned by <code>GET /api/settings</code>.</span>
           </div>
-        </article>
+        </form>
       </div>
     </section>
 
@@ -909,40 +892,35 @@
         </fieldset>
 
         <div class="form-grid">
-          <label>Primary Output Location
-            <input type="text" placeholder="Workflow default" disabled>
-          </label>
-          <label>Secondary Output Location
-            <input type="text" placeholder="Workflow default" disabled>
-          </label>
           <label>Base Name
-            <input type="text" placeholder="Optional job base name" disabled>
+            <input id="record-base-name" type="text" placeholder="Optional job base name (same for Record All)" maxlength="120" autocomplete="off">
+            <span class="hint">Stored on each created job and shown in Jobs.</span>
           </label>
         </div>
 
         <fieldset class="group" id="record-timed-group">
           <legend>Timed Recording</legend>
-          <label class="check"><input type="checkbox" disabled><span>Timed Recording</span></label>
+          <label class="check"><input id="record-timed" type="checkbox"><span>Timed Recording</span></label>
           <p class="hint" id="record-timed-note" hidden>Timed Recording is not active for Recurring Segment channels.</p>
           <div class="form-grid">
             <label>Start (Timecode)
-              <input type="text" placeholder="HH:MM:SS:FF" disabled>
+              <input id="record-start" type="text" placeholder="HH:MM:SS:FF" autocomplete="off" spellcheck="false" disabled>
             </label>
             <label>Stop (Timecode)
-              <input type="text" placeholder="HH:MM:SS:FF (Mark-OUT excluded)" disabled>
+              <input id="record-stop" type="text" placeholder="HH:MM:SS:FF (Mark-OUT excluded)" autocomplete="off" spellcheck="false" disabled>
             </label>
-            <label>Duration
-              <input type="text" placeholder="Derived from Start / Stop" disabled>
+            <label>Duration (seconds)
+              <input id="record-duration" type="number" min="1" step="1" placeholder="Derived from Start / Stop" disabled>
             </label>
           </div>
           <div class="check-row">
-            <label class="check"><input type="checkbox" disabled><span>Record Duration (ignores Stop)</span></label>
-            <label class="check"><input type="checkbox" disabled><span>Ignore Discontinuity</span></label>
+            <label class="check"><input id="record-record-duration" type="checkbox" disabled><span>Record Duration (ignores Stop)</span></label>
+            <label class="check"><input id="record-ignore-disc" type="checkbox" disabled><span>Ignore Discontinuity</span></label>
           </div>
           <p class="rule-note" id="record-timecode-note"><strong>Timecode rule:</strong> start ≤60 s in the past = immediate start; more than 60 s in the past = next day / +24 h. The Stop Mark-OUT frame is excluded and Record Duration overrides Stop.</p>
         </fieldset>
 
-        <p class="hint" id="record-dialog-hint">Record calls <code>POST /api/channels/{id}/record</code> immediately. Output locations, Base Name and timed-recording fields are documented placeholders (disabled) until the API accepts them.</p>
+        <p class="hint" id="record-dialog-hint">Sends JSON to <code>POST /api/channels/{id}/record</code> with <code>base_name</code>, <code>timed</code>, <code>start_timecode</code>, <code>stop_timecode</code>, <code>duration_secs</code> and <code>ignore_discontinuity</code>. Record All posts the same options to every selected channel. Output locations come from each workflow's outputs.</p>
       </div>
 
       <footer class="dialog-foot">
