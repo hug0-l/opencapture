@@ -27,8 +27,50 @@ fn channel_json(c: &Channel) -> Value {
     json!({
         "id": c.id, "name": c.name, "source": c.source,
         "trigger": c.trigger.as_str(), "state": c.state.as_str(),
-        "segment_minutes": c.segment_minutes
+        "segment_minutes": c.segment_minutes,
+        "capture_input": c.capture_input,
+        "capture_out": c.capture_out,
+        "capture_seconds": c.capture_seconds,
     })
+}
+
+/// Parse an optional channel capture path/input field: `None` = key absent,
+/// `Some(None)` = clear (null or blank string), `Some(Some(v))` = trimmed value.
+fn parse_capture_string_field(
+    o: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<Option<String>>, String> {
+    match o.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Ok(Some(None));
+            }
+            if t.chars().count() > 2048 {
+                return Err(format!("{key} must be at most 2048 characters"));
+            }
+            Ok(Some(Some(t.to_string())))
+        }
+        Some(_) => Err(format!("{key} must be a string or null")),
+    }
+}
+
+/// Parse `capture_seconds`: `None` = absent, `Some(None)` = clear, `Some(Some(s))` =
+/// bounded duration in seconds (0.1..=86400, same range as ffmpeg ingest workers).
+fn parse_capture_seconds_field(
+    o: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<Option<f64>>, String> {
+    match o.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(v) => match v.as_f64() {
+            Some(x) if x.is_finite() && (0.1..=86_400.0).contains(&x) => Ok(Some(Some(x))),
+            _ => Err(format!("{key} must be a number between 0.1 and 86400")),
+        },
+    }
 }
 
 /// Percent-decode one path/query component (`+` becomes space only in query strings).
@@ -390,10 +432,90 @@ fn parse_trap_event_fields(
     })
 }
 
-fn channel_ingest_workers() -> &'static std::sync::Mutex<std::collections::BTreeMap<u32, crate::ingest::IngestProcess>> {
-    static WORKERS: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<u32, crate::ingest::IngestProcess>>> =
-        std::sync::OnceLock::new();
+fn channel_ingest_workers(
+) -> &'static std::sync::Mutex<std::collections::BTreeMap<(u64, u32), crate::ingest::IngestProcess>> {
+    static WORKERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<(u64, u32), crate::ingest::IngestProcess>>,
+    > = std::sync::OnceLock::new();
     WORKERS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Stop and unregister a channel's ingest worker (if any).
+fn stop_channel_worker(engine_id: u64, cid: u32) -> bool {
+    match channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner()).remove(&(engine_id, cid)) {
+        Some(mut w) => {
+            w.stop();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Start (or replace) the ingest worker registered for `(engine_id, channel_id)`.
+fn start_channel_worker(
+    engine_id: u64,
+    cid: u32,
+    input: &str,
+    out: &std::path::Path,
+    seconds: Option<f64>,
+    copy: bool,
+) -> Result<Value, String> {
+    let mut guard = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut old) = guard.remove(&(engine_id, cid)) {
+        old.stop();
+    }
+    match crate::ingest::IngestProcess::start(cid, input, out, seconds, copy) {
+        Ok(mut worker) => {
+            let snapshot = worker.to_json();
+            guard.insert((engine_id, cid), worker);
+            Ok(snapshot)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Output path for a channel's bound ingest worker: the channel's `capture_out`
+/// when set, otherwise `data/captures/channel-<id>.ts`.
+fn channel_capture_out(engine: &CaptureEngine, cid: u32) -> PathBuf {
+    match engine.channel(cid).and_then(|c| c.capture_out.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from("data").join("captures").join(format!("channel-{cid}.ts")),
+    }
+}
+
+/// Auto-start the channel's configured ffmpeg ingest worker when the channel is
+/// `Recording` and has a `capture_input` binding.  Returns the worker snapshot.
+fn ensure_channel_ingest(engine: &CaptureEngine, cid: u32) -> Option<Value> {
+    let ch = engine.channel(cid)?;
+    if ch.state != ChannelState::Recording {
+        return None;
+    }
+    let input = ch.capture_input.as_deref()?.trim();
+    if input.is_empty() {
+        return None;
+    }
+    let out = channel_capture_out(engine, cid);
+    // Channel bindings carry no copy flag: transcode to MPEG-TS so any input works.
+    match start_channel_worker(engine.instance_id, cid, input, &out, ch.capture_seconds, false) {
+        Ok(snapshot) => Some(snapshot),
+        Err(e) => {
+            eprintln!("opencapture: channel {cid} ingest start failed: {e}");
+            None
+        }
+    }
+}
+
+/// Spawn bound ingest workers for every job id started by a scheduler tick.
+fn spawn_ingest_for_started_jobs(engine: &CaptureEngine, started: &[u64]) -> Vec<Value> {
+    let mut workers = Vec::new();
+    for jid in started {
+        if let Some(job) = engine.job(*jid) {
+            if let Some(snapshot) = ensure_channel_ingest(engine, job.channel_id) {
+                workers.push(snapshot);
+            }
+        }
+    }
+    workers
 }
 
 /// Route a request without a body (GET/DELETE convenience).
@@ -469,26 +591,24 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     };
                     let seconds = o.get("seconds").and_then(Value::as_f64);
                     let copy = o.get("copy").and_then(Value::as_bool).unwrap_or(true);
-                    let mut guard = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(mut old) = guard.remove(&cid) { old.stop(); }
-                    match crate::ingest::IngestProcess::start(cid, input, &out, seconds, copy) {
-                        Ok(mut worker) => {
-                            let snapshot = worker.to_json();
-                            guard.insert(cid, worker);
-                            (200, json!({"ok": true, "worker": snapshot}))
-                        }
+                    match start_channel_worker(engine.instance_id, cid, input, &out, seconds, copy) {
+                        Ok(snapshot) => (200, json!({"ok": true, "worker": snapshot})),
                         Err(e) => (400, json!({"error": e})),
                     }
                 }
                 "stop" => {
                     let Some(cid) = channel else { return (400, json!({"error": "channel_id is required"})); };
-                    let mut guard = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner());
-                    let stopped = match guard.remove(&cid) { Some(mut w) => { w.stop(); true }, None => false };
+                    let stopped = stop_channel_worker(engine.instance_id, cid);
                     (200, json!({"ok": true, "stopped": stopped}))
                 }
                 "status" => {
+                    let engine_id = engine.instance_id;
                     let mut guard = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner());
-                    let workers: Vec<Value> = guard.values_mut().map(|w| w.to_json()).collect();
+                    let workers: Vec<Value> = guard
+                        .iter_mut()
+                        .filter(|((eid, _), _)| *eid == engine_id)
+                        .map(|(_, w)| w.to_json())
+                        .collect();
                     (200, json!({"workers": workers, "count": workers.len()}))
                 }
                 other => (400, json!({"error": format!("unknown ingest worker action '{other}'")})),
@@ -531,6 +651,20 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 None => return (400, json!({"error": "out is required"})),
             };
             match crate::tape::stitch_clips(&clips, &out) {
+                Ok(report) => (200, report),
+                Err(e) => {
+                    let status = if e.contains("not found") || e.contains("requires at least") || e.contains("empty") { 400 } else { 502 };
+                    (status, json!({"error": e}))
+                }
+            }
+        }
+        ("POST", ["api", "assemble", "render"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let (segments, out) = match crate::assemble::parse_render_request(&v) {
+                Ok(x) => x,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            match crate::assemble::render_segments(&segments, &out) {
                 Ok(report) => (200, report),
                 Err(e) => {
                     let status = if e.contains("not found") || e.contains("requires at least") || e.contains("empty") { 400 } else { 502 };
@@ -1102,12 +1236,17 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 }
             };
             let started = engine.tick_time(now_secs);
+            let workers = spawn_ingest_for_started_jobs(engine, &started);
             let now_json = if now_secs.fract() == 0.0 && now_secs <= u64::MAX as f64 {
                 json!(now_secs as u64)
             } else {
                 json!(now_secs)
             };
-            (200, json!({"started": started, "now_secs": now_json}))
+            let mut out = json!({"started": started, "now_secs": now_json});
+            if !workers.is_empty() {
+                out["ingest"] = json!(workers);
+            }
+            (200, out)
         }
         ("GET", ["api", "sources"]) => {
             let list: Vec<Value> = engine.channels.iter().map(|c| json!({
@@ -1157,11 +1296,24 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             } else if segment_minutes != 0 {
                 return (400, json!({"error": "segment_minutes is only valid for RecurringSegment"}));
             }
+            let capture_input = match parse_capture_string_field(o, "capture_input") {
+                Ok(v) => v.unwrap_or(None),
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let capture_out = match parse_capture_string_field(o, "capture_out") {
+                Ok(v) => v.unwrap_or(None),
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let capture_seconds = match parse_capture_seconds_field(o, "capture_seconds") {
+                Ok(v) => v.unwrap_or(None),
+                Err(e) => return (400, json!({"error": e})),
+            };
             if engine.channels.iter().any(|c| c.name == name) {
                 return (409, json!({"error": format!("channel name '{name}' already exists")}));
             }
             match engine.add_channel(&name, &source, trigger, segment_minutes) {
                 Ok(id) => {
+                    let _ = engine.set_channel_capture(id, Some(capture_input), Some(capture_out), Some(capture_seconds));
                     let channel = channel_json(engine.channel(id).unwrap());
                     (201, json!({"ok": true, "id": id, "channel": channel}))
                 }
@@ -1174,6 +1326,36 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 Some(c) => (200, channel_json(c)),
                 None => (404, json!({"error": "channel not found"})),
             }
+        }
+        ("PUT", ["api", "channels", id]) => {
+            let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad channel id"})); };
+            if engine.channel(cid).is_none() {
+                return (404, json!({"error": "channel not found"}));
+            }
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "channel update must be a JSON object"}));
+            };
+            let capture_input = match parse_capture_string_field(o, "capture_input") {
+                Ok(v) => v,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let capture_out = match parse_capture_string_field(o, "capture_out") {
+                Ok(v) => v,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let capture_seconds = match parse_capture_seconds_field(o, "capture_seconds") {
+                Ok(v) => v,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            if capture_input.is_none() && capture_out.is_none() && capture_seconds.is_none() {
+                return (400, json!({"error": "body must set at least one of capture_input, capture_out, capture_seconds"}));
+            }
+            if let Err(e) = engine.set_channel_capture(cid, capture_input, capture_out, capture_seconds) {
+                return (404, json!({"error": e}));
+            }
+            let channel = channel_json(engine.channel(cid).unwrap());
+            (200, json!({"ok": true, "id": cid, "channel": channel}))
         }
         ("GET", ["api", "snmp"]) => {
             let source_oids: Vec<Value> = engine.channels.iter().map(|c| json!({
@@ -1430,6 +1612,7 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     if let Some(obj) = out.as_object_mut() {
                         let idx = seg.index as usize;
                         obj.insert("file".into(), real["segments"].get(idx).cloned().unwrap_or(Value::Null));
+                        obj.insert("webproxy_file".into(), real["webproxy_segments"].get(idx).cloned().unwrap_or(Value::Null));
                         obj.insert("thumbnail_file".into(), real["thumbnails"].get(idx).cloned().unwrap_or(Value::Null));
                     }
                 }
@@ -1472,7 +1655,13 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     let st = engine.jobs.iter().find(|j| j.id == jid).map(|j| j.state.as_str()).unwrap_or("");
                     let cid = engine.jobs.iter().find(|j| j.id == jid).map(|j| j.channel_id);
                     let cstate = cid.and_then(|c| engine.channel(c)).map(|c| c.state.as_str()).unwrap_or("");
-                    (200, json!({"ok": true, "job": jid, "state": st, "channel_state": cstate}))
+                    let mut out = json!({"ok": true, "job": jid, "state": st, "channel_state": cstate});
+                    if let Some(cid) = cid {
+                        if let Some(worker) = ensure_channel_ingest(engine, cid) {
+                            out["ingest"] = worker;
+                        }
+                    }
+                    (200, out)
                 }
                 Err(e) => (409, json!({"error": e})),
             }
@@ -1541,6 +1730,9 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                         out["start_offset_secs"] = json!(j.start_offset_secs);
                         out["next_day"] = json!(j.next_day);
                         out["scheduled_start_secs"] = json!(j.scheduled_start_secs);
+                    }
+                    if let Some(worker) = ensure_channel_ingest(engine, cid) {
+                        out["ingest"] = worker;
                     }
                     (200, out)
                 }
@@ -1622,7 +1814,7 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                             let st = engine.channel(cid).unwrap().state;
                             if st == ChannelState::Recording {
                                 match engine.stop_channel(cid) {
-                                    Ok(()) => applied = true,
+                                    Ok(()) => { stop_channel_worker(engine.instance_id, cid); applied = true; }
                                     Err(e) => reason = Some(e),
                                 }
                             } else {
@@ -1630,9 +1822,10 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                             }
                         }
                     }
+                    let ingest = if job.is_some() { ensure_channel_ingest(engine, cid) } else { None };
                     let state = current_state(engine);
                     let job_state = job.and_then(|j| engine.job(j)).map(|j| j.state.as_str());
-                    (200, json!({
+                    let mut out = json!({
                         "ok": true,
                         "channel_id": cid,
                         "matched": true,
@@ -1649,7 +1842,11 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                         "state": state,
                         "channel_state": state,
                         "reason": reason,
-                    }))
+                    });
+                    if let Some(w) = ingest {
+                        out["ingest"] = w;
+                    }
+                    (200, out)
                 }
                 None => {
                     let state = current_state(engine);
@@ -1739,9 +1936,10 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             };
             match outcome {
                 Ok((jid, action)) => {
+                    let ingest = if action == "started" { ensure_channel_ingest(engine, cid) } else { None };
                     let state = engine.channel(cid).map(|c| c.state.as_str()).unwrap_or("");
                     let job = engine.job(jid);
-                    (200, json!({
+                    let mut out = json!({
                         "ok": true,
                         "allowed": true,
                         "action": action,
@@ -1756,7 +1954,11 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                         "now_secs": now_secs,
                         "duration_valid": duration_valid,
                         "queue_window_allows": queue_window_allows,
-                    }))
+                    });
+                    if let Some(w) = ingest {
+                        out["ingest"] = w;
+                    }
+                    (200, out)
                 }
                 Err(e) => {
                     let state = engine.channel(cid).map(|c| c.state.as_str()).unwrap_or("");
@@ -1783,21 +1985,40 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     if let Err(e) = crate::workflow::plan_record(&opts, crate::workflow::now_seconds_of_day()) {
                         return (400, json!({"error": e}));
                     }
+                    // Capture binding: explicit body input/out/seconds/copy override the
+                    // channel's capture_* fields; the bound ffmpeg ingest worker starts
+                    // automatically once the channel is Recording (scheduled/queued plans
+                    // start later from tick_time / job start, which read the channel fields).
+                    let ch = engine.channel(cid).cloned();
+                    let explicit_input = raw_body.get("input").and_then(Value::as_str)
+                        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                    let input = explicit_input.clone().or_else(|| ch.as_ref().and_then(|c| c.capture_input.clone()));
+                    let out_path = match raw_body.get("out").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(p) => std::path::PathBuf::from(p),
+                        None => channel_capture_out(engine, cid),
+                    };
+                    let seconds = match raw_body.get("seconds").and_then(Value::as_f64) {
+                        Some(s) => Some(s),
+                        None => ch.as_ref().and_then(|c| c.capture_seconds),
+                    };
+                    // Explicit `copy` wins; an explicit body input keeps the historical copy
+                    // default (transcoding lavfi specs); channel-bound bindings transcode.
+                    let copy = match raw_body.get("copy").and_then(Value::as_bool) {
+                        Some(c) => c,
+                        None => match &explicit_input {
+                            Some(i) => !i.starts_with("lavfi:"),
+                            None => false,
+                        },
+                    };
                     engine.start_channel_recording(cid, &opts).map(|jid| {
                         let job = engine.job(jid).cloned();
                         let mut worker_snapshot: Option<Value> = None;
-                        if let Some(input) = raw_body.get("input").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                            let out = match raw_body.get("out").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-                                Some(p) => std::path::PathBuf::from(p.trim()),
-                                None => std::path::PathBuf::from("data").join("captures").join(format!("channel-{cid}.ts")),
-                            };
-                            let seconds = raw_body.get("seconds").and_then(Value::as_f64);
-                            let copy = raw_body.get("copy").and_then(Value::as_bool).unwrap_or(true);
-                            let mut guard = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(mut old) = guard.remove(&cid) { old.stop(); }
-                            if let Ok(mut worker) = crate::ingest::IngestProcess::start(cid, input, &out, seconds, copy) {
-                                worker_snapshot = Some(worker.to_json());
-                                guard.insert(cid, worker);
+                        if engine.channel(cid).map(|c| c.state) == Some(ChannelState::Recording) {
+                            if let Some(input) = input.as_deref() {
+                                match start_channel_worker(engine.instance_id, cid, input, &out_path, seconds, copy) {
+                                    Ok(snapshot) => worker_snapshot = Some(snapshot),
+                                    Err(e) => eprintln!("opencapture: channel {cid} ingest start failed: {e}"),
+                                }
                             }
                         }
                         let mut out = json!({
@@ -1829,18 +2050,20 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                     engine.queue_job(cid, &base).map(|jid| json!({"ok": true, "job": jid, "state": engine.channel(cid).unwrap().state.as_str()}))
                 }
                 "stop" => {
-                    if let Some(mut w) = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner()).remove(&cid) {
-                        w.stop();
-                    }
-                    engine.stop_channel(cid).map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str()}))
+                    let r = engine.stop_channel(cid);
+                    let stopped_ingest = if r.is_ok() { stop_channel_worker(engine.instance_id, cid) } else { false };
+                    r.map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str(), "stopped_ingest": stopped_ingest}))
                 }
                 "complete" => {
-                    if let Some(mut w) = channel_ingest_workers().lock().unwrap_or_else(|e| e.into_inner()).remove(&cid) {
-                        w.stop();
-                    }
-                    engine.complete_channel(cid).map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str()}))
+                    let r = engine.complete_channel(cid);
+                    let stopped_ingest = if r.is_ok() { stop_channel_worker(engine.instance_id, cid) } else { false };
+                    r.map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str(), "stopped_ingest": stopped_ingest}))
                 }
-                "reset" => engine.reset_channel(cid).map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str()})),
+                "reset" => {
+                    let r = engine.reset_channel(cid);
+                    let stopped_ingest = if r.is_ok() { stop_channel_worker(engine.instance_id, cid) } else { false };
+                    r.map(|_| json!({"ok": true, "state": engine.channel(cid).unwrap().state.as_str(), "stopped_ingest": stopped_ingest}))
+                }
                 _ => return (404, json!({"error": "unknown action"})),
             };
             match res { Ok(v) => (200, v), Err(e) => (409, json!({"error": e})) }
@@ -1953,7 +2176,8 @@ pub fn serve(engine: &mut CaptureEngine, listener: TcpListener) -> std::io::Resu
                 handle_client(&mut s, engine);
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                let _ = engine.tick_time(crate::workflow::unix_now_secs());
+                let started = engine.tick_time(crate::workflow::unix_now_secs());
+                let _ = spawn_ingest_for_started_jobs(engine, &started);
                 engine.snmp_agent.refresh(engine);
                 std::thread::sleep(Duration::from_millis(200));
             }

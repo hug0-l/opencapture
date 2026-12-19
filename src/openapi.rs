@@ -129,6 +129,20 @@ pub fn document() -> Value {
                                             "type": "integer",
                                             "minimum": 0,
                                             "description": "Required for RecurringSegment (5..=480 minutes); 0 for other triggers"
+                                        },
+                                        "capture_input": {
+                                            "type": ["string", "null"],
+                                            "description": "Optional capture binding: ffmpeg input (local file, URL, or lavfi:<filtergraph>) started automatically when the channel records"
+                                        },
+                                        "capture_out": {
+                                            "type": ["string", "null"],
+                                            "description": "Optional output file for the bound ingest worker (default data/captures/channel-<id>.ts)"
+                                        },
+                                        "capture_seconds": {
+                                            "type": ["number", "null"],
+                                            "minimum": 0.1,
+                                            "maximum": 86400,
+                                            "description": "Optional bounded capture duration in seconds"
                                         }
                                     }
                                 }
@@ -149,6 +163,24 @@ pub fn document() -> Value {
                     "responses": {
                         "200": json_response("Channel"),
                         "400": json_response("Bad channel id"),
+                        "404": json_response("Channel not found")
+                    }
+                },
+                "put": {
+                    "summary": "Update a channel's optional capture binding (capture_input, capture_out, capture_seconds); null or blank clears a field",
+                    "parameters": [id_param("id", "Channel id")],
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "description": "Partial update; at least one capture field must be present",
+                        "properties": {
+                            "capture_input": { "type": ["string", "null"], "description": "ffmpeg input (file, URL, or lavfi:<spec>); null/blank clears" },
+                            "capture_out": { "type": ["string", "null"], "description": "Output file path; null/blank clears" },
+                            "capture_seconds": { "type": ["number", "null"], "minimum": 0.1, "maximum": 86400, "description": "Bounded capture duration; null clears" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Updated channel ({ok, id, channel})"),
+                        "400": json_response("Bad channel id, invalid body, or no capture field supplied"),
                         "404": json_response("Channel not found")
                     }
                 }
@@ -734,7 +766,7 @@ pub fn document() -> Value {
             },
             "/api/schedule/tick": {
                 "post": {
-                    "summary": "Run CaptureEngine::tick_time(now_secs): start due scheduled (queued timed) jobs on Waiting/Queued channels; returns started job ids and the tick time",
+                    "summary": "Run CaptureEngine::tick_time(now_secs): start due scheduled (queued timed) jobs on Waiting/Queued channels and spawn the bound ffmpeg ingest worker for channels with capture_input; returns started job ids, the tick time and started ingest worker snapshots",
                     "requestBody": json_body_schema(false, json!({
                         "type": "object",
                         "properties": {
@@ -742,7 +774,7 @@ pub fn document() -> Value {
                         }
                     })),
                     "responses": {
-                        "200": json_response("Tick result ({started: [job ids], now_secs})"),
+                        "200": json_response("Tick result ({started: [job ids], now_secs, ingest?: [worker snapshots]})"),
                         "400": json_response("Invalid body or now_secs")
                     }
                 }
@@ -755,23 +787,27 @@ pub fn document() -> Value {
             },
             "/api/mimir/start": {
                 "post": {
-                    "summary": "Start a Mimir recording session (monotonic segment index)",
+                    "summary": "Start a Mimir recording session (monotonic segment index); with source_file runs real ffmpeg slicing and reports highres segments, webproxy_segments and thumbnails",
                     "requestBody": json_body_schema(true, json!({
                         "type": "object",
                         "required": ["base_name"],
-                        "properties": { "base_name": { "type": "string" } }
+                        "properties": {
+                            "base_name": { "type": "string" },
+                            "source_file": { "type": "string", "description": "Optional source media file; when set, real highres.%06d.ts, webproxy.%06d.ts (640x360 H.264/AAC) and live.%05d.jpg files are written" },
+                            "out_dir": { "type": "string", "description": "Output directory for source_file slicing (default data/mimir/<base_name>)" }
+                        }
                     })),
                     "responses": {
-                        "200": json_response("Mimir writer state"),
-                        "400": json_response("Invalid or missing base_name")
+                        "200": json_response("Mimir writer state (+ real: {segments, webproxy_segments, thumbnails})"),
+                        "400": json_response("Invalid or missing base_name, or ffmpeg failure")
                     }
                 }
             },
             "/api/mimir/emit": {
                 "post": {
-                    "summary": "Finalize one Mimir segment (highres/webproxy/live thumbnail names)",
+                    "summary": "Finalize one Mimir segment (highres/webproxy/live thumbnail names); with a real source session also maps file, webproxy_file and thumbnail_file",
                     "responses": {
-                        "200": json_response("Segment JSON ({index, highres, webproxy, thumbnail, durationSecs})"),
+                        "200": json_response("Segment JSON ({index, highres, webproxy, thumbnail, durationSecs, file?, webproxy_file?, thumbnail_file?})"),
                         "409": json_response("Writer is not recording")
                     }
                 }
@@ -855,6 +891,36 @@ pub fn document() -> Value {
                     }
                 }
             },
+            "/api/assemble/render": {
+                "post": {
+                    "summary": "SubClipAssemble renderer: trim clips by head/tail seconds, insert optional black/silent canvas fillers and concat in order with ffmpeg (H.264/AAC mp4)",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["clips", "out"],
+                        "properties": {
+                            "out": { "type": "string", "description": "Output media path (e.g. out.mp4)" },
+                            "clips": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": { "type": "string", "description": "Source clip path" },
+                                        "start": { "type": "number", "minimum": 0, "description": "Head trim in seconds" },
+                                        "end": { "type": "number", "description": "Tail trim in seconds (source time, > start); omit for clip end" },
+                                        "canvas": { "type": "number", "minimum": 0.1, "description": "Canvas filler duration in seconds (black video + silence)" }
+                                    }
+                                }
+                            }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Render report ({ok, out, size_bytes, segments, clip_count, canvas_count, canvas, expected_duration_secs, duration_secs})"),
+                        "400": json_response("Invalid request or missing clip"),
+                        "502": json_response("ffmpeg assemble failed")
+                    }
+                }
+            },
             "/api/pipeline/plan": {
                 "post": {
                     "summary": "Ordered pipeline stage graph with converter de-duplication",
@@ -870,7 +936,7 @@ pub fn document() -> Value {
             },
             "/api/mimir/record": {
                 "post": {
-                    "summary": "Run ffmpeg segment muxing to write real Mimir highres.%06d.ts segments and 1 fps live.%05d.jpg thumbnails",
+                    "summary": "Run ffmpeg segment muxing to write real Mimir highres.%06d.ts segments, scaled 640x360 H.264/AAC webproxy.%06d.ts proxy segments and 1 fps live.%05d.jpg thumbnails",
                     "requestBody": json_body_schema(true, json!({
                         "type": "object",
                         "required": ["source_file"],
@@ -943,7 +1009,7 @@ mod tests {
         ("/api/version", &["get"]),
         ("/api/sources", &["get"]),
         ("/api/channels", &["get", "post"]),
-        ("/api/channels/{id}", &["get"]),
+        ("/api/channels/{id}", &["get", "put"]),
         ("/api/channels/{id}/{action}", &["post"]),
         ("/api/channels/{id}/dai", &["post"]),
         ("/api/channels/{id}/caldav/event", &["post"]),
@@ -983,6 +1049,7 @@ mod tests {
         ("/api/dib/catalog", &["get"]),
         ("/api/ingest/capture", &["post"]),
         ("/api/tape/stitch", &["post"]),
+        ("/api/assemble/render", &["post"]),
         ("/api/pipeline/plan", &["post"]),
         ("/api/mimir/record", &["post"]),
         ("/api/mimir/gop-plan", &["post"]),
@@ -998,7 +1065,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 50);
+        assert_eq!(EXPECTED.len(), 51);
     }
 
     #[test]

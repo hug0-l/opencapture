@@ -31,8 +31,8 @@ Dependencies: `serde_json` only (std HTTP server in `src/http.rs`). The OpenAPI 
 | Route | Purpose |
 |---|---|
 | `GET /health`, `GET /api/version` | health + product version |
-| `GET /api/sources`, `GET/POST /api/channels`, `GET /api/channels/{id}` | channel-bound sources and capture channels |
-| `POST /api/channels/{id}/{record,stop,complete,reset,queue}` | channel control; `record`/`queue` accept an optional JSON body; next-day timed recordings are queued (`scheduled_start_secs`) until the scheduler tick starts them |
+| `GET /api/sources`, `GET/POST /api/channels`, `GET/PUT /api/channels/{id}` | channel-bound sources and capture channels; channels carry optional `capture_input` (ffmpeg input: path, URL, or `lavfi:<graph>`), `capture_out` and `capture_seconds` (0.1–86400), creatable via `POST /api/channels` and updatable via `PUT /api/channels/{id}` (`null`/blank clears) |
+| `POST /api/channels/{id}/{record,stop,complete,reset,queue}` | channel control; `record`/`queue` accept an optional JSON body; next-day timed recordings are queued (`scheduled_start_secs`) until the scheduler tick starts them; whenever a channel with `capture_input` enters `Recording` (manual record, scheduled tick, workflow run, job start, DAI/CalDAV start) the bound ffmpeg ingest worker spawns automatically, and `stop`/`complete`/`reset` kill and remove it (`stopped_ingest`) |
 | `POST /api/channels/{id}/dai` | feed one SCTE-104 marker to the channel's stateful `DaiTrigger` (`rules_xml`/`xml`/`rules` + `segmentation_type_id`/`event_id`); Start on a Waiting channel starts recording, Stop on a Recording channel stops it; returns `matched`/`action`/`state` (+ rule, extracted, recording, armed_event_id, job, reason) |
 | `POST /api/channels/{id}/caldav/event` | CalDAV event intake `{event_start_secs, duration_minutes, now_secs?}`: validates duration 15–540 min and the 1 h queue window via `schedule` helpers; an event due now starts the channel (`action: started`), a future event inside the window is queued until `tick_time` (`action: queued`); otherwise 409 with `reason` |
 | `GET /api/channels/{id}/slate.svg` | generated SVG preview slate for the channel (name, source, trigger, state) |
@@ -47,9 +47,28 @@ Dependencies: `serde_json` only (std HTTP server in `src/http.rs`). The OpenAPI 
 | `GET /api/snmp`, `GET /api/snmp/traps`, `POST /api/snmp/traps/preview` | SNMP OID view, the three MIB notifications with trap OID + varbind OID order + examples, and `TrapEvent` varbind preview (`kind` `los`/`encoder`/`disk`) |
 | `GET/POST /api/snmp/agent`, `POST /api/snmp/traps/send` | own minimal SNMPv2c UDP agent config/status (defaults bind `127.0.0.1`, port 163, community `public`, stopped until `enabled: true`) and Trapv2 send `{kind, target?, community?, server_name?, ...}` (default target `127.0.0.1:162`) |
 | `POST /api/dai/rules/parse`, `POST /api/dai/match` | DAI rules XML → `DaiRule` JSON (raw XML, `{xml}` or `{rules_xml}`/`{rules}`); feed one SCTE-104 marker to `DaiTrigger::on_marker` and return the matched rule/action (`Start`/`Stop`) |
-| `GET /api/mimir`, `POST /api/mimir/{start,emit,stop}` | `MimirWriter` state in engine state; `start` `{base_name}`, `emit` segment JSON (`highres.NNNNNN.ts` / `webproxy.NNNNNN.ts` / `live.NNNNN.jpg`, 409 when stopped), `stop` |
+| `GET /api/mimir`, `POST /api/mimir/{start,emit,stop}` | `MimirWriter` state in engine state; `start` `{base_name, source_file?, out_dir?}` (with `source_file` runs real ffmpeg slicing and returns `real: {segments, webproxy_segments, thumbnails}`), `emit` segment JSON (`highres.NNNNNN.ts` / `webproxy.NNNNNN.ts` / `live.NNNNN.jpg`, 409 when stopped; real sessions add `file`, `webproxy_file`, `thumbnail_file`), `stop` |
+| `POST /api/mimir/record`, `POST /api/mimir/gop-plan` | ffmpeg segment muxer writing real `highres.%06d.ts`, scaled 640x360 H.264/AAC `webproxy.%06d.ts` proxy segments and 1 fps 320x180 `live.%05d.jpg` thumbnails; GOP sizing helper |
+| `POST /api/ingest/capture`, `POST /api/ingest/worker` | bounded ffmpeg capture to MPEG-TS; per-channel background ingest worker registry (`start`/`stop`/`status`) |
+| `POST /api/tape/stitch`, `POST /api/assemble/render` | ffmpeg concat stitcher; SubClipAssemble renderer `{clips:[{path,start,end}|{canvas:seconds}], out}` that trims by head/tail seconds, inserts optional black/silent canvas fillers and concatenates in order into an H.264/AAC file |
+| `GET /api/dib/catalog`, `POST /api/pipeline/plan`, `POST /api/hardware/{record}`, `POST /api/push/{plan,run}` | DIB catalog, pipeline stage graph, avio hardware bridge, CapturePush planning and threaded HTTP PUT uploads |
 | `POST /api/stores/{name}/usage` | Record operator-reported `used_pct` for a Live Store; returns `{name, used_pct, state, thresholds}` using active settings thresholds (defaults 90/98); `GET /api/stores` exposes `used_pct`/`disk_state`/`state` |
-| `GET /api/schedule-info`, `POST /api/schedule/plan`, `POST /api/schedule/tick` | Trigger/schedule limits and planning helper (`plan_window` + optional `recurring_segment_count`, `caldav_queue_allows`, `valid_caldav_duration`); `tick` runs `CaptureEngine::tick_time(now_secs?)` and returns `{started: [job ids], now_secs}` |
+| `GET /api/schedule-info`, `POST /api/schedule/plan`, `POST /api/schedule/tick` | Trigger/schedule limits and planning helper (`plan_window` + optional `recurring_segment_count`, `caldav_queue_allows`, `valid_caldav_duration`); `tick` runs `CaptureEngine::tick_time(now_secs?)` and returns `{started: [job ids], now_secs, ingest?: [worker snapshots]}` |
+
+### Real media workers
+
+- **Channel capture binding**: `capture_input` accepts any ffmpeg input (local path, HTTP/RTMP/SRT/UDP
+  URL, or `lavfi:<filtergraph>`). Channel-bound workers transcode to MPEG-TS (`mpeg2video` + `mp2`,
+  or `-t capture_seconds` for a bounded run) and write `capture_out` (default
+  `data/captures/channel-<id>.ts`). On manual `record`, body fields `input`/`out`/`seconds`/`copy`
+  override the channel binding; an explicit `copy` defaults to stream copy except for `lavfi:` specs.
+- **Background push monitor**: when `OC_CAPTURE_PUSH_DIR` and `OC_CAPTURE_PUSH_URL` are set, the
+  `serve` loop starts `push_daemon`: new `.m3u8`/`.mpd` manifests are `PUT` once to
+  `<url>/<relative_path>`, and Mimir `.ts`/`.jpg` files use `push_exec::plan_mimir_pending`
+  scheduling — the initial scan uploads every `.jpg`, older `.ts` and skips the newest `.ts` per
+  prefix; a newly seen `prefix.N.ts` enqueues up to 5 missing prior segments (`N-1..N-5`) and skips
+  the current file; `.jpg` files upload directly; `seen` de-duplicates uploads and failed Mimir files
+  stay pending for retry. `OC_CAPTURE_PUSH_INTERVAL_MS` sets the poll interval (default 500 ms).
 
 ### Validation rules implemented
 
@@ -208,7 +227,12 @@ usage reporting; schedule plan helpers; minimal SNMPv2c agent BER roundtrips, 26
 catalog, crafted GetRequest/GetNext/Inform handling, UDP loopback agent, Trapv2 send to a local
 UDP receiver (`tests/snmp_agent_test.rs`); timed scheduler `tick_time` due/future/no-double-start
 and `POST /api/schedule/tick`, workflow timed options, DAI channel start/stop and CalDAV
-duration/queue-window intake (`tests/scheduler_intake_test.rs`).
+duration/queue-window intake (`tests/scheduler_intake_test.rs`); channel capture binding CRUD,
+scheduler-tick / manual-record / job-start / workflow-run / serve-loop auto-spawned ffmpeg ingest
+workers with stop-kills verification, Mimir highres + webproxy + thumbnail API mapping, and the
+SubClipAssemble ffmpeg render endpoint (`tests/specimen_gap_test.rs`); real webproxy segment files
+(`mimir_exec`), Mimir manifest + proxy + thumbnail push-daemon scheduling against a loopback PUT
+mock (`push_daemon`), and filter-graph clip trim/concat/canvas renders (`assemble`).
 
 ## Status
 - [x] bundle manifest (`suite.rs`) for Capture + Source + Stream

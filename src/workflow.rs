@@ -62,7 +62,7 @@ pub fn next_state(from: ChannelState, event: &str) -> Option<ChannelState> {
 
 pub fn valid_recurring_duration_minutes(min: u32) -> bool { (5..=480).contains(&min) }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Channel {
     pub id: u32,
     pub name: String,
@@ -70,6 +70,14 @@ pub struct Channel {
     pub trigger: TriggerKind,
     pub state: ChannelState,
     pub segment_minutes: u32,
+    /// Optional capture binding: ffmpeg input (local path, URL, or `lavfi:<spec>`)
+    /// started automatically when the channel begins recording.
+    pub capture_input: Option<String>,
+    /// Optional capture output file for the bound ingest worker
+    /// (defaults to `data/captures/channel-<id>.ts`).
+    pub capture_out: Option<String>,
+    /// Optional bounded capture duration in seconds (0.1..=86400); empty = until stop.
+    pub capture_seconds: Option<f64>,
 }
 
 /// A capture job created by starting or queueing a channel.  `base_name` is persisted
@@ -346,8 +354,12 @@ pub fn derive_channel_groups(channels: &[Channel]) -> Vec<ChannelGroup> {
     groups
 }
 
-#[derive(Default)]
+static NEXT_ENGINE_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct CaptureEngine {
+    /// Unique per-engine instance id (keys the process-local ingest worker registry so
+    /// two engines in the same process never share a channel's capture worker).
+    pub instance_id: u64,
     pub channels: Vec<Channel>,
     pub jobs: Vec<Job>,
     /// Workflow documents (see `crate::spec`).
@@ -375,6 +387,31 @@ pub struct CaptureEngine {
     next_workflow: u32,
     next_source_def: u32,
     next_group: u32,
+}
+
+impl Default for CaptureEngine {
+    fn default() -> Self {
+        Self {
+            instance_id: NEXT_ENGINE_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            channels: Vec::new(),
+            jobs: Vec::new(),
+            workflows: Vec::new(),
+            source_defs: Vec::new(),
+            stores: Vec::new(),
+            store_usage: BTreeMap::new(),
+            groups: Vec::new(),
+            settings: Settings::default(),
+            mimir: crate::mimir_writer::MimirWriter::default(),
+            mimir_real: None,
+            dai_triggers: BTreeMap::new(),
+            snmp_agent: crate::snmp_agent::AgentRuntime::default(),
+            next_id: 0,
+            next_job: 0,
+            next_workflow: 0,
+            next_source_def: 0,
+            next_group: 0,
+        }
+    }
 }
 
 impl CaptureEngine {
@@ -429,8 +466,31 @@ impl CaptureEngine {
         self.channels.push(Channel {
             id, name: name.into(), source: source.into(), trigger, state: ChannelState::Waiting,
             segment_minutes: if segment_minutes == 0 { 60 } else { segment_minutes },
+            capture_input: None, capture_out: None, capture_seconds: None,
         });
         Ok(id)
+    }
+
+    /// Update the optional capture binding fields of a channel.  Each argument is
+    /// `None` = leave unchanged, `Some(None)` = clear, `Some(Some(v))` = set.
+    pub fn set_channel_capture(
+        &mut self,
+        channel_id: u32,
+        capture_input: Option<Option<String>>,
+        capture_out: Option<Option<String>>,
+        capture_seconds: Option<Option<f64>>,
+    ) -> Result<(), String> {
+        let ch = self.channel_mut(channel_id).ok_or_else(|| "channel not found".to_string())?;
+        if let Some(v) = capture_input {
+            ch.capture_input = v;
+        }
+        if let Some(v) = capture_out {
+            ch.capture_out = v;
+        }
+        if let Some(v) = capture_seconds {
+            ch.capture_seconds = v;
+        }
+        Ok(())
     }
 
     pub fn channel(&self, id: u32) -> Option<&Channel> { self.channels.iter().find(|c| c.id == id) }
