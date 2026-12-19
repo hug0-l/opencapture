@@ -57,7 +57,7 @@ impl Workflow {
     }
 }
 
-fn parse_trigger_kind(s: &str) -> Option<TriggerKind> {
+pub(crate) fn parse_trigger_kind(s: &str) -> Option<TriggerKind> {
     match s {
         "Manual" => Some(TriggerKind::Manual),
         "DAI" => Some(TriggerKind::Dai),

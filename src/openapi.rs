@@ -70,9 +70,46 @@ pub fn document() -> Value {
                     "responses": { "200": json_response("Channels") }
                 },
                 "post": {
-                    "summary": "Channel creation is config-driven (returns 405)",
+                    "summary": "Create a capture channel",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["name", "source", "trigger"],
+                                    "properties": {
+                                        "name": { "type": "string", "description": "Channel/workflow name (no prohibited characters)" },
+                                        "source": { "type": "string", "description": "Source name (no prohibited characters)" },
+                                        "trigger": {
+                                            "type": "string",
+                                            "enum": ["Manual", "DAI", "RecurringSegment", "CalDav", "WebService"]
+                                        },
+                                        "segment_minutes": {
+                                            "type": "integer",
+                                            "minimum": 0,
+                                            "description": "Required for RecurringSegment (5..=480 minutes); 0 for other triggers"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
                     "responses": {
-                        "405": json_response("Method Not Allowed: use config file / POST /api/workflows")
+                        "201": json_response("Channel created ({ok, id, channel})"),
+                        "400": json_response("Invalid JSON, invalid field, bad trigger or invalid recurring segment minutes"),
+                        "409": json_response("Duplicate channel name")
+                    }
+                }
+            },
+            "/api/channels/{id}": {
+                "get": {
+                    "summary": "Fetch one capture channel",
+                    "parameters": [id_param("id", "Channel id")],
+                    "responses": {
+                        "200": json_response("Channel"),
+                        "400": json_response("Bad channel id"),
+                        "404": json_response("Channel not found")
                     }
                 }
             },
@@ -202,7 +239,7 @@ mod tests {
         assert_eq!(doc["openapi"], "3.1.0");
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(doc["paths"].as_object().unwrap().len(), 12);
+        assert_eq!(doc["paths"].as_object().unwrap().len(), 13);
     }
 
     #[test]
@@ -214,6 +251,7 @@ mod tests {
             ("/api/version", &["get"]),
             ("/api/sources", &["get"]),
             ("/api/channels", &["get", "post"]),
+            ("/api/channels/{id}", &["get"]),
             ("/api/channels/{id}/{action}", &["post"]),
             ("/api/jobs", &["get"]),
             ("/api/snmp", &["get"]),
@@ -228,6 +266,20 @@ mod tests {
             for m in *methods {
                 assert!(item.get(*m).is_some(), "missing {m} on {path}");
             }
+        }
+        let create = &doc["paths"]["/api/channels"]["post"];
+        for code in ["201", "400", "409"] {
+            assert!(create["responses"].get(code).is_some(), "POST /api/channels missing {code}");
+        }
+        let trigger_enum = create["requestBody"]["content"]["application/json"]["schema"]["properties"]["trigger"]["enum"]
+            .as_array().unwrap();
+        for kind in ["Manual", "DAI", "RecurringSegment", "CalDav", "WebService"] {
+            assert!(trigger_enum.iter().any(|v| v == kind));
+        }
+        let get_ch = &doc["paths"]["/api/channels/{id}"]["get"];
+        assert_eq!(get_ch["parameters"].as_array().unwrap().len(), 1);
+        for code in ["200", "400", "404"] {
+            assert!(get_ch["responses"].get(code).is_some(), "GET /api/channels/{{id}} missing {code}");
         }
         let action_params = doc["paths"]["/api/channels/{id}/{action}"]["post"]["parameters"]
             .as_array()
