@@ -1923,6 +1923,7 @@ fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine) {
 /// the SNMP agent view after every idle iteration, then sleeps ~200 ms before polling again.
 pub fn serve(engine: &mut CaptureEngine, listener: TcpListener) -> std::io::Result<()> {
     listener.set_nonblocking(true)?;
+    let _push_daemon = crate::push_daemon::maybe_spawn_from_env();
     loop {
         match listener.accept() {
             Ok((mut s, _peer)) => {

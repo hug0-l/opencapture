@@ -1,5 +1,6 @@
 //! OpenCapture core: clean-room reimplementation of the the original capture platform-class suite.
 #![recursion_limit = "512"]
+pub mod assemble;
 pub mod capture_mode;
 pub mod dai;
 pub mod graph;
@@ -12,6 +13,7 @@ pub mod mimir_exec;
 pub mod mimir_writer;
 pub mod openapi;
 pub mod push;
+pub mod push_daemon;
 pub mod push_exec;
 pub mod rules;
 pub mod schedule;
