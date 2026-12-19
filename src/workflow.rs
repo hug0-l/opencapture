@@ -90,6 +90,9 @@ pub struct Job {
     pub start_offset_secs: u64,
     /// True when the start timecode was more than 60 s in the past (next-day rollover).
     pub next_day: bool,
+    /// Unix epoch second at which a scheduled job becomes due (`tick_time` starts it);
+    /// `None` for immediate recordings and plain Web Service queue jobs.
+    pub scheduled_start_secs: Option<u64>,
 }
 
 impl Job {
@@ -106,6 +109,7 @@ impl Job {
             "ignore_discontinuity": self.ignore_discontinuity,
             "start_offset_secs": self.start_offset_secs,
             "next_day": self.next_day,
+            "scheduled_start_secs": self.scheduled_start_secs,
         })
     }
 }
@@ -147,6 +151,15 @@ pub fn now_seconds_of_day() -> f64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| (d.as_secs() % 86_400) as f64 + d.subsec_nanos() as f64 / 1e9)
+        .unwrap_or(0.0)
+}
+
+/// Current Unix epoch time in seconds (fractional).  The timed-recording scheduler
+/// (`tick_time`) and CalDAV queue window use epoch seconds.
+pub fn unix_now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
 
@@ -351,6 +364,10 @@ pub struct CaptureEngine {
     pub settings: Settings,
     /// Mimir output writer state (`/api/mimir` routes).
     pub mimir: crate::mimir_writer::MimirWriter,
+    /// Per-channel stateful DAI (SCTE-104) triggers (`/api/channels/{id}/dai`).
+    pub dai_triggers: BTreeMap<u32, crate::dai::DaiTrigger>,
+    /// Own minimal SNMPv2c agent runtime (config, live view, counters).
+    pub snmp_agent: crate::snmp_agent::AgentRuntime,
     next_id: u32,
     next_job: u64,
     next_workflow: u32,
@@ -441,6 +458,7 @@ impl CaptureEngine {
             id: jid, channel_id, base_name: base_name.into(), state: ChannelState::Queued,
             timed: false, start_timecode: None, stop_timecode: None, duration_secs: None,
             ignore_discontinuity: false, start_offset_secs: 0, next_day: false,
+            scheduled_start_secs: None,
         });
         Ok(jid)
     }
@@ -473,8 +491,49 @@ impl CaptureEngine {
     }
 
     /// Deterministic variant of `start_channel_recording` with an explicit 24h clock `now_secs`.
+    /// Epoch due times are anchored at the current system clock.
     pub fn start_channel_recording_at(&mut self, channel_id: u32, opts: &RecordOptions, now_secs: f64) -> Result<u64, String> {
+        self.start_channel_recording_at_epoch(channel_id, opts, now_secs, unix_now_secs())
+    }
+
+    /// Deterministic variant of `start_channel_recording` with both the 24h clock `now_secs`
+    /// (used to plan the window) and the Unix epoch `now_epoch_secs` (used as the anchor for
+    /// `scheduled_start_secs`).  A timed plan whose `start_offset_secs` is greater than zero
+    /// (next-day rollover) is scheduled: the channel stays `Waiting` and the job is `Queued`
+    /// with `scheduled_start_secs = now_epoch + offset` until `tick_time` starts it.  Immediate
+    /// plans (non-timed, start in the future / ≤60 s in the past) record right away.
+    pub fn start_channel_recording_at_epoch(
+        &mut self,
+        channel_id: u32,
+        opts: &RecordOptions,
+        now_secs: f64,
+        now_epoch_secs: f64,
+    ) -> Result<u64, String> {
         let plan = plan_record(opts, now_secs)?;
+        if plan.timed && plan.start_offset_secs > 0 {
+            let ch = self.channel(channel_id).ok_or_else(|| "channel not found".to_string())?;
+            if ch.state != ChannelState::Waiting {
+                return Err(format!("channel is {}", ch.state.as_str()));
+            }
+            let due = now_epoch_secs.max(0.0).floor() as u64 + plan.start_offset_secs;
+            self.next_job += 1;
+            let jid = self.next_job;
+            self.jobs.push(Job {
+                id: jid,
+                channel_id,
+                base_name: opts.base_name.clone(),
+                state: ChannelState::Queued,
+                timed: true,
+                start_timecode: opts.start_timecode.clone(),
+                stop_timecode: opts.stop_timecode.clone(),
+                duration_secs: plan.duration_secs,
+                ignore_discontinuity: opts.ignore_discontinuity,
+                start_offset_secs: plan.start_offset_secs,
+                next_day: plan.next_day,
+                scheduled_start_secs: Some(due),
+            });
+            return Ok(jid);
+        }
         self.apply(channel_id, "record_now")?;
         self.next_job += 1;
         let jid = self.next_job;
@@ -490,8 +549,82 @@ impl CaptureEngine {
             ignore_discontinuity: opts.ignore_discontinuity,
             start_offset_secs: plan.start_offset_secs,
             next_day: plan.next_day,
+            scheduled_start_secs: None,
         });
         Ok(jid)
+    }
+
+    /// Queue a job on a `Waiting` channel for a specific Unix epoch second (used by the
+    /// CalDAV intake inside the 1 h queue window).  The channel stays `Waiting` until
+    /// `tick_time(now)` reaches the scheduled start.
+    pub fn schedule_channel_job(
+        &mut self,
+        channel_id: u32,
+        base_name: &str,
+        start_epoch_secs: u64,
+        duration_secs: Option<u64>,
+        now_epoch_secs: f64,
+    ) -> Result<u64, String> {
+        let ch = self.channel(channel_id).ok_or_else(|| "channel not found".to_string())?;
+        if ch.state != ChannelState::Waiting {
+            return Err(format!("channel is {}", ch.state.as_str()));
+        }
+        let offset = start_epoch_secs.saturating_sub(now_epoch_secs.max(0.0).floor() as u64);
+        self.next_job += 1;
+        let jid = self.next_job;
+        self.jobs.push(Job {
+            id: jid,
+            channel_id,
+            base_name: base_name.to_string(),
+            state: ChannelState::Queued,
+            timed: true,
+            start_timecode: None,
+            stop_timecode: None,
+            duration_secs,
+            ignore_discontinuity: false,
+            start_offset_secs: offset,
+            next_day: false,
+            scheduled_start_secs: Some(start_epoch_secs),
+        });
+        Ok(jid)
+    }
+
+    /// Start every `Queued` job whose `scheduled_start_secs` is due (`<= now_secs`) on a
+    /// `Waiting`/`Queued` channel: the channel becomes `Recording` and the job `Recording`.
+    /// Plain Web Service queue jobs (no scheduled start) are untouched.  Returns the ids
+    /// of the jobs started by this tick, in job-id order; calling again is a no-op for
+    /// already-started jobs (no double start).
+    pub fn tick_time(&mut self, now_secs: f64) -> Vec<u64> {
+        if !now_secs.is_finite() || now_secs < 0.0 {
+            return Vec::new();
+        }
+        let due: Vec<(u64, u32)> = self
+            .jobs
+            .iter()
+            .filter(|j| {
+                j.state == ChannelState::Queued
+                    && j.scheduled_start_secs.map_or(false, |s| s as f64 <= now_secs)
+            })
+            .map(|j| (j.id, j.channel_id))
+            .collect();
+        let mut started = Vec::new();
+        for (jid, cid) in due {
+            let can_start = matches!(
+                self.channel(cid).map(|c| c.state),
+                Some(ChannelState::Waiting) | Some(ChannelState::Queued)
+            );
+            if !can_start {
+                continue;
+            }
+            if let Some(ch) = self.channel_mut(cid) {
+                ch.state = ChannelState::Recording;
+            }
+            if let Some(j) = self.jobs.iter_mut().find(|j| j.id == jid) {
+                j.state = ChannelState::Recording;
+            }
+            started.push(jid);
+        }
+        started
     }
 
     pub fn job(&self, id: u64) -> Option<&Job> {

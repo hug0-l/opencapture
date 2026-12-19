@@ -461,12 +461,17 @@ fn openapi_advertises_all_runtime_wired_routes() {
     let mut e = CaptureEngine::new();
     let (st, doc) = route(&mut e, "GET", "/api/openapi.json");
     assert_eq!(st, 200);
-    assert_eq!(doc["paths"].as_object().unwrap().len(), 34);
+    assert_eq!(doc["paths"].as_object().unwrap().len(), 39);
     let expected: &[(&str, &[&str])] = &[
         ("/api/dai/rules/parse", &["post"]),
         ("/api/dai/match", &["post"]),
         ("/api/snmp/traps", &["get"]),
         ("/api/snmp/traps/preview", &["post"]),
+        ("/api/snmp/traps/send", &["post"]),
+        ("/api/snmp/agent", &["get", "post"]),
+        ("/api/schedule/tick", &["post"]),
+        ("/api/channels/{id}/dai", &["post"]),
+        ("/api/channels/{id}/caldav/event", &["post"]),
         ("/api/mimir", &["get"]),
         ("/api/mimir/start", &["post"]),
         ("/api/mimir/emit", &["post"]),

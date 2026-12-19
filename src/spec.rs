@@ -192,16 +192,29 @@ impl CaptureEngine {
     }
 
     /// Run a workflow: reuses (or creates) the channel named after the workflow.  Web Service
-    /// workflows enqueue a job (16-deep queue); every other trigger starts recording now.
+    /// workflows enqueue a job (16-deep queue); every other trigger starts recording with the
+    /// supplied record options (immediate, or scheduled as a queued timed job when the
+    /// planned `start_offset_secs` is greater than zero).
     pub fn run_workflow(&mut self, id: u32, base_name: &str) -> Result<(u32, u64), String> {
+        let opts = crate::workflow::RecordOptions {
+            base_name: base_name.to_string(),
+            ..crate::workflow::RecordOptions::default()
+        };
+        self.run_workflow_with_options(id, &opts)
+    }
+
+    /// Run a workflow with full Record dialog options (`base_name`, `timed`, `start_timecode`,
+    /// `stop_timecode`, `duration_secs`, `ignore_discontinuity`).  Timed jobs carry
+    /// `start_offset_secs` and, when the plan rolls to the next day, `scheduled_start_secs`.
+    pub fn run_workflow_with_options(&mut self, id: u32, opts: &crate::workflow::RecordOptions) -> Result<(u32, u64), String> {
         let wf = self.workflow(id).cloned().ok_or_else(|| "workflow not found".to_string())?;
         let cid = match self.channels.iter().find(|c| c.name == wf.name) {
             Some(c) => c.id,
             None => self.add_channel(&wf.name, &wf.source, wf.trigger, wf.segment_minutes)?,
         };
         let jid = match wf.trigger {
-            TriggerKind::WebService => self.queue_job(cid, base_name)?,
-            _ => self.start_channel_now_named(cid, base_name)?,
+            TriggerKind::WebService => self.queue_job(cid, &opts.base_name)?,
+            _ => self.start_channel_recording(cid, opts)?,
         };
         Ok((cid, jid))
     }

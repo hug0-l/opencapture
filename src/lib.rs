@@ -11,6 +11,7 @@ pub mod schedule;
 pub mod settings;
 pub mod slate;
 pub mod snmp;
+pub mod snmp_agent;
 pub mod sources;
 pub mod spec;
 pub mod storage;

@@ -189,6 +189,51 @@ pub fn document() -> Value {
                     }
                 }
             },
+            "/api/channels/{id}/dai": {
+                "post": {
+                    "summary": "Feed one SCTE-104 marker (segmentation_type_id, event_id) to the channel's stateful DaiTrigger; Start on a Waiting channel starts recording, Stop on a Recording channel stops it",
+                    "parameters": [id_param("id", "Channel id")],
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "description": "DAI rules (rules_xml, xml, rules or a rules array; may be omitted after the first call to reuse stored rules) plus the SCTE-104 marker",
+                        "properties": {
+                            "xml": { "type": "string", "description": "DAI rules XML" },
+                            "rules_xml": { "type": "string", "description": "DAI rules XML" },
+                            "rules": { "description": "Rules XML text or array of rule objects" },
+                            "segmentation_type_id": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 0 },
+                            "event_id": { "type": "integer", "minimum": 0, "default": 0 },
+                            "extracted": { "description": "Optional extracted variable hint (accepted for compatibility)" },
+                            "duration": { "type": "number", "minimum": 0 }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Match result with channel action ({matched, action, rule_index, extracted, rule, recording, armed_event_id, applied, job, job_state, state})"),
+                        "400": json_response("Bad channel id, body, rules or marker numbers"),
+                        "404": json_response("Channel not found")
+                    }
+                }
+            },
+            "/api/channels/{id}/caldav/event": {
+                "post": {
+                    "summary": "CalDAV calendar event intake: validate duration 15..=540 min and the 1 h queue window; start the channel now (event_start_secs <= now) or queue a scheduled job until tick_time starts it",
+                    "parameters": [id_param("id", "Channel id")],
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["event_start_secs", "duration_minutes"],
+                        "properties": {
+                            "event_start_secs": { "type": "integer", "minimum": 0, "description": "Unix epoch seconds of the calendar event start" },
+                            "duration_minutes": { "type": "integer", "minimum": 0, "description": "Event duration; valid 15..=540 minutes" },
+                            "now_secs": { "type": "number", "minimum": 0, "description": "Optional current Unix epoch seconds (defaults to the system clock)" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Allowed ({ok, allowed, action: started|queued, state, job, job_state, ...})"),
+                        "400": json_response("Bad channel id or invalid body/number field"),
+                        "404": json_response("Channel not found"),
+                        "409": json_response("Event rejected (duration out of range, outside the 1 h queue window) or channel cannot start ({error, reason, allowed, duration_valid, queue_window_allows})")
+                    }
+                }
+            },
             "/api/channels/{id}/slate.svg": {
                 "get": {
                     "summary": "Generated preview slate for a channel (own SVG artwork: name, source, trigger, state)",
@@ -246,6 +291,56 @@ pub fn document() -> Value {
                     "responses": {
                         "200": json_response("TrapEvent JSON ({kind, trapOid, timestampMs, varbinds})"),
                         "400": json_response("Invalid kind or field")
+                    }
+                }
+            },
+            "/api/snmp/traps/send": {
+                "post": {
+                    "summary": "Encode a TrapEvent as an SNMPv2c Trapv2 PDU (sysUpTime.0, snmpTrapOID.0 + MIB varbinds) and send it over UDP to target (default 127.0.0.1:162)",
+                    "requestBody": json_body_schema(true, json!({
+                        "type": "object",
+                        "required": ["kind"],
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["los", "encoder", "disk"] },
+                            "target": { "type": "string", "default": "127.0.0.1:162", "description": "UDP host:port of the trap receiver" },
+                            "community": { "type": "string", "description": "SNMPv2c community (defaults to the agent community)" },
+                            "server_name": { "type": "string", "description": "Defaults to the agent server_name" },
+                            "subject": { "type": "string", "description": "Source name (los) or encoder name (encoder)" },
+                            "state": { "oneOf": [{ "type": "boolean" }, { "type": "string" }] },
+                            "lost": { "type": "boolean" },
+                            "failed": { "type": "boolean" },
+                            "disk_state": { "type": "string", "enum": ["Low", "Critical", "Exhausted"] },
+                            "timestamp_ms": { "type": "integer", "minimum": 0, "default": 0, "description": "Encoded as sysUpTime.0 TimeTicks" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Trap sent ({ok, sent, bytes_sent, target, community, trapOid, kind, varbinds, trap})"),
+                        "400": json_response("Invalid kind, field or target"),
+                        "502": json_response("UDP send failed")
+                    }
+                }
+            },
+            "/api/snmp/agent": {
+                "get": {
+                    "summary": "Own SNMPv2c agent config/status: bind, port, community, enabled, server_name, running, bound, counters, 26-object MIB catalog and current scalar values",
+                    "responses": { "200": json_response("Agent status") }
+                },
+                "post": {
+                    "summary": "Configure/start/stop the own SNMPv2c UDP agent (defaults bind 127.0.0.1, port 163, community public); starts or restarts the loopback UDP listener when enabled",
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "properties": {
+                            "bind": { "type": "string", "default": "127.0.0.1", "description": "IP address to bind" },
+                            "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 163 },
+                            "community": { "type": "string", "default": "public" },
+                            "enabled": { "type": "boolean", "default": false },
+                            "server_name": { "type": "string", "default": "opencapture", "description": "liveStCfgServerName scalar" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Agent status after applying the config"),
+                        "400": json_response("Invalid body or field"),
+                        "409": json_response("Cannot bind the configured UDP address (agent left stopped)")
                     }
                 }
             },
@@ -637,6 +732,21 @@ pub fn document() -> Value {
                     }
                 }
             },
+            "/api/schedule/tick": {
+                "post": {
+                    "summary": "Run CaptureEngine::tick_time(now_secs): start due scheduled (queued timed) jobs on Waiting/Queued channels; returns started job ids and the tick time",
+                    "requestBody": json_body_schema(false, json!({
+                        "type": "object",
+                        "properties": {
+                            "now_secs": { "type": "number", "minimum": 0, "description": "Unix epoch seconds (defaults to the system clock)" }
+                        }
+                    })),
+                    "responses": {
+                        "200": json_response("Tick result ({started: [job ids], now_secs})"),
+                        "400": json_response("Invalid body or now_secs")
+                    }
+                }
+            },
             "/api/mimir": {
                 "get": {
                     "summary": "MimirWriter state (baseName, recording, nextIndex, segmentSecs, segments)",
@@ -693,6 +803,8 @@ mod tests {
         ("/api/channels", &["get", "post"]),
         ("/api/channels/{id}", &["get"]),
         ("/api/channels/{id}/{action}", &["post"]),
+        ("/api/channels/{id}/dai", &["post"]),
+        ("/api/channels/{id}/caldav/event", &["post"]),
         ("/api/channels/{id}/slate.svg", &["get"]),
         ("/api/channel-groups", &["get"]),
         ("/api/jobs", &["get"]),
@@ -700,6 +812,8 @@ mod tests {
         ("/api/snmp", &["get"]),
         ("/api/snmp/traps", &["get"]),
         ("/api/snmp/traps/preview", &["post"]),
+        ("/api/snmp/traps/send", &["post"]),
+        ("/api/snmp/agent", &["get", "post"]),
         ("/api/dai/rules/parse", &["post"]),
         ("/api/dai/match", &["post"]),
         ("/api/mimir", &["get"]),
@@ -720,6 +834,7 @@ mod tests {
         ("/api/settings", &["get", "post"]),
         ("/api/schedule-info", &["get"]),
         ("/api/schedule/plan", &["post"]),
+        ("/api/schedule/tick", &["post"]),
         ("/api/openapi.json", &["get"]),
     ];
 
@@ -730,7 +845,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 34);
+        assert_eq!(EXPECTED.len(), 39);
     }
 
     #[test]

@@ -153,27 +153,111 @@ fn feature_apis_work_over_http() {
     assert_eq!(source_group["channel_ids"], serde_json::json!([tape_channel]));
 
     // ---- record with base name + timed options persists on the job ----
+    // Timecodes are derived from the current UTC clock so the documented rollover rule is
+    // deterministic: start at "now" (<= 60 s in the past) = immediate, start 1 h in the past
+    // = next day (+24 h window), which is queued until POST /api/schedule/tick starts it.
+    let now_tod = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 86_400) as u64;
+    let tc = |secs: u64| {
+        let s = secs % 86_400;
+        format!("{:02}:{:02}:{:02}:00", s / 3600, (s % 3600) / 60, s % 60)
+    };
     let (st, out) = json(port, "POST", "/api/channels", Some(r#"{"name":"Record Demo","source":"SDI 9","trigger":"Manual"}"#));
     assert_eq!(st, 201, "{out}");
     let ch = out["id"].as_u64().unwrap();
-    let body = r#"{"base_name":"Take 7","timed":true,"start_timecode":"02:00:00:00","stop_timecode":"02:00:12:00","ignore_discontinuity":true}"#;
-    let (st, rec) = json(port, "POST", &format!("/api/channels/{ch}/record"), Some(body));
+    let start_tc = tc(now_tod);
+    let stop_tc = tc(now_tod + 12);
+    let body = format!(r#"{{"base_name":"Take 7","timed":true,"start_timecode":"{start_tc}","stop_timecode":"{stop_tc}","ignore_discontinuity":true}}"#);
+    let (st, rec) = json(port, "POST", &format!("/api/channels/{ch}/record"), Some(&body));
     assert_eq!(st, 200, "{rec}");
     assert_eq!(rec["state"], "Recording");
+    assert_eq!(rec["job_state"], "Recording");
     assert_eq!(rec["base_name"], "Take 7");
     assert_eq!(rec["timed"], true);
     assert_eq!(rec["duration_secs"], 12);
     assert_eq!(rec["ignore_discontinuity"], true);
+    assert_eq!(rec["start_offset_secs"], 0);
+    assert_eq!(rec["scheduled_start_secs"], serde_json::Value::Null);
     let (_, jobs) = json(port, "GET", "/api/jobs", None);
     let job = jobs["jobs"].as_array().unwrap().iter().find(|j| j["base_name"] == "Take 7").unwrap();
     assert_eq!(job["timed"], true);
-    assert_eq!(job["start_timecode"], "02:00:00:00");
-    assert_eq!(job["stop_timecode"], "02:00:12:00");
+    assert_eq!(job["start_timecode"], start_tc);
+    assert_eq!(job["stop_timecode"], stop_tc);
     assert_eq!(job["duration_secs"], 12);
     assert_eq!(job["state"], "Recording");
     // invalid record body -> 400; another record on the recording channel -> 409
     assert_eq!(json(port, "POST", &format!("/api/channels/{ch}/record"), Some(r#"{"timed":true}"#)).0, 400);
     assert_eq!(json(port, "POST", &format!("/api/channels/{ch}/record"), None).0, 409);
+
+    // ---- next-day timed recording is queued and started by the scheduler tick ----
+    let (st, out) = json(port, "POST", "/api/channels", Some(r#"{"name":"Next Day","source":"SDI 10","trigger":"Manual"}"#));
+    assert_eq!(st, 201, "{out}");
+    let nd = out["id"].as_u64().unwrap();
+    // A timecode >60 s in the past on the 24h clock (none exists in the first two minutes
+    // after UTC midnight, so that tiny window is skipped).
+    let past_tod = if now_tod >= 3720 {
+        Some(now_tod - 3600)
+    } else if now_tod > 120 {
+        Some(0)
+    } else {
+        None
+    };
+    if let Some(past_tod) = past_tod {
+        let past_tc = tc(past_tod);
+        let nd_body = format!(r#"{{"base_name":"Next Day Take","timed":true,"start_timecode":"{past_tc}","duration_secs":60}}"#);
+        let (st, rec) = json(port, "POST", &format!("/api/channels/{nd}/record"), Some(&nd_body));
+        assert_eq!(st, 200, "{rec}");
+        assert_eq!(rec["state"], "Waiting");
+        assert_eq!(rec["job_state"], "Queued");
+        assert_eq!(rec["timed"], true);
+        assert_eq!(rec["next_day"], true);
+        let offset = rec["start_offset_secs"].as_u64().unwrap();
+        assert!((82_700..=86_400).contains(&offset), "next-day offset {offset} should be ~23 h");
+        let due = rec["scheduled_start_secs"].as_u64().unwrap();
+        let nd_job = rec["job"].as_u64().unwrap();
+        // tick before the due time starts nothing; at due time starts the job; a repeat tick is a no-op
+        let (st, tick) = json(port, "POST", "/api/schedule/tick", Some(&format!(r#"{{"now_secs":{}}}"#, due - 1)));
+        assert_eq!(st, 200, "{tick}");
+        assert_eq!(tick["started"], serde_json::json!([]));
+        assert_eq!(tick["now_secs"], due - 1);
+        assert_eq!(json(port, "GET", &format!("/api/channels/{nd}"), None).1["state"], "Waiting");
+        let (st, tick) = json(port, "POST", "/api/schedule/tick", Some(&format!(r#"{{"now_secs":{due}}}"#)));
+        assert_eq!(st, 200, "{tick}");
+        assert_eq!(tick["started"], serde_json::json!([nd_job]));
+        assert_eq!(json(port, "GET", &format!("/api/channels/{nd}"), None).1["state"], "Recording");
+        let (_, jobs) = json(port, "GET", "/api/jobs", None);
+        let job = jobs["jobs"].as_array().unwrap().iter().find(|j| j["id"] == nd_job).unwrap();
+        assert_eq!(job["state"], "Recording");
+        let (st, tick) = json(port, "POST", "/api/schedule/tick", Some(&format!(r#"{{"now_secs":{due}}}"#)));
+        assert_eq!(st, 200);
+        assert_eq!(tick["started"], serde_json::json!([]), "no double start");
+    }
+    assert_eq!(json(port, "POST", "/api/schedule/tick", Some(r#"{"now_secs":-1}"#)).0, 400);
+    assert_eq!(json(port, "POST", "/api/schedule/tick", Some("{")).0, 400);
+
+    // ---- the nonblocking serve loop ticks the scheduler with current epoch seconds ----
+    let (st, out) = json(port, "POST", "/api/channels", Some(r#"{"name":"Auto Tick","source":"SRT 3","trigger":"CalDav"}"#));
+    assert_eq!(st, 201, "{out}");
+    let at_ch = out["id"].as_u64().unwrap();
+    let real_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let ev_start = real_now + 1;
+    let (st, ev) = json(port, "POST", &format!("/api/channels/{at_ch}/caldav/event"),
+        Some(&format!(r#"{{"event_start_secs":{ev_start},"duration_minutes":30,"now_secs":{}}}"#, real_now - 10)));
+    assert_eq!(st, 200, "{ev}");
+    assert_eq!(ev["action"], "queued");
+    assert_eq!(ev["state"], "Waiting");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let (_, ch) = json(port, "GET", &format!("/api/channels/{at_ch}"), None);
+        if ch["state"] == "Recording" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "serve loop did not tick the scheduled job: {ch}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 
     // ---- generated SVG slate ----
     let (st, ct, svg) = raw(port, "GET", &format!("/api/channels/{ch}/slate.svg"), None);
@@ -194,7 +278,8 @@ fn feature_apis_work_over_http() {
     for path in [
         "/api/source-defs", "/api/source-defs/{id}", "/api/stores", "/api/stores/{name}",
         "/api/groups", "/api/groups/{id}", "/api/settings", "/api/channel-groups",
-        "/api/channels/{id}/slate.svg",
+        "/api/channels/{id}/slate.svg", "/api/snmp/agent", "/api/snmp/traps/send",
+        "/api/schedule/tick", "/api/channels/{id}/dai", "/api/channels/{id}/caldav/event",
     ] {
         assert!(doc["paths"].get(path).is_some(), "openapi missing {path}");
     }

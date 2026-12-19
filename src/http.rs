@@ -1,7 +1,8 @@
 //! Tiny std-only HTTP JSON API for OpenCapture (cleanroom REST contract; own OpenAPI).
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
 
 use crate::dai::{self, DaiAction, DaiRule, DaiTrigger};
 use crate::groups::{self, Group};
@@ -11,11 +12,12 @@ use crate::schedule;
 use crate::settings;
 use crate::slate;
 use crate::snmp;
+use crate::snmp_agent;
 use crate::sources::{self, Source, SourceKind};
 use crate::spec;
 use crate::storage::{self, LiveStore};
 use crate::ui;
-use crate::workflow::{CaptureEngine, Channel, RecordOptions, TriggerKind};
+use crate::workflow::{CaptureEngine, Channel, ChannelState, RecordOptions, TriggerKind};
 use serde_json::{json, Value};
 
 /// JSON representation of a channel (shared by list, get and create responses).
@@ -329,6 +331,63 @@ fn trap_kind_catalog() -> Vec<(&'static str, snmp::TrapEvent)> {
     ]
 }
 
+/// Parse trap request fields (`kind`, `server_name`, `subject`, state flags, `timestamp_ms`)
+/// into a `TrapEvent`.  Used by both `POST /api/snmp/traps/preview` (server_name required)
+/// and `POST /api/snmp/traps/send` (server_name defaults to `default_server_name`).
+fn parse_trap_event_fields(
+    o: &serde_json::Map<String, Value>,
+    default_server_name: Option<&str>,
+) -> Result<snmp::TrapEvent, String> {
+    let kind = match o.get("kind") {
+        Some(Value::String(s)) => parse_trap_kind(s)?,
+        Some(_) => return Err("kind must be a string (los, encoder or disk)".into()),
+        None => return Err("kind is required (los, encoder or disk)".into()),
+    };
+    let server_name = match o.get("server_name") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(Value::String(_)) => return Err("server_name must not be empty".into()),
+        Some(Value::Null) | None => match default_server_name {
+            Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => return Err("server_name is required".into()),
+        },
+        Some(_) => return Err("server_name must be a string".into()),
+    };
+    let subject = match o.get("subject") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(_) => return Err("subject must be a string".into()),
+    };
+    let timestamp_ms = match opt_u64(o, "timestamp_ms") {
+        Ok(Some(n)) => n,
+        Ok(None) => 0,
+        Err(e) => return Err(e),
+    };
+    Ok(match kind {
+        snmp::TrapKind::LossOfSignal => {
+            let lost = parse_trap_bool(o, &["lost", "state"])?.unwrap_or(false);
+            snmp::loss_of_signal_trap(&server_name, &subject, lost, timestamp_ms)
+        }
+        snmp::TrapKind::EncoderFailed => {
+            let failed = parse_trap_bool(o, &["failed", "state"])?.unwrap_or(false);
+            snmp::encoder_failed_trap(&server_name, &subject, failed, timestamp_ms)
+        }
+        snmp::TrapKind::DiskSpace => {
+            let raw_state = match (o.get("disk_state"), o.get("state")) {
+                (Some(Value::String(s)), _) => Some(s.as_str()),
+                (_, Some(Value::String(s))) => Some(s.as_str()),
+                (Some(Value::Null), Some(Value::Null)) | (None, None) => None,
+                (Some(Value::Null), None) | (None, Some(Value::Null)) => None,
+                _ => return Err("disk_state must be Low, Critical or Exhausted".into()),
+            };
+            let disk_state = match raw_state {
+                Some(s) => parse_disk_space_state(s)?,
+                None => snmp::DiskSpaceState::Low,
+            };
+            snmp::disk_space_trap(&server_name, disk_state, timestamp_ms)
+        }
+    })
+}
+
 /// Route a request without a body (GET/DELETE convenience).
 pub fn route(engine: &mut CaptureEngine, method: &str, path: &str) -> (u16, Value) {
     route_with_body(engine, method, path, "")
@@ -336,6 +395,8 @@ pub fn route(engine: &mut CaptureEngine, method: &str, path: &str) -> (u16, Valu
 
 /// Route a request with an optional JSON body and query string.
 pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, body: &str) -> (u16, Value) {
+    // Keep the SNMP agent's UDP view in sync with engine/channel state.
+    engine.snmp_agent.refresh(engine);
     let (path_part, query) = match path.split_once('?') {
         Some((p, q)) => (p, q),
         None => (path, ""),
@@ -715,6 +776,32 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 "caldav_duration_valid": caldav_valid,
             }))
         }
+        ("POST", ["api", "schedule", "tick"]) => {
+            let now_secs = if body.trim().is_empty() {
+                crate::workflow::unix_now_secs()
+            } else {
+                match serde_json::from_str::<Value>(body) {
+                    Ok(v) => match v.as_object() {
+                        Some(o) => match o.get("now_secs") {
+                            None | Some(Value::Null) => crate::workflow::unix_now_secs(),
+                            Some(x) => match x.as_f64() {
+                                Some(n) if n.is_finite() && n >= 0.0 => n,
+                                _ => return (400, json!({"error": "now_secs must be a non-negative number"})),
+                            },
+                        },
+                        None => return (400, json!({"error": "tick body must be a JSON object"})),
+                    },
+                    Err(e) => return (400, json!({"error": format!("invalid JSON: {e}")})),
+                }
+            };
+            let started = engine.tick_time(now_secs);
+            let now_json = if now_secs.fract() == 0.0 && now_secs <= u64::MAX as f64 {
+                json!(now_secs as u64)
+            } else {
+                json!(now_secs)
+            };
+            (200, json!({"started": started, "now_secs": now_json}))
+        }
         ("GET", ["api", "sources"]) => {
             let list: Vec<Value> = engine.channels.iter().map(|c| json!({
                 "channel_id": c.id, "name": c.source, "workflow": c.name,
@@ -824,64 +911,115 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
             let Some(o) = v.as_object() else {
                 return (400, json!({"error": "preview body must be a JSON object"}));
             };
-            let kind = match o.get("kind") {
-                Some(Value::String(s)) => match parse_trap_kind(s) {
-                    Ok(k) => k,
-                    Err(e) => return (400, json!({"error": e})),
-                },
-                Some(_) => return (400, json!({"error": "kind must be a string (los, encoder or disk)"})),
-                None => return (400, json!({"error": "kind is required (los, encoder or disk)"})),
+            match parse_trap_event_fields(o, None) {
+                Ok(ev) => (200, ev.to_json()),
+                Err(e) => (400, json!({"error": e})),
+            }
+        }
+        ("POST", ["api", "snmp", "traps", "send"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "send body must be a JSON object"}));
             };
-            let server_name = match o.get("server_name") {
-                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
-                Some(Value::String(_)) => return (400, json!({"error": "server_name must not be empty"})),
-                Some(_) => return (400, json!({"error": "server_name must be a string"})),
-                None => return (400, json!({"error": "server_name is required"})),
-            };
-            let subject = match o.get("subject") {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => s.trim().to_string(),
-                Some(_) => return (400, json!({"error": "subject must be a string"})),
-            };
-            let timestamp_ms = match opt_u64(o, "timestamp_ms") {
-                Ok(Some(n)) => n,
-                Ok(None) => 0,
+            let ev = match parse_trap_event_fields(o, Some(&engine.snmp_agent.config.server_name)) {
+                Ok(ev) => ev,
                 Err(e) => return (400, json!({"error": e})),
             };
-            let ev = match kind {
-                snmp::TrapKind::LossOfSignal => {
-                    let lost = match parse_trap_bool(o, &["lost", "state"]) {
-                        Ok(b) => b.unwrap_or(false),
-                        Err(e) => return (400, json!({"error": e})),
-                    };
-                    snmp::loss_of_signal_trap(&server_name, &subject, lost, timestamp_ms)
-                }
-                snmp::TrapKind::EncoderFailed => {
-                    let failed = match parse_trap_bool(o, &["failed", "state"]) {
-                        Ok(b) => b.unwrap_or(false),
-                        Err(e) => return (400, json!({"error": e})),
-                    };
-                    snmp::encoder_failed_trap(&server_name, &subject, failed, timestamp_ms)
-                }
-                snmp::TrapKind::DiskSpace => {
-                    let raw_state = match (o.get("disk_state"), o.get("state")) {
-                        (Some(Value::String(s)), _) => Some(s.as_str()),
-                        (_, Some(Value::String(s))) => Some(s.as_str()),
-                        (Some(Value::Null), Some(Value::Null)) | (None, None) => None,
-                        (Some(Value::Null), None) | (None, Some(Value::Null)) => None,
-                        _ => return (400, json!({"error": "disk_state must be Low, Critical or Exhausted"})),
-                    };
-                    let disk_state = match raw_state {
-                        Some(s) => match parse_disk_space_state(s) {
-                            Ok(d) => d,
-                            Err(e) => return (400, json!({"error": e})),
-                        },
-                        None => snmp::DiskSpaceState::Low,
-                    };
-                    snmp::disk_space_trap(&server_name, disk_state, timestamp_ms)
-                }
+            let target = match o.get("target") {
+                None | Some(Value::Null) => snmp_agent::DEFAULT_TRAP_TARGET.to_string(),
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                Some(Value::String(_)) => return (400, json!({"error": "target must not be empty"})),
+                Some(_) => return (400, json!({"error": "target must be a string host:port"})),
             };
-            (200, ev.to_json())
+            let community = match o.get("community") {
+                None | Some(Value::Null) => engine.snmp_agent.config.community.clone(),
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                Some(Value::String(_)) => return (400, json!({"error": "community must not be empty"})),
+                Some(_) => return (400, json!({"error": "community must be a string"})),
+            };
+            let addr = match snmp_agent::resolve_target(&target) {
+                Ok(a) => a,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            match snmp_agent::send_trap_to_addr(&ev, addr, &community) {
+                Ok(sent) => {
+                    let target_str = addr.to_string();
+                    engine.snmp_agent.record_trap_sent(&target_str);
+                    (200, json!({
+                        "ok": true,
+                        "sent": sent,
+                        "bytes_sent": sent,
+                        "target": target_str,
+                        "community": community,
+                        "trapOid": ev.oid(),
+                        "kind": ev.kind.name(),
+                        "varbinds": ev.varbinds().into_iter()
+                            .map(|(oid, value)| json!({"oid": oid, "value": value}))
+                            .collect::<Vec<_>>(),
+                        "trap": ev.to_json(),
+                    }))
+                }
+                Err(e) => (502, json!({"error": e, "target": addr.to_string()})),
+            }
+        }
+        ("GET", ["api", "snmp", "agent"]) => (200, engine.snmp_agent.status_json(engine)),
+        ("POST", ["api", "snmp", "agent"]) => {
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "agent body must be a JSON object"}));
+            };
+            let mut cfg = engine.snmp_agent.config.clone();
+            if let Some(x) = o.get("bind") {
+                match x {
+                    Value::String(s) if !s.trim().is_empty() => {
+                        let t = s.trim();
+                        cfg.bind = if t.eq_ignore_ascii_case("localhost") { "127.0.0.1".to_string() } else { t.to_string() };
+                    }
+                    Value::String(_) => return (400, json!({"error": "bind must not be empty"})),
+                    _ => return (400, json!({"error": "bind must be an IP address string"})),
+                }
+            }
+            if let Some(x) = o.get("port") {
+                match x.as_u64().and_then(|n| u16::try_from(n).ok()) {
+                    Some(p) if p > 0 => cfg.port = p,
+                    _ => return (400, json!({"error": "port must be an integer 1..=65535"})),
+                }
+            }
+            if let Some(x) = o.get("community") {
+                match x {
+                    Value::String(s) if !s.trim().is_empty() => cfg.community = s.trim().to_string(),
+                    Value::String(_) => return (400, json!({"error": "community must not be empty"})),
+                    _ => return (400, json!({"error": "community must be a string"})),
+                }
+            }
+            if let Some(x) = o.get("server_name") {
+                match x {
+                    Value::String(s) if !s.trim().is_empty() => cfg.server_name = s.trim().to_string(),
+                    Value::String(_) => return (400, json!({"error": "server_name must not be empty"})),
+                    _ => return (400, json!({"error": "server_name must be a string"})),
+                }
+            }
+            if let Some(x) = o.get("enabled") {
+                match x {
+                    Value::Bool(b) => cfg.enabled = *b,
+                    _ => return (400, json!({"error": "enabled must be a boolean"})),
+                }
+            }
+            if let Err(e) = cfg.validate() {
+                return (400, json!({"error": e}));
+            }
+            let changed = cfg != engine.snmp_agent.config;
+            let was_running = engine.snmp_agent.is_running();
+            engine.snmp_agent.config = cfg.clone();
+            if !cfg.enabled {
+                engine.snmp_agent.stop();
+            } else if changed || !was_running {
+                let view = snmp_agent::AgentView::from_engine(engine, &cfg.server_name);
+                if let Err(e) = engine.snmp_agent.start(view) {
+                    return (409, json!({"error": e, "running": false, "config": cfg.to_json()}));
+                }
+            }
+            (200, engine.snmp_agent.status_json(engine))
         }
         // ---------------- DAI rules ----------------
         ("POST", ["api", "dai", "rules", "parse"]) => {
@@ -1046,15 +1184,261 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
         ("POST", ["api", "workflows", id, "run"]) => {
             let Ok(wid) = id.parse::<u32>() else { return (400, json!({"error": "bad workflow id"})); };
             if engine.workflow(wid).is_none() { return (404, json!({"error": "workflow not found"})); }
-            let base_name = serde_json::from_str::<Value>(body).ok()
-                .and_then(|v| v.get("base_name").and_then(Value::as_str).map(str::to_string))
-                .unwrap_or_default();
-            match engine.run_workflow(wid, &base_name) {
-                Ok((cid, jid)) => (200, json!({
-                    "ok": true, "workflow_id": wid, "channel_id": cid, "job_id": jid,
-                    "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
-                })),
+            let opts = if body.trim().is_empty() {
+                RecordOptions::default()
+            } else {
+                let v: Value = match serde_json::from_str(body) {
+                    Ok(v) => v,
+                    Err(e) => return (400, json!({"error": format!("invalid JSON: {e}")})),
+                };
+                match RecordOptions::from_json(&v) {
+                    Ok(o) => o,
+                    Err(e) => return (400, json!({"error": e})),
+                }
+            };
+            match engine.run_workflow_with_options(wid, &opts) {
+                Ok((cid, jid)) => {
+                    let job = engine.job(jid).cloned();
+                    let mut out = json!({
+                        "ok": true, "workflow_id": wid, "channel_id": cid, "job_id": jid,
+                        "state": engine.channel(cid).map(|c| c.state.as_str()).unwrap_or(""),
+                    });
+                    if let Some(j) = job {
+                        out["job_state"] = json!(j.state.as_str());
+                        out["timed"] = json!(j.timed);
+                        out["start_offset_secs"] = json!(j.start_offset_secs);
+                        out["next_day"] = json!(j.next_day);
+                        out["scheduled_start_secs"] = json!(j.scheduled_start_secs);
+                    }
+                    (200, out)
+                }
                 Err(e) => (409, json!({"error": e})),
+            }
+        }
+        ("POST", ["api", "channels", id, "dai"]) => {
+            let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad channel id"})); };
+            if engine.channel(cid).is_none() {
+                return (404, json!({"error": "channel not found"}));
+            }
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "dai body must be a JSON object"}));
+            };
+            let has_rules = o.get("xml").is_some() || o.get("rules_xml").is_some() || o.get("rules").is_some();
+            let rules = if has_rules {
+                match dai_rules_from_value(&v) {
+                    Ok(r) => Some(r),
+                    Err(e) => return (400, json!({"error": e})),
+                }
+            } else {
+                None
+            };
+            if rules.is_none() && !engine.dai_triggers.contains_key(&cid) {
+                return (400, json!({"error": "rules XML is required (xml, rules_xml or rules)"}));
+            }
+            let segmentation_type_id = match opt_u64(o, "segmentation_type_id") {
+                Ok(Some(n)) => match u16::try_from(n) {
+                    Ok(x) => x,
+                    Err(_) => return (400, json!({"error": "segmentation_type_id must be 0..=65535"})),
+                },
+                Ok(None) => 0,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let event_id = match opt_u64(o, "event_id") {
+                Ok(Some(n)) => n,
+                Ok(None) => 0,
+                Err(e) => return (400, json!({"error": e})),
+            };
+            if let Err(e) = opt_nonneg_number(o, "duration") {
+                return (400, json!({"error": e}));
+            }
+            // Persist per-channel trigger state (armed event id / recording flag); when rules
+            // are supplied again they replace the rule list without dropping the armed state.
+            let (matched, recording, armed_event_id, rule_json, extracted, action) = {
+                let trigger = engine.dai_triggers.entry(cid).or_default();
+                if let Some(rules) = rules {
+                    trigger.rules = rules;
+                }
+                let m = trigger.on_marker(segmentation_type_id, event_id);
+                let rule_json = m.as_ref()
+                    .and_then(|mm| trigger.rules.get(mm.rule_index))
+                    .map(dai_rule_json)
+                    .unwrap_or(Value::Null);
+                let extracted = m.as_ref().and_then(|mm| mm.extracted.clone());
+                let action = m.as_ref().map(|mm| mm.action.clone());
+                (m, trigger.is_recording(), trigger.armed_event_id(), rule_json, extracted, action)
+            };
+            let current_state = |e: &CaptureEngine| e.channel(cid).map(|c| c.state.as_str()).unwrap_or("").to_string();
+            match matched {
+                Some(m) => {
+                    let mut job: Option<u64> = None;
+                    let mut applied = false;
+                    let mut reason: Option<String> = None;
+                    match action.unwrap_or(DaiAction::Start) {
+                        DaiAction::Start => {
+                            let st = engine.channel(cid).unwrap().state;
+                            if st == ChannelState::Waiting {
+                                match engine.start_channel_now(cid) {
+                                    Ok(jid) => { job = Some(jid); applied = true; }
+                                    Err(e) => reason = Some(e),
+                                }
+                            } else {
+                                reason = Some(format!("channel is {}", st.as_str()));
+                            }
+                        }
+                        DaiAction::Stop => {
+                            let st = engine.channel(cid).unwrap().state;
+                            if st == ChannelState::Recording {
+                                match engine.stop_channel(cid) {
+                                    Ok(()) => applied = true,
+                                    Err(e) => reason = Some(e),
+                                }
+                            } else {
+                                reason = Some(format!("channel is {}", st.as_str()));
+                            }
+                        }
+                    }
+                    let state = current_state(engine);
+                    let job_state = job.and_then(|j| engine.job(j)).map(|j| j.state.as_str());
+                    (200, json!({
+                        "ok": true,
+                        "channel_id": cid,
+                        "matched": true,
+                        "match": true,
+                        "action": dai_action_str(&m.action),
+                        "rule_index": m.rule_index,
+                        "extracted": extracted.as_ref().map(dai_extracted_json),
+                        "rule": rule_json,
+                        "recording": recording,
+                        "armed_event_id": armed_event_id,
+                        "applied": applied,
+                        "job": job,
+                        "job_state": job_state,
+                        "state": state,
+                        "channel_state": state,
+                        "reason": reason,
+                    }))
+                }
+                None => {
+                    let state = current_state(engine);
+                    (200, json!({
+                        "ok": true,
+                        "channel_id": cid,
+                        "matched": false,
+                        "match": false,
+                        "action": Value::Null,
+                        "rule_index": Value::Null,
+                        "extracted": Value::Null,
+                        "rule": Value::Null,
+                        "recording": recording,
+                        "armed_event_id": armed_event_id,
+                        "applied": false,
+                        "job": Value::Null,
+                        "job_state": Value::Null,
+                        "state": state,
+                        "channel_state": state,
+                        "reason": Value::Null,
+                    }))
+                }
+            }
+        }
+        ("POST", ["api", "channels", id, "caldav", "event"]) => {
+            let Ok(cid) = id.parse::<u32>() else { return (400, json!({"error": "bad channel id"})); };
+            if engine.channel(cid).is_none() {
+                return (404, json!({"error": "channel not found"}));
+            }
+            let v = match json_body(body) { Ok(v) => v, Err(e) => return e };
+            let Some(o) = v.as_object() else {
+                return (400, json!({"error": "caldav event body must be a JSON object"}));
+            };
+            let event_start_secs = match opt_u64(o, "event_start_secs") {
+                Ok(Some(n)) => n,
+                Ok(None) => return (400, json!({"error": "event_start_secs is required"})),
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let duration_minutes = match opt_u64(o, "duration_minutes") {
+                Ok(Some(n)) => n,
+                Ok(None) => return (400, json!({"error": "duration_minutes is required"})),
+                Err(e) => return (400, json!({"error": e})),
+            };
+            let now_secs = match o.get("now_secs") {
+                None | Some(Value::Null) => crate::workflow::unix_now_secs(),
+                Some(x) => match x.as_f64() {
+                    Some(n) if n.is_finite() && n >= 0.0 => n,
+                    _ => return (400, json!({"error": "now_secs must be a non-negative number"})),
+                },
+            };
+            let now_u64 = now_secs.floor() as u64;
+            let duration_valid = u32::try_from(duration_minutes).map(schedule::valid_caldav_duration).unwrap_or(false);
+            let queue_window_allows = schedule::caldav_queue_allows(event_start_secs, now_u64);
+            if !duration_valid || !queue_window_allows {
+                let reason = if !duration_valid {
+                    format!(
+                        "event duration {} minutes is outside CalDAV limits {}..={} minutes",
+                        duration_minutes, schedule::CALDAV_MIN_MINUTES, schedule::CALDAV_MAX_MINUTES
+                    )
+                } else if event_start_secs < now_u64 {
+                    format!("event start {} is in the past (now {})", event_start_secs, now_u64)
+                } else {
+                    format!(
+                        "event start {} is more than {} hour(s) ahead of now {} (CalDAV queue window)",
+                        event_start_secs, schedule::CALDAV_QUEUE_WINDOW_HOURS, now_u64
+                    )
+                };
+                let state = engine.channel(cid).map(|c| c.state.as_str()).unwrap_or("");
+                return (409, json!({
+                    "ok": false,
+                    "error": reason.clone(),
+                    "reason": reason,
+                    "allowed": false,
+                    "duration_valid": duration_valid,
+                    "queue_window_allows": queue_window_allows,
+                    "state": state,
+                    "channel_state": state,
+                }));
+            }
+            let duration_secs = duration_minutes.saturating_mul(60);
+            let outcome: Result<(u64, &'static str), String> = if event_start_secs <= now_u64 {
+                engine.start_channel_now(cid).map(|jid| (jid, "started"))
+            } else {
+                engine
+                    .schedule_channel_job(cid, "", event_start_secs, Some(duration_secs), now_secs)
+                    .map(|jid| (jid, "queued"))
+            };
+            match outcome {
+                Ok((jid, action)) => {
+                    let state = engine.channel(cid).map(|c| c.state.as_str()).unwrap_or("");
+                    let job = engine.job(jid);
+                    (200, json!({
+                        "ok": true,
+                        "allowed": true,
+                        "action": action,
+                        "state": state,
+                        "channel_state": state,
+                        "job": jid,
+                        "job_state": job.map(|j| j.state.as_str()),
+                        "scheduled_start_secs": job.and_then(|j| j.scheduled_start_secs),
+                        "duration_minutes": duration_minutes,
+                        "duration_secs": duration_secs,
+                        "event_start_secs": event_start_secs,
+                        "now_secs": now_secs,
+                        "duration_valid": duration_valid,
+                        "queue_window_allows": queue_window_allows,
+                    }))
+                }
+                Err(e) => {
+                    let state = engine.channel(cid).map(|c| c.state.as_str()).unwrap_or("");
+                    (409, json!({
+                        "ok": false,
+                        "error": e.clone(),
+                        "reason": e,
+                        "allowed": true,
+                        "duration_valid": duration_valid,
+                        "queue_window_allows": queue_window_allows,
+                        "state": state,
+                        "channel_state": state,
+                    }))
+                }
             }
         }
         ("POST", ["api", "channels", id, action]) => {
@@ -1081,6 +1465,8 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                             out["ignore_discontinuity"] = json!(j.ignore_discontinuity);
                             out["start_offset_secs"] = json!(j.start_offset_secs);
                             out["next_day"] = json!(j.next_day);
+                            out["scheduled_start_secs"] = json!(j.scheduled_start_secs);
+                            out["job_state"] = json!(j.state.as_str());
                         }
                         out
                     })
@@ -1192,11 +1578,27 @@ fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine) {
     let _ = stream.flush();
 }
 
+/// Nonblocking accept loop: serves one HTTP request at a time, ticks the timed-recording
+/// scheduler (`CaptureEngine::tick_time`) with the current Unix epoch seconds and refreshes
+/// the SNMP agent view after every idle iteration, then sleeps ~200 ms before polling again.
 pub fn serve(engine: &mut CaptureEngine, listener: TcpListener) -> std::io::Result<()> {
-    for incoming in listener.incoming() {
-        if let Ok(mut s) = incoming { handle_client(&mut s, engine); }
+    listener.set_nonblocking(true)?;
+    loop {
+        match listener.accept() {
+            Ok((mut s, _peer)) => {
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                handle_client(&mut s, engine);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let _ = engine.tick_time(crate::workflow::unix_now_secs());
+                engine.snmp_agent.refresh(engine);
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1382,10 +1784,11 @@ mod tests {
         for path in [
             "/health", "/api/version", "/api/sources", "/api/channels",
             "/api/channels/{id}", "/api/channels/{id}/{action}", "/api/jobs", "/api/snmp",
-            "/api/snmp/traps", "/api/snmp/traps/preview",
+            "/api/snmp/traps", "/api/snmp/traps/preview", "/api/snmp/traps/send", "/api/snmp/agent",
+            "/api/channels/{id}/dai", "/api/channels/{id}/caldav/event",
             "/api/dai/rules/parse", "/api/dai/match",
             "/api/mimir", "/api/mimir/start", "/api/mimir/emit", "/api/mimir/stop",
-            "/api/stores/{name}/usage", "/api/schedule/plan",
+            "/api/stores/{name}/usage", "/api/schedule/plan", "/api/schedule/tick",
             "/api/workflows", "/api/workflows/{id}", "/api/workflows/{id}/run",
             "/api/source-types", "/api/openapi.json",
         ] {

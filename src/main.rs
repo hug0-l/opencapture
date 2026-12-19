@@ -1,9 +1,13 @@
-//! OpenCapture CLI — `serve <port>` (HTTP JSON API), `version`.
+//! OpenCapture CLI — `serve <port>` (HTTP JSON API), `snmp-agent <bind_port> [community]`,
+//! `suite`, `version`.
 use std::net::TcpListener;
 use std::process::ExitCode;
 
+use opencapture_core::snmp_agent::{self, AgentView};
 use opencapture_core::workflow::{CaptureEngine, TriggerKind};
 use opencapture_core::http;
+
+const USAGE: &str = "usage: opencapture serve <port> | opencapture snmp-agent <bind_port> [community] | opencapture suite | opencapture version";
 
 fn cmd_serve(port: &str) -> ExitCode {
     let port_num: u16 = match port.parse() {
@@ -20,6 +24,40 @@ fn cmd_serve(port: &str) -> ExitCode {
     eprintln!("opencapture: HTTP API listening on http://127.0.0.1:{port_num} (Ctrl+C to stop)");
     let _ = http::serve(&mut engine, listener);
     ExitCode::SUCCESS
+}
+
+/// `opencapture snmp-agent <bind_port> [community]`: own minimal SNMPv2c agent on
+/// 127.0.0.1:<bind_port> (default config bind 127.0.0.1, port 163, community "public").
+fn cmd_snmp_agent(port: &str, community: Option<&str>) -> ExitCode {
+    let port_num: u16 = match port.parse() {
+        Ok(p) if p > 0 => p,
+        _ => { eprintln!("opencapture: bind port must be an integer 1..=65535"); return ExitCode::from(64); }
+    };
+    let community = match community {
+        Some(c) if !c.trim().is_empty() => c.trim().to_string(),
+        Some(_) => { eprintln!("opencapture: community must not be empty"); return ExitCode::from(64); }
+        None => snmp_agent::DEFAULT_COMMUNITY.to_string(),
+    };
+    let mut engine = CaptureEngine::new();
+    let _ = engine.add_channel("SDI 1 - Capture", "SDI 1", TriggerKind::Manual, 0);
+    let _ = engine.add_channel("SRT 1 - WebService", "SRT 1", TriggerKind::WebService, 0);
+    engine.snmp_agent.config.bind = snmp_agent::DEFAULT_BIND.to_string();
+    engine.snmp_agent.config.port = port_num;
+    engine.snmp_agent.config.community = community.clone();
+    engine.snmp_agent.config.enabled = true;
+    let server_name = engine.snmp_agent.config.server_name.clone();
+    let view = AgentView::from_engine(&engine, &server_name);
+    if let Err(e) = engine.snmp_agent.start(view) {
+        eprintln!("opencapture: {e}");
+        return ExitCode::from(6);
+    }
+    eprintln!(
+        "opencapture: SNMPv2c agent listening on udp://{}:{} (community '{}', Ctrl+C to stop)",
+        snmp_agent::DEFAULT_BIND, port_num, community
+    );
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
 }
 
 fn cmd_suite() -> ExitCode {
@@ -47,10 +85,14 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("serve") => match args.get(1) {
             Some(p) => cmd_serve(p),
-            None => { eprintln!("usage: opencapture serve <port> | opencapture suite | opencapture version"); ExitCode::from(64) }
+            None => { eprintln!("{USAGE}"); ExitCode::from(64) }
+        },
+        Some("snmp-agent") => match args.get(1) {
+            Some(p) => cmd_snmp_agent(p, args.get(2).map(String::as_str)),
+            None => { eprintln!("{USAGE}"); ExitCode::from(64) }
         },
         Some("suite") => cmd_suite(),
         Some("version") | Some("--version") => { println!("opencapture {}", env!("CARGO_PKG_VERSION")); ExitCode::SUCCESS }
-        _ => { eprintln!("usage: opencapture serve <port> | opencapture suite | opencapture version"); ExitCode::from(64) }
+        _ => { eprintln!("{USAGE}"); ExitCode::from(64) }
     }
 }

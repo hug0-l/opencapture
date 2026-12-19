@@ -18,7 +18,8 @@ services, install dirs, binaries).
 - `oc-source` (ports 8083/8084/8086 web, 8090 Source Manager, 15000 REST): sources SDI/TS/RTMP/SRT/NDI/ST2110+NMOS
 - `oc-live` (17000/19000/<action port> REST): capture workflows, triggers (Manual, DAI/SCTE-104,
   Recurring Segment, CalDAV, Web Service), outputs (Mimir naming, HLS/DASH proxies, S3 Push/Deploy)
-- `oc-snmp` (enterprise OID 47445 branch; 5 status objects, 3 notifications)
+- `oc-snmp` (enterprise OID 47445 branch; 26 MIB symbols, 7 readable status scalars,
+  3 notifications; built-in minimal SNMPv2c UDP agent — see below)
 - Shared persistence role: `OpenCapture Persistence Service` (etcd-compatible KV, own schema)
 - Storage rules (Live Store), support bundle + NLog-style per-process logging layout
 
@@ -31,9 +32,11 @@ Dependencies: `serde_json` only (std HTTP server in `src/http.rs`). The OpenAPI 
 |---|---|
 | `GET /health`, `GET /api/version` | health + product version |
 | `GET /api/sources`, `GET/POST /api/channels`, `GET /api/channels/{id}` | channel-bound sources and capture channels |
-| `POST /api/channels/{id}/{record,stop,complete,reset,queue}` | channel control; `record`/`queue` accept an optional JSON body |
+| `POST /api/channels/{id}/{record,stop,complete,reset,queue}` | channel control; `record`/`queue` accept an optional JSON body; next-day timed recordings are queued (`scheduled_start_secs`) until the scheduler tick starts them |
+| `POST /api/channels/{id}/dai` | feed one SCTE-104 marker to the channel's stateful `DaiTrigger` (`rules_xml`/`xml`/`rules` + `segmentation_type_id`/`event_id`); Start on a Waiting channel starts recording, Stop on a Recording channel stops it; returns `matched`/`action`/`state` (+ rule, extracted, recording, armed_event_id, job, reason) |
+| `POST /api/channels/{id}/caldav/event` | CalDAV event intake `{event_start_secs, duration_minutes, now_secs?}`: validates duration 15–540 min and the 1 h queue window via `schedule` helpers; an event due now starts the channel (`action: started`), a future event inside the window is queued until `tick_time` (`action: queued`); otherwise 409 with `reason` |
 | `GET /api/channels/{id}/slate.svg` | generated SVG preview slate for the channel (name, source, trigger, state) |
-| `GET /api/jobs[?action=…]`, `POST /api/jobs/{id}/start` | jobs with base name, timing options, state; optional workflow-action filter |
+| `GET /api/jobs[?action=…]`, `POST /api/jobs/{id}/start` | jobs with base name, timing options (`start_offset_secs`, `next_day`, `scheduled_start_secs`), state; optional workflow-action filter |
 | `GET /api/channel-groups` | derived groups: All Channels, per trigger kind, per source name (counts + channel ids) |
 | `GET/POST /api/workflows[?action=…]`, `GET/PUT/DELETE /api/workflows/{id}`, `POST /api/workflows/{id}/run` | workflow documents (LC-08 schema; actions `Capture`, `Tape`, `Push`, `Deploy`); create, replace (PUT), delete, run with optional `base_name` |
 | `GET /api/source-types` | six source kinds (SDI/TS/RTMP/SRT/NDI/ST2110) with per-kind defaults and SRT defaults |
@@ -42,10 +45,11 @@ Dependencies: `serde_json` only (std HTTP server in `src/http.rs`). The OpenAPI 
 | `GET/POST/PUT/DELETE /api/groups`, `PUT/DELETE /api/groups/{id-or-name}` (`DELETE` also accepts body `{id}` or `{name}`) | Group Portal groups `{name, address, port, users[]}`; users as `{name, role}` or plain name (role Operator); roles `Administrator`, `Operator`, `Scheduler`, `Monitor`; default port 8084 |
 | `GET/POST /api/settings` | `live_stream_url` (default `http://localhost:8089/`, HTTP/HTTPS only) + storage thresholds (`warn_pct` 90, `critical_pct` 98, `job_expiry_hours` 24); partial, atomic updates |
 | `GET /api/snmp`, `GET /api/snmp/traps`, `POST /api/snmp/traps/preview` | SNMP OID view, the three MIB notifications with trap OID + varbind OID order + examples, and `TrapEvent` varbind preview (`kind` `los`/`encoder`/`disk`) |
+| `GET/POST /api/snmp/agent`, `POST /api/snmp/traps/send` | own minimal SNMPv2c UDP agent config/status (defaults bind `127.0.0.1`, port 163, community `public`, stopped until `enabled: true`) and Trapv2 send `{kind, target?, community?, server_name?, ...}` (default target `127.0.0.1:162`) |
 | `POST /api/dai/rules/parse`, `POST /api/dai/match` | DAI rules XML → `DaiRule` JSON (raw XML, `{xml}` or `{rules_xml}`/`{rules}`); feed one SCTE-104 marker to `DaiTrigger::on_marker` and return the matched rule/action (`Start`/`Stop`) |
 | `GET /api/mimir`, `POST /api/mimir/{start,emit,stop}` | `MimirWriter` state in engine state; `start` `{base_name}`, `emit` segment JSON (`highres.NNNNNN.ts` / `webproxy.NNNNNN.ts` / `live.NNNNN.jpg`, 409 when stopped), `stop` |
 | `POST /api/stores/{name}/usage` | Record operator-reported `used_pct` for a Live Store; returns `{name, used_pct, state, thresholds}` using active settings thresholds (defaults 90/98); `GET /api/stores` exposes `used_pct`/`disk_state`/`state` |
-| `GET /api/schedule-info`, `POST /api/schedule/plan` | Trigger/schedule limits and planning helper (`plan_window` + optional `recurring_segment_count`, `caldav_queue_allows`, `valid_caldav_duration`) |
+| `GET /api/schedule-info`, `POST /api/schedule/plan`, `POST /api/schedule/tick` | Trigger/schedule limits and planning helper (`plan_window` + optional `recurring_segment_count`, `caldav_queue_allows`, `valid_caldav_duration`); `tick` runs `CaptureEngine::tick_time(now_secs?)` and returns `{started: [job ids], now_secs}` |
 
 ### Validation rules implemented
 
@@ -64,8 +68,56 @@ Dependencies: `serde_json` only (std HTTP server in `src/http.rs`). The OpenAPI 
   requires `start_timecode`. `stop_timecode` is the exclusive Mark-OUT; `duration_secs`
   (Record Duration) overrides Stop. Timed jobs record `start_offset_secs` / `next_day` using the
   documented rule (start ≤60 s in the past or in the future = immediate; >60 s in the past = next
-  day / +24 h window). Record All posts the same options to every selected channel.
+  day / +24 h window). Immediate plans start recording at once; next-day plans (`start_offset_secs
+  > 0`) are scheduled: the channel stays `Waiting`, the job is `Queued` with
+  `scheduled_start_secs = now + offset`. Record All posts the same options to every selected
+  channel. `POST /api/workflows/{id}/run` accepts the same record options body (non-Web Service
+  triggers); Web Service workflows still queue a job.
+- **Timed scheduler**: `CaptureEngine::tick_time(now_secs)` starts every `Queued` job whose
+  `scheduled_start_secs <= now_secs` on a `Waiting`/`Queued` channel (channel → `Recording`, job
+  → `Recording`) and returns the started job ids once (no double start). The HTTP `serve` loop
+  uses a nonblocking listener with a ~200 ms sleep and ticks with the current Unix epoch seconds
+  on every idle iteration; `POST /api/schedule/tick` exposes the same tick deterministically.
+- **DAI intake**: per-channel `DaiTrigger` state is kept in `CaptureEngine::dai_triggers`.
+  Rules may be resent with every marker or omitted to reuse the stored rules; the trigger arms on
+  a Start marker (segmentation_type_id 16 in the shipped example) and only stops on a Stop marker
+  with the matching event id. Start applies `start_channel_now` on `Waiting`; Stop applies
+  `stop_channel` on `Recording`; unmatched or non-applicable markers leave the channel unchanged
+  (`applied: false`, `reason`).
+- **CalDAV intake**: duration must be 15–540 minutes (`schedule::valid_caldav_duration`) and the
+  event start must lie in `[now, now + 3600]` (`schedule::caldav_queue_allows`), otherwise 409
+  with `reason`. Allowed events with `event_start_secs <= now` start the channel immediately;
+  future events inside the window are queued with `scheduled_start_secs = event_start_secs` and
+  `duration_secs = duration_minutes * 60`.
 - **Workflow PUT**: full replacement validated by `spec::parse_workflow`; duplicate names → 409.
+
+## Built-in SNMPv2c agent
+
+`src/snmp_agent.rs` implements a std-only BER encoder/decoder and UDP agent for SNMPv2c:
+GetRequest (`0xA0`), GetNextRequest (`0xA1`), Response (`0xA2`), InformRequest (`0xA6`,
+acknowledged with a Response echoing the varbinds) and Trapv2 (`0xA7`). No vendor transport
+facts exist in the evidence (G-S09), so the transport defaults are OpenCapture-defined:
+agent `127.0.0.1:163`, community `public`, trap target `127.0.0.1:162`.
+
+- **Object tree**: all 26 symbols of `capture-snmp-mib-objects.tsv` (`MIB_OBJECTS`: name, kind,
+  syntax, exact OID). The seven `OBJECT-TYPE` scalars are readable; GET accepts the assigned OID
+  and its `.0` instance suffix; GETNEXT walks the seven scalars in OID order and ends with
+  `endOfMibView`. Unknown OIDs return `noSuchObject`; known non-readable MIB nodes return
+  `noSuchInstance`.
+- **Live scalar values**: `liveStCfgManufacturer` = `OpenCapture`, `liveStCfgServerName` = agent
+  `server_name` (default `opencapture`), `liveSourceName` / `liveEncoderName` = first channel's
+  source / channel name, `liveLossOfSignalState` = `false`, `liveEncoderFailedState` = `true`
+  when any channel is `Failed`, `liveDiskSpaceState` = `Low` / `Critical` / `Exhausted` from the
+  Live Store usage reports and the critical threshold (100 % = `Exhausted`).
+- **CLI**: `opencapture snmp-agent <bind_port> [community]` serves the agent on
+  `127.0.0.1:<bind_port>` with the default SDI/SRT channels.
+- **HTTP**: `GET /api/snmp/agent` returns config, run state, bound address, counters, MIB catalog
+  and current scalar values; `POST /api/snmp/agent` updates `bind`, `port`, `community`,
+  `server_name`, `enabled` (starts/restarts or stops the UDP listener; bind failure → 409).
+  `POST /api/snmp/traps/send` encodes a `TrapEvent` as Trapv2 (`sysUpTime.0` TimeTicks,
+  `snmpTrapOID.0`, then the MIB varbinds as DisplayString OCTET STRINGs) and sends it over UDP
+  to `target` (default `127.0.0.1:162`); the response includes `sent`, `target`, `trapOid`,
+  `varbinds` and the `trap` JSON.
 
 ## Web GUI
 `opencapture serve <port>` serves a self-contained dark operations console compiled into the binary
@@ -135,7 +187,8 @@ tables and the active tab keep their state across refreshes; settings inputs are
 while focused or dirty.
 
 ```powershell
-cargo run -- serve 8080   # then open http://127.0.0.1:8080/
+cargo run -- serve 8080                    # then open http://127.0.0.1:8080/
+cargo run -- snmp-agent 1630 public        # own SNMPv2c agent on udp://127.0.0.1:1630
 ```
 
 ## Tests
@@ -151,7 +204,11 @@ groups; Tape workflows, workflow PUT, `?action=` filters; record options (base n
 timecodes, duration, ignore discontinuity) persisted on jobs; SVG slate route and content type;
 OpenAPI paths and methods; embedded-GUI labels and absence of placeholder banners; DAI rules
 parse/match; SNMP trap catalog/preview (varbind OID order); MimirWriter start/emit/stop; Live Store
-usage reporting; schedule plan helpers.
+usage reporting; schedule plan helpers; minimal SNMPv2c agent BER roundtrips, 26-object MIB
+catalog, crafted GetRequest/GetNext/Inform handling, UDP loopback agent, Trapv2 send to a local
+UDP receiver (`tests/snmp_agent_test.rs`); timed scheduler `tick_time` due/future/no-double-start
+and `POST /api/schedule/tick`, workflow timed options, DAI channel start/stop and CalDAV
+duration/queue-window intake (`tests/scheduler_intake_test.rs`).
 
 ## Status
 - [x] bundle manifest (`suite.rs`) for Capture + Source + Stream
@@ -166,10 +223,17 @@ usage reporting; schedule plan helpers.
   Jobs timing, Tape Capture, Source Manager with editable Configure Source forms, System Settings,
   Live Stores, Triggers, Group Portal, Live Stream link, SNMP), derived Channel Groups, generated
   SVG preview slate, OpenAPI link; 2 s auto-refresh; inline API errors; unit + HTTP + UI tests
-- [ ] live services (`oc-source`, `oc-live`, `oc-snmp`, persistence service), channel workers,
-  real source adapters/encoders, bundle installer
+- [x] minimal SNMPv2c UDP agent (BER Get/GetNext/Response/Inform/Trapv2, 26-object MIB catalog,
+  engine-mapped scalars, HTTP config/status + trap send, `snmp-agent` CLI)
+- [x] clock-driven timed-recording scheduler (`tick_time`, nonblocking `serve` loop with ~200 ms
+  tick, `POST /api/schedule/tick`), DAI per-channel start/stop intake, CalDAV event intake
+  (duration 15–540 min, 1 h queue window, start now or queue for tick)
+- [ ] live services (`oc-source`, `oc-live`, persistence service) and external `oc-snmp` daemon
+  packaging, channel workers, real source adapters/encoders, bundle installer
 - [ ] Group Portal sign-in/authentication (groups and roles are stored, not enforced)
-- [ ] clock-driven timed-recording scheduler (timed options are validated and persisted on jobs;
-  channels still start recording immediately)
+- [ ] automatic stop/finalize at job `duration_secs`/stop timecode (the tick only starts due jobs;
+  stop stays manual via `/stop` + `/complete`)
+- [ ] SNMP agent writes/SNMPv3/informs sending (agent answers GET/GETNEXT and acknowledges
+  InformRequest; Trapv2 send is one-shot) and per-source indexed tables (MIB defines scalars only)
 - [ ] OS disk-usage probing (Live Store `used_pct` is operator-reported input) and live video
   preview (the preview pane shows generated slate artwork, not decoded media)
