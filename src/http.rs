@@ -7,6 +7,7 @@ use crate::rules;
 use crate::snmp;
 use crate::sources::{self, SourceKind};
 use crate::spec;
+use crate::ui;
 use crate::workflow::{CaptureEngine, Channel, TriggerKind};
 use serde_json::{json, Value};
 
@@ -244,14 +245,25 @@ fn handle_client(stream: &mut TcpStream, engine: &mut CaptureEngine) {
     let mut first = head.lines().next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("");
     let path = first.next().unwrap_or("/");
-    let (status, out) = route_with_body(engine, method, path, &body);
+    // Embedded Web GUI routes first (`/`, `/ui/app.js`, `/ui/style.css`); everything else is JSON API.
+    let (status, content_type, text) = match ui::asset(method, path) {
+        Some((status, content_type, asset_body)) => (status, content_type, asset_body.to_string()),
+        None => {
+            let (status, out) = route_with_body(engine, method, path, &body);
+            let text = serde_json::to_string(&out).unwrap_or_else(|_| "{}".into());
+            (status, ui::JSON, text)
+        }
+    };
     let reason = match status {
         200 => "OK", 201 => "Created", 400 => "Bad Request", 404 => "Not Found",
         405 => "Method Not Allowed", 409 => "Conflict", _ => "Error",
     };
-    let text = serde_json::to_string(&out).unwrap_or_else(|_| "{}".into());
-    let resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", text.len(), text);
-    let _ = stream.write_all(resp.as_bytes());
+    let headers = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        text.len()
+    );
+    let _ = stream.write_all(headers.as_bytes());
+    let _ = stream.write_all(text.as_bytes());
     let _ = stream.flush();
 }
 

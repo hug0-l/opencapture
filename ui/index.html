@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>OpenCapture Console</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='11' fill='%23131a22'/%3E%3Ccircle cx='24' cy='24' r='13' fill='none' stroke='%23ff8a4c' stroke-width='4' stroke-dasharray='61 21' transform='rotate(-45 24 24)'/%3E%3Ccircle cx='24' cy='24' r='5.5' fill='%23ff5d5d'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/ui/style.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="topbar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 48 48" role="img" aria-label="OpenCapture logo">
+        <defs>
+          <linearGradient id="oc-mark" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#ffc46b"/>
+            <stop offset="1" stop-color="#ff5d5d"/>
+          </linearGradient>
+        </defs>
+        <rect x="2" y="2" width="44" height="44" rx="12" fill="#121a23" stroke="#273545" stroke-width="2"/>
+        <circle cx="24" cy="24" r="13" fill="none" stroke="url(#oc-mark)" stroke-width="4" stroke-dasharray="61 21" stroke-linecap="round" transform="rotate(-45 24 24)"/>
+        <circle cx="24" cy="24" r="5.5" fill="url(#oc-mark)"/>
+      </svg>
+      <div class="brand-text">
+        <span class="brand-name">OpenCapture</span>
+        <span class="brand-sub">Capture control console</span>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+      <button class="tab" id="tab-channels" role="tab" type="button" data-tab="channels" aria-controls="panel-channels" aria-selected="true">Channels</button>
+      <button class="tab" id="tab-workflows" role="tab" type="button" data-tab="workflows" aria-controls="panel-workflows" aria-selected="false" tabindex="-1">Workflows</button>
+      <button class="tab" id="tab-sources" role="tab" type="button" data-tab="sources" aria-controls="panel-sources" aria-selected="false" tabindex="-1">Sources</button>
+      <button class="tab" id="tab-jobs" role="tab" type="button" data-tab="jobs" aria-controls="panel-jobs" aria-selected="false" tabindex="-1">Jobs</button>
+      <button class="tab" id="tab-snmp" role="tab" type="button" data-tab="snmp" aria-controls="panel-snmp" aria-selected="false" tabindex="-1">SNMP</button>
+    </nav>
+
+    <div class="topbar-right">
+      <span class="health" id="health" title="API health" role="status" aria-live="polite" aria-label="API health: connecting">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="health-text">Connecting…</span>
+      </span>
+      <span class="version" id="version" title="OpenCapture version">v—</span>
+      <a class="btn ghost" href="/api/openapi.json" target="_blank" rel="noopener">OpenAPI</a>
+    </div>
+  </header>
+
+  <div class="banner-wrap">
+    <div class="alert error banner" id="global-alert" role="alert" hidden></div>
+  </div>
+
+  <main class="wrap" id="main">
+    <!-- ============================== Channels ============================== -->
+    <section class="panel" id="panel-channels" data-panel="channels" role="tabpanel" aria-labelledby="tab-channels">
+      <div class="panel-head">
+        <div>
+          <h2>Channels</h2>
+          <p class="muted">Capture channels and their trigger state. Lifecycle actions call <code>POST /api/channels/{id}/{action}</code>.</p>
+        </div>
+        <span class="count" id="channels-count">0 channels</span>
+      </div>
+
+      <div class="alert error" id="load-channels" role="status" hidden></div>
+      <div class="alert" id="msg-channels" role="alert" hidden></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">ID</th>
+              <th scope="col">Name</th>
+              <th scope="col">Source</th>
+              <th scope="col">Trigger</th>
+              <th scope="col">State</th>
+              <th scope="col">Segment</th>
+              <th scope="col">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="channels-body">
+            <tr class="empty"><td colspan="7">Loading channels…</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <form class="card form-card" id="channel-form" autocomplete="off" novalidate>
+        <h3>New channel</h3>
+        <div class="form-grid">
+          <label>Name
+            <input id="ch-name" name="name" type="text" placeholder="SDI 2 - Capture" maxlength="120" required>
+          </label>
+          <label>Source
+            <input id="ch-source" name="source" type="text" placeholder="SDI 2" maxlength="120" required>
+          </label>
+          <label>Trigger
+            <select id="ch-trigger" name="trigger">
+              <option value="Manual">Manual</option>
+              <option value="DAI">DAI</option>
+              <option value="RecurringSegment">RecurringSegment</option>
+              <option value="CalDav">CalDav</option>
+              <option value="WebService">WebService</option>
+            </select>
+          </label>
+          <label>Segment minutes
+            <input id="ch-segment" name="segment_minutes" type="number" min="5" max="480" step="1" value="60" disabled>
+            <span class="hint" id="ch-segment-hint">RecurringSegment only (5–480).</span>
+          </label>
+        </div>
+        <div class="form-actions">
+          <button class="btn primary" type="submit">Create channel</button>
+          <span class="form-note">Posts JSON to <code>/api/channels</code>.</span>
+        </div>
+      </form>
+    </section>
+
+    <!-- ============================== Workflows ============================== -->
+    <section class="panel" id="panel-workflows" data-panel="workflows" role="tabpanel" aria-labelledby="tab-workflows" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>Workflows</h2>
+          <p class="muted">Workflow documents from <code>GET /api/workflows</code>. Run a workflow to record its channel, or delete it from the host store.</p>
+        </div>
+        <span class="count" id="workflows-count">0 workflows</span>
+      </div>
+
+      <div class="alert error" id="load-workflows" role="status" hidden></div>
+      <div class="alert" id="msg-workflows" role="alert" hidden></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">ID</th>
+              <th scope="col">Name</th>
+              <th scope="col">Source</th>
+              <th scope="col">Trigger</th>
+              <th scope="col">Actions</th>
+              <th scope="col">Outputs</th>
+              <th scope="col">Manage</th>
+            </tr>
+          </thead>
+          <tbody id="workflows-body">
+            <tr class="empty"><td colspan="7">Loading workflows…</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <form class="card form-card" id="workflow-form" autocomplete="off" novalidate>
+        <div class="card-head">
+          <h3>New workflow</h3>
+          <div class="segmented" role="radiogroup" aria-label="Workflow input mode">
+            <label><input type="radio" name="wf-mode" value="form" checked><span>Form</span></label>
+            <label><input type="radio" name="wf-mode" value="raw"><span>Raw JSON</span></label>
+          </div>
+        </div>
+
+        <div id="wf-form-fields">
+          <div class="form-grid">
+            <label>Name
+              <input id="wf-name" name="name" type="text" value="SDI 1 - Capture" maxlength="120">
+            </label>
+            <label>Source
+              <input id="wf-source" name="source" type="text" value="SDI 1" maxlength="120">
+            </label>
+            <label>Trigger
+              <select id="wf-trigger" name="trigger">
+                <option value="Manual">Manual</option>
+                <option value="DAI">DAI</option>
+                <option value="RecurringSegment" selected>RecurringSegment</option>
+                <option value="CalDav">CalDav</option>
+                <option value="WebService">WebService</option>
+              </select>
+            </label>
+            <label>Segment minutes
+              <input id="wf-segment" name="segment_minutes" type="number" min="5" max="480" step="1" value="60">
+              <span class="hint" id="wf-segment-hint">RecurringSegment only (5–480).</span>
+            </label>
+          </div>
+
+          <fieldset class="checks-field">
+            <legend>Actions</legend>
+            <div class="checks">
+              <label><input type="checkbox" name="wf-actions" value="Capture" checked><span>Capture</span></label>
+              <label><input type="checkbox" name="wf-actions" value="Tape"><span>Tape</span></label>
+              <label><input type="checkbox" name="wf-actions" value="Push"><span>Push</span></label>
+              <label><input type="checkbox" name="wf-actions" value="Deploy"><span>Deploy</span></label>
+            </div>
+          </fieldset>
+
+          <label class="block-label">Outputs (JSON array)
+            <textarea id="wf-outputs" name="outputs" rows="3" spellcheck="false">[{"name":"Primary","kind":"Mimir","template":"{base}.{index}"}]</textarea>
+            <span class="hint">Kinds: Mimir, HLS, DASH, S3Push, S3Deploy, File. A Capture workflow needs at least one output.</span>
+          </label>
+        </div>
+
+        <div id="wf-raw-fields" hidden>
+          <label class="block-label">Workflow document (JSON)
+            <textarea id="wf-json" name="workflow_json" rows="12" spellcheck="false">{
+  "name": "SDI 1 - Capture",
+  "source": "SDI 1",
+  "trigger": { "kind": "RecurringSegment", "segment_minutes": 60 },
+  "actions": ["Capture"],
+  "outputs": [
+    { "name": "Primary", "kind": "Mimir", "template": "{base}.{index}" }
+  ]
+}</textarea>
+            <span class="hint">Sent verbatim to <code>POST /api/workflows</code>.</span>
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button class="btn primary" type="submit">Create workflow</button>
+          <span class="form-note">Validated by the server: unique name, trigger, actions, outputs.</span>
+        </div>
+      </form>
+    </section>
+
+    <!-- ============================== Sources ============================== -->
+    <section class="panel" id="panel-sources" data-panel="sources" role="tabpanel" aria-labelledby="tab-sources" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>Sources</h2>
+          <p class="muted">Supported source kinds and default configuration from <code>GET /api/source-types</code>.</p>
+        </div>
+        <span class="count" id="sources-count">0 kinds</span>
+      </div>
+
+      <div class="alert error" id="load-sources" role="status" hidden></div>
+
+      <article class="card accent-card">
+        <div class="card-head">
+          <h3>SRT defaults</h3>
+          <span class="chip">normative</span>
+        </div>
+        <dl class="kv wide" id="srt-defaults">
+          <dt>—</dt><dd>Loading…</dd>
+        </dl>
+      </article>
+
+      <div class="cards" id="sources-grid"></div>
+    </section>
+
+    <!-- ============================== Jobs ============================== -->
+    <section class="panel" id="panel-jobs" data-panel="jobs" role="tabpanel" aria-labelledby="tab-jobs" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>Jobs</h2>
+          <p class="muted">Recorded capture jobs from <code>GET /api/jobs</code>, newest last.</p>
+        </div>
+        <span class="count" id="jobs-count">0 jobs</span>
+      </div>
+
+      <div class="alert error" id="load-jobs" role="status" hidden></div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Job ID</th>
+              <th scope="col">Channel</th>
+              <th scope="col">Base name</th>
+              <th scope="col">State</th>
+            </tr>
+          </thead>
+          <tbody id="jobs-body">
+            <tr class="empty"><td colspan="4">Loading jobs…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ============================== SNMP ============================== -->
+    <section class="panel" id="panel-snmp" data-panel="snmp" role="tabpanel" aria-labelledby="tab-snmp" hidden>
+      <div class="panel-head">
+        <div>
+          <h2>SNMP</h2>
+          <p class="muted">SNMP view from <code>GET /api/snmp</code>: scalars, live source table, notifications and status group.</p>
+        </div>
+      </div>
+
+      <div class="alert error" id="load-snmp" role="status" hidden></div>
+
+      <div class="snmp-meta" id="snmp-meta"></div>
+
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-head">
+            <h3>Scalars</h3>
+            <span class="chip" id="snmp-scalars-count">0</span>
+          </div>
+          <dl class="kv" id="snmp-scalars">
+            <dt>—</dt><dd>Loading…</dd>
+          </dl>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h3>Notifications</h3>
+            <span class="chip" id="snmp-notifications-count">0</span>
+          </div>
+          <ul class="oid-list" id="snmp-notifications"></ul>
+        </article>
+      </div>
+
+      <article class="card">
+        <div class="card-head">
+          <h3>Sources</h3>
+          <span class="chip" id="snmp-sources-count">0 rows</span>
+        </div>
+        <div class="table-wrap flush">
+          <table class="oid-table" id="snmp-sources">
+            <thead id="snmp-sources-head"></thead>
+            <tbody id="snmp-sources-body">
+              <tr class="empty"><td>Loading…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <h3>Status group</h3>
+          <span class="chip" id="snmp-status-count">0 OIDs</span>
+        </div>
+        <div class="table-wrap flush">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col">OID</th>
+              </tr>
+            </thead>
+            <tbody id="snmp-status-body">
+              <tr class="empty"><td colspan="2">Loading…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>OpenCapture console</span>
+    <span>Self-contained assets · live refresh every 2 s · API reference in <a href="/api/openapi.json" target="_blank" rel="noopener">OpenAPI</a></span>
+  </footer>
+</body>
+</html>

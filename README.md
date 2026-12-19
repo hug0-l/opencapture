@@ -22,10 +22,34 @@ services, install dirs, binaries).
 - Shared persistence role: `OpenCapture Persistence Service` (etcd-compatible KV, own schema)
 - Storage rules (Live Store), support bundle + NLog-style per-process logging layout
 
+## Web GUI
+`opencapture serve <port>` also serves a self-contained dark operations console that is compiled into the
+binary (`ui/index.html`, `ui/app.js`, `ui/style.css` via `include_str!` in `src/ui.rs`). Assets use own
+OpenCapture branding, handwritten CSS/JS, and make no external network requests:
+
+| Route | Response |
+|---|---|
+| `GET /` | Console page (`text/html; charset=utf-8`) |
+| `GET /ui/app.js` | Console logic (`text/javascript; charset=utf-8`) |
+| `GET /ui/style.css` | Console theme (`text/css; charset=utf-8`) |
+
+Top bar: OpenCapture logo, API health dot, version, and an **OpenAPI** link to `/api/openapi.json`.
+Sections: **Channels** (table with record/stop/complete/reset actions and a new-channel form),
+**Workflows** (list, create via form or raw JSON, run, delete), **Sources** (source-kind cards + SRT
+defaults), **Jobs**, and **SNMP** (scalars, live source table, notifications, status group). Data
+auto-refreshes every 2 s and API errors are shown inline. All existing `/api/*` routes are unchanged.
+
+```powershell
+cargo run -- serve 8080   # then open http://127.0.0.1:8080/
+```
+
 ## Status
 - [x] bundle manifest (`suite.rs`) for Capture + Source + Stream
 - [x] workflow JSON document schema (LC-08) + `/api/workflows` REST (GET/POST/GET id/DELETE/run)
 - [x] OpenAPI 3.1 document (`/api/openapi.json`, `openapi.rs`) and source-type model
   (`/api/source-types`, `sources.rs`: SDI/TS/RTMP/SRT/NDI/ST2110 + SRT defaults per LC-04)
 - [x] capture engine, triggers, Mimir naming, DAI rules, SNMP OID view, HTTP API, rules
-- [ ] source/stream service models, channel workers, source adapters, web apps, bundle installer
+- [x] embedded Web GUI (`ui/` assets + `src/ui.rs`, served by `opencapture serve <port>`):
+  Channels, Workflows, Sources, Jobs, SNMP; health/version top bar; OpenAPI link; 2 s auto-refresh;
+  inline API errors; unit + HTTP integration tests
+- [ ] source/stream service models, channel workers, source adapters, bundle installer

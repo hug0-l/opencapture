@@ -10,6 +10,7 @@ pub mod sources;
 pub mod spec;
 pub mod storage;
 pub mod suite;
+pub mod ui;
 pub mod workflow;
 pub use workflow::{
     next_state, valid_recurring_duration_minutes, CaptureEngine, Channel, ChannelState, Job,
