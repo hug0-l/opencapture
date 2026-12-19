@@ -3,6 +3,7 @@
 pub mod assemble;
 pub mod capture_mode;
 pub mod dai;
+pub mod dib;
 pub mod graph;
 pub mod groups;
 pub mod hardware;

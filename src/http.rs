@@ -419,6 +419,27 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
         ("GET", ["health"]) => (200, json!({"status": "ok", "service": "opencapture"})),
         ("GET", ["api", "version"]) => (200, json!({"name": "opencapture", "version": env!("CARGO_PKG_VERSION")})),
         ("GET", ["api", "openapi.json"]) => (200, openapi::document()),
+        ("GET", ["api", "dib", "catalog"]) => {
+            let enums: Vec<Value> = crate::dib::ENUMS
+                .iter()
+                .map(|(name, values)| {
+                    json!({
+                        "name": name,
+                        "values": values.iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            (200, json!({
+                "package_types": crate::dib::PACKAGE_TYPES.to_vec(),
+                "container_formats": crate::dib::CONTAINER_FORMATS.to_vec(),
+                "video_formats": crate::dib::VIDEO_FORMATS.to_vec(),
+                "audio_formats": crate::dib::AUDIO_FORMATS.to_vec(),
+                "subtitle_formats": crate::dib::SUBTITLE_FORMATS.to_vec(),
+                "package_property_names": crate::dib::PACKAGE_PROPERTY_NAMES.to_vec(),
+                "container_property_names": crate::dib::CONTAINER_PROPERTY_NAMES.to_vec(),
+                "enums": enums,
+            }))
+        }
         ("GET", ["api", "source-types"]) => {
             let kinds: Vec<Value> = SourceKind::ALL.iter().map(|k| json!({
                 "kind": k.as_str(),
@@ -2131,7 +2152,7 @@ mod tests {
             "/api/mimir", "/api/mimir/start", "/api/mimir/emit", "/api/mimir/stop",
             "/api/stores/{name}/usage", "/api/schedule/plan", "/api/schedule/tick",
             "/api/workflows", "/api/workflows/{id}", "/api/workflows/{id}/run",
-            "/api/source-types", "/api/hardware", "/api/hardware/devices", "/api/hardware/record", "/api/ingest/capture",
+            "/api/source-types", "/api/dib/catalog", "/api/hardware", "/api/hardware/devices", "/api/hardware/record", "/api/ingest/capture",
             "/api/tape/stitch", "/api/pipeline/plan", "/api/mimir/record", "/api/mimir/gop-plan", "/api/push/plan", "/api/push/run",
             "/api/openapi.json",
         ] {

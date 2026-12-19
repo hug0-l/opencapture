@@ -815,6 +815,12 @@ pub fn document() -> Value {
                     }
                 }
             },
+            "/api/dib/catalog": {
+                "get": {
+                    "summary": "Native DIB metadata catalog ported from the managed SWIG wrapper (package/container/video/audio/subtitle formats, property names, enum values)",
+                    "responses": { "200": json_response("DIB catalog") }
+                }
+            },
             "/api/ingest/capture": {
                 "post": {
                     "summary": "Record a URL/file/lavfi source with ffmpeg into a local MPEG-TS file for a bounded duration",
@@ -974,6 +980,7 @@ mod tests {
         ("/api/hardware", &["get"]),
         ("/api/hardware/devices", &["get"]),
         ("/api/hardware/record", &["post"]),
+        ("/api/dib/catalog", &["get"]),
         ("/api/ingest/capture", &["post"]),
         ("/api/tape/stitch", &["post"]),
         ("/api/pipeline/plan", &["post"]),
@@ -991,7 +998,7 @@ mod tests {
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(doc["paths"].as_object().unwrap().len(), EXPECTED.len());
-        assert_eq!(EXPECTED.len(), 49);
+        assert_eq!(EXPECTED.len(), 50);
     }
 
     #[test]
