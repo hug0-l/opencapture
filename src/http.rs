@@ -43,6 +43,17 @@ pub fn route_with_body(engine: &mut CaptureEngine, method: &str, path: &str, bod
                 "srt_defaults": sources::default_config(SourceKind::Srt),
             }))
         }
+        ("GET", ["api", "schedule-info"]) => (200, json!({
+            "recurring_default_port": crate::schedule::RECURRING_DEFAULT_PORT,
+            "web_service_default_port": crate::schedule::WEB_SERVICE_DEFAULT_PORT,
+            "reserved_web_service_ports": crate::schedule::RESERVED_WEB_SERVICE_PORTS,
+            "caldav_min_minutes": crate::schedule::CALDAV_MIN_MINUTES,
+            "caldav_max_minutes": crate::schedule::CALDAV_MAX_MINUTES,
+            "caldav_queue_window_hours": crate::schedule::CALDAV_QUEUE_WINDOW_HOURS,
+            "segment_minutes_min": crate::rules::RECURRING_MIN_MINUTES,
+            "segment_minutes_max": crate::rules::RECURRING_MAX_MINUTES,
+            "web_service_queue_limit": crate::mimir::MAX_WEB_SERVICE_QUEUE,
+        })),
         ("GET", ["api", "sources"]) => {
             let list: Vec<Value> = engine.channels.iter().map(|c| json!({
                 "channel_id": c.id, "name": c.source, "workflow": c.name,

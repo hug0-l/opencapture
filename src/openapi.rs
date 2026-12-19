@@ -219,6 +219,12 @@ pub fn document() -> Value {
                     "responses": { "200": json_response("Source kinds with per-kind defaults and SRT defaults") }
                 }
             },
+            "/api/schedule-info": {
+                "get": {
+                    "summary": "Trigger ports, reserved Web Service ports, CalDAV limits/window and recurring segment bounds",
+                    "responses": { "200": json_response("Schedule and trigger limits") }
+                }
+            },
             "/api/openapi.json": {
                 "get": {
                     "summary": "This OpenAPI 3.1 document",
@@ -239,7 +245,7 @@ mod tests {
         assert_eq!(doc["openapi"], "3.1.0");
         assert_eq!(doc["info"]["title"], "OpenCapture API");
         assert_eq!(doc["info"]["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(doc["paths"].as_object().unwrap().len(), 13);
+        assert_eq!(doc["paths"].as_object().unwrap().len(), 14);
     }
 
     #[test]
@@ -259,6 +265,7 @@ mod tests {
             ("/api/workflows/{id}", &["get", "delete"]),
             ("/api/workflows/{id}/run", &["post"]),
             ("/api/source-types", &["get"]),
+            ("/api/schedule-info", &["get"]),
             ("/api/openapi.json", &["get"]),
         ];
         for (path, methods) in expected {
